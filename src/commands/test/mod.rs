@@ -191,7 +191,7 @@ fn run_tests_inner(
 
 /// Resolves which joined problems `ac test` runs. An explicit
 /// selector must match; the scope-default form skips problems that
-/// cannot be tested locally (no `main.rs` scaffold or zero `.in`
+/// cannot be tested locally (no `src/<label>.rs` scaffold or zero `.in`
 /// inputs, e.g. AHC/statement-only tasks) instead of aborting the
 /// whole run, and reports the skips through `phase`.
 fn select_targets(
@@ -225,12 +225,12 @@ fn select_targets(
 }
 
 /// Why `problem` cannot run under `ac test`, or `None` when it can:
-/// `main.rs` and at least one `.in` input are the minimum a local
-/// run needs. Reasons name the actual gap so bare `ac test` does not
-/// misreport a missing scaffold as missing test cases.
+/// `src/<label>.rs` and at least one `.in` input are the minimum a
+/// local run needs. Reasons name the actual gap so bare `ac test`
+/// does not misreport a missing scaffold as missing test cases.
 fn untestable_reason(problem: &ProblemRef) -> Option<String> {
-    if !problem.main_rs().is_file() {
-        return Some("missing main.rs".to_owned());
+    if !problem.source_path().is_file() {
+        return Some(format!("missing src/{}.rs", problem.label));
     }
     let has_inputs = fs::read_dir(problem.cases_dir()).is_ok_and(|entries| {
         entries.flatten().any(|e| {

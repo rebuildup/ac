@@ -55,8 +55,7 @@ fn profile_reloads_after_relogin_with_unchanged_cache() {
 #[test]
 fn detail_reads_uppercase_out_sibling() {
     let (_dir, project) = temp_project();
-    let dir = seed_problem(&project, "abc351", "a");
-    let case_dir = dir.join("cases");
+    let case_dir = seed_problem(&project, "abc351", "a");
     fs::write(case_dir.join("FOO.IN"), "1\n").expect("in");
     fs::write(case_dir.join("FOO.OUT"), "2\n").expect("out");
     let mut s = fixture_state(&[]);

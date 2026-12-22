@@ -1,5 +1,5 @@
 //! `ac join`: materialize a contest's problems or a single problem
-//! into `<contest>/<label>/` directories (design doc §5.2).
+//! into `src/<label>.rs` + `cases/<label>/` (design doc §5.2).
 
 use serde_json::{Value, json};
 
@@ -32,7 +32,7 @@ pub(crate) struct JoinedProblem {
     pub written: usize,
     /// Existing files kept.
     pub kept: usize,
-    /// Whether a `main.rs` scaffold was created.
+    /// Whether a `src/<label>.rs` scaffold was created.
     pub scaffold: bool,
 }
 
@@ -69,7 +69,7 @@ pub fn run(target: &str, json: bool) -> Result<()> {
     emit(json, &json!({ "problems": results }), || {
         for j in &joined {
             println!(
-                "joined {} ({} {}) → {}/{}/main.rs",
+                "joined {} ({} {}) → {}/src/{}.rs",
                 j.task,
                 j.contest,
                 ui.link(&j.url, &j.url),
@@ -78,7 +78,7 @@ pub fn run(target: &str, json: bool) -> Result<()> {
             );
         }
         println!("{} problem(s) ready", joined.len());
-        println!("{}", ui.dim("next: cd <contest>/<label> && ac test"));
+        println!("{}", ui.dim("next: cd <contest> && ac test <label>"));
     });
     Ok(())
 }
@@ -104,6 +104,11 @@ pub(crate) fn join_target(
     // defense in depth (design doc §5.6).
     if crate::workspace::is_legacy_layout(&root.root) {
         return Err(legacy_layout_error(root));
+    }
+    // The replaced v2.0.0 problem layout is refused the same way:
+    // detection only, never an in-place migration (design doc §5.5).
+    if let Some(dir) = crate::workspace::previous_layout_package(root) {
+        return Err(crate::workspace::previous_layout_error(&dir));
     }
     let writer = crate::activity::ActivityWriter::begin(root, "join", None);
     let result = join_target_inner(

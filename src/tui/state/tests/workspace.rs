@@ -25,7 +25,7 @@ fn detail_loads_info_and_case_io() {
         serde_json::to_string(&info).expect("json"),
     )
     .expect("problem.json");
-    let cases = dir.join("cases");
+    let cases = dir.clone();
     fs::write(cases.join("sample_1.in"), "5\n").expect("in1");
     fs::write(cases.join("sample_1.out"), "25\n").expect("out1");
     fs::write(cases.join("sample_2.in"), "7\n").expect("in2");
@@ -52,7 +52,7 @@ fn detail_signature_counts_uppercase_case_files() {
     std::thread::sleep(std::time::Duration::from_millis(10));
     // Uppercase `.IN` is a valid case input (the collector is
     // case-insensitive); it must also invalidate the detail signature.
-    fs::write(dir.join("cases/EXTRA.IN"), "1\n").expect("in");
+    fs::write(dir.join("EXTRA.IN"), "1\n").expect("in");
     s.sync(&project);
     let detail = s.detail.as_ref().expect("detail");
     assert_eq!(detail.cases.len(), 1);
@@ -97,8 +97,9 @@ fn apply_scope_selects_what_cwd_resolves_to() {
 
     // Problem scope: `abc351/b`.
     let mut s = AppState::new(&project);
-    let scope = crate::workspace::scope::resolve_scope(&project, &project.root.join("abc351/b"))
-        .expect("problem scope");
+    let scope =
+        crate::workspace::scope::resolve_scope(&project, &project.root.join("abc351/cases/b"))
+            .expect("problem scope");
     s.apply_scope(&scope);
     assert_eq!(s.selected, s.index_of("abc351/abc351_b").expect("b index"));
     assert_eq!(s.active_contest.as_deref(), Some("abc351"));

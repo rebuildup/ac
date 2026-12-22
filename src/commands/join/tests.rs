@@ -200,13 +200,13 @@ fn join_target_refuses_legacy_root_before_any_side_effect() {
 fn join_refuses_package_holding_a_foreign_contest() {
     let (_dir, project) = temp_root();
     let contest_dir = package_dir(&project.root, "abc351");
-    write_problem(&contest_dir.join("x"), "abc999", "abc999_x");
+    write_problem(&contest_dir.join("cases/x"), "abc999", "abc999_x");
 
     let err = commit_joins(&project, pending_problem("abc351", "abc351_a", "a"))
         .expect_err("foreign contest in package must be refused");
     assert!(err.to_string().contains("already holds problems"), "{err}");
     // No problem directory or manifest change was made.
-    assert!(!contest_dir.join("a").exists());
+    assert!(!contest_dir.join("cases/a").exists());
 }
 
 #[test]
@@ -215,8 +215,8 @@ fn join_refuses_mixed_contest_package() {
     let contest_dir = package_dir(&project.root, "abc351");
     // Package already holds BOTH contests — itself a collision the
     // join must not deepen.
-    write_problem(&contest_dir.join("a"), "abc351", "abc351_a");
-    write_problem(&contest_dir.join("b"), "abc999", "abc999_b");
+    write_problem(&contest_dir.join("cases/a"), "abc351", "abc351_a");
+    write_problem(&contest_dir.join("cases/b"), "abc999", "abc999_b");
 
     // The shared collection index refuses the mixed package before
     // per-item validation even runs — still fail-closed, no writes.
@@ -236,25 +236,26 @@ fn join_refuses_cross_label_claim_of_same_task() {
     // A renamed directory still claims the official task; joining
     // the same task under its official label must not create a
     // second claimant.
-    write_problem(&contest_dir.join("old"), "abc351", "abc351_a");
+    write_problem(&contest_dir.join("cases/old"), "abc351", "abc351_a");
 
     let err = commit_joins(&project, pending_problem("abc351", "abc351_a", "a"))
         .expect_err("cross-label claim must be refused");
     assert!(err.to_string().contains("already claims"), "{err}");
-    assert!(!contest_dir.join("a").exists());
+    assert!(!contest_dir.join("cases/a").exists());
 }
 
 #[test]
 fn rejoin_same_label_and_task_is_allowed() {
     let (_dir, project) = temp_root();
     let contest_dir = package_dir(&project.root, "abc351");
-    write_problem(&contest_dir.join("a"), "abc351", "abc351_a");
-    fs::write(contest_dir.join("a/main.rs"), "fn main() {}\n").expect("main.rs");
+    write_problem(&contest_dir.join("cases/a"), "abc351", "abc351_a");
+    fs::create_dir_all(contest_dir.join("src")).expect("mkdir src");
+    fs::write(contest_dir.join("src/a.rs"), "fn main() {}\n").expect("src");
 
     // Same identity under the same label: idempotent re-join.
     commit_joins(&project, pending_problem("abc351", "abc351_a", "a"))
         .expect("re-join same identity");
-    assert!(contest_dir.join("a/main.rs").is_file());
+    assert!(contest_dir.join("src/a.rs").is_file());
 }
 
 #[cfg(unix)]
@@ -291,48 +292,47 @@ fn join_refuses_symlinked_cases_dir() {
     // The package must already be a recognizable contest package —
     // a stray non-ac directory would make the contest dir itself
     // foreign (covered by `ensure_adoptable`).
-    write_problem(&contest_dir.join("z"), "abc351", "abc351_z");
-    let problem_dir = contest_dir.join("a");
-    fs::create_dir_all(&problem_dir).expect("mkdir a");
-    write_problem(&problem_dir, "abc351", "abc351_a");
+    write_problem(&contest_dir.join("cases/z"), "abc351", "abc351_z");
+    fs::create_dir_all(contest_dir.join("cases")).expect("mkdir cases");
     let outside = project.root.join("outside-cases");
     fs::create_dir_all(&outside).expect("mkdir outside");
     let sentinel = outside.join("sentinel.txt");
     fs::write(&sentinel, "do not touch").expect("sentinel");
-    std::os::unix::fs::symlink(&outside, problem_dir.join("cases")).expect("symlink cases");
+    std::os::unix::fs::symlink(&outside, contest_dir.join("cases/a")).expect("symlink case dir");
 
     let err = commit_joins(&project, pending_problem("abc351", "abc351_a", "a"))
-        .expect_err("linked cases dir must be refused");
+        .expect_err("linked case dir must be refused");
     assert!(err.to_string().contains("symlink"), "{err}");
     assert_eq!(
         fs::read_to_string(&sentinel).expect("sentinel"),
         "do not touch"
     );
+    assert!(!outside.join("problem.json").exists());
     assert!(!outside.join("sample_1.in").exists());
 }
 
 #[cfg(unix)]
 #[test]
-fn join_refuses_symlinked_problem_dir() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let ac_dir = dir.path().join(".ac");
-    fs::create_dir_all(&ac_dir).expect("mkdir .ac");
-    let project = WorkspaceRoot {
-        root: dir.path().to_path_buf(),
-        ac_dir,
-    };
-    let outside = dir.path().join("outside-problem");
-    write_problem(&outside, "abc351", "abc351_a");
+fn join_refuses_symlinked_src_dir() {
+    let (_dir, project) = temp_root();
     let contest_dir = package_dir(&project.root, "abc351");
-    // A real problem makes the package recognizable so the
-    // problem-directory symlink guard — not `ensure_adoptable` — is
-    // what refuses the join.
-    write_problem(&contest_dir.join("z"), "abc351", "abc351_z");
-    std::os::unix::fs::symlink(&outside, contest_dir.join("a")).expect("symlink problem");
+    // A real problem makes the package recognizable; the linked
+    // `src/` tree must never receive the solution scaffold.
+    write_problem(&contest_dir.join("cases/z"), "abc351", "abc351_z");
+    let outside = project.root.join("outside-src");
+    fs::create_dir_all(&outside).expect("mkdir outside");
+    let sentinel = outside.join("sentinel.txt");
+    fs::write(&sentinel, "do not touch").expect("sentinel");
+    std::os::unix::fs::symlink(&outside, contest_dir.join("src")).expect("symlink src");
 
     let err = commit_joins(&project, pending_problem("abc351", "abc351_a", "a"))
-        .expect_err("linked problem dir must be refused");
+        .expect_err("linked src dir must be refused");
     assert!(err.to_string().contains("symlink"), "{err}");
+    assert_eq!(
+        fs::read_to_string(&sentinel).expect("sentinel"),
+        "do not touch"
+    );
+    assert!(!outside.join("a.rs").exists());
 }
 
 #[test]
@@ -341,18 +341,18 @@ fn join_adopts_plain_directory_without_clobbering() {
     let contest_dir = package_dir(&project.root, "abc351");
     // Inside an already-valid package a plain directory named like
     // the label is adopted — every pre-existing file is kept.
-    write_problem(&contest_dir.join("z"), "abc351", "abc351_z");
-    fs::create_dir_all(contest_dir.join("a")).expect("mkdir a");
-    fs::write(contest_dir.join("a/notes.txt"), "user file").expect("user file");
+    write_problem(&contest_dir.join("cases/z"), "abc351", "abc351_z");
+    fs::create_dir_all(contest_dir.join("cases/a")).expect("mkdir a");
+    fs::write(contest_dir.join("cases/a/notes.txt"), "user file").expect("user file");
 
     commit_joins(&project, pending_contest("abc351", &[("abc351_a", "a")]))
         .expect("adopt plain directory");
     assert_eq!(
-        fs::read_to_string(contest_dir.join("a/notes.txt")).expect("user file"),
+        fs::read_to_string(contest_dir.join("cases/a/notes.txt")).expect("user file"),
         "user file"
     );
-    assert!(contest_dir.join("a/problem.json").is_file());
-    assert!(contest_dir.join("a/main.rs").is_file());
+    assert!(contest_dir.join("cases/a/problem.json").is_file());
+    assert!(contest_dir.join("src/a.rs").is_file());
 }
 
 #[test]
@@ -366,7 +366,7 @@ fn standalone_root_rejects_foreign_contest_join() {
         "[package]\nname = \"abc351\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
     )
     .expect("manifest");
-    write_problem(&dir.path().join("a"), "abc351", "abc351_a");
+    write_problem(&dir.path().join("cases/a"), "abc351", "abc351_a");
     let project = WorkspaceRoot {
         root: dir.path().to_path_buf(),
         ac_dir,
@@ -378,7 +378,47 @@ fn standalone_root_rejects_foreign_contest_join() {
         err.to_string().contains("standalone contest project"),
         "{err}"
     );
-    assert!(!dir.path().join("abc352_a").exists());
+    assert!(!dir.path().join("src/a.rs").exists());
+}
+
+/// Builds a package still carrying the replaced v2.0.0 layout:
+/// `<label>/` at package top level holding `problem.json`,
+/// `main.rs`, and `cases/` — the shape #793 retires.
+fn previous_layout_package(project: &WorkspaceRoot) -> PathBuf {
+    let contest_dir = package_dir(&project.root, "abc351");
+    write_problem(&contest_dir.join("a"), "abc351", "abc351_a");
+    fs::create_dir_all(contest_dir.join("a/cases")).expect("mkdir a/cases");
+    fs::write(contest_dir.join("a/main.rs"), "fn main() {}\n").expect("main.rs");
+    contest_dir
+}
+
+#[test]
+fn join_refuses_previous_layout_package() {
+    let (_dir, project) = temp_root();
+    let contest_dir = previous_layout_package(&project);
+
+    let err = commit_joins(&project, pending_problem("abc351", "abc351_b", "b"))
+        .expect_err("previous layout must be refused");
+    assert!(err.to_string().contains("replaced v2.0.0 layout"), "{err}");
+    // Nothing was migrated or mixed in: no `src/`, no `cases/`,
+    // and the old entries are byte-identical.
+    assert!(!contest_dir.join("src").exists());
+    assert!(!contest_dir.join("cases").exists());
+    assert!(contest_dir.join("a/main.rs").is_file());
+    assert!(contest_dir.join("a/problem.json").is_file());
+}
+
+#[test]
+fn join_target_refuses_previous_layout_before_side_effects() {
+    let (_dir, project) = temp_root();
+    let contest_dir = previous_layout_package(&project);
+
+    let err = super::join_target(&project, "abc351_b", &|_| {}, &|_| {})
+        .expect_err("entry must refuse previous layout");
+    assert!(err.to_string().contains("replaced v2.0.0 layout"), "{err}");
+    assert!(!project.ac_dir.join("activities").exists());
+    assert!(!project.ac_dir.join("config.json").exists());
+    assert!(contest_dir.join("a/main.rs").is_file());
 }
 
 #[test]
@@ -401,12 +441,12 @@ fn join_refuses_task_claimed_by_another_package() {
     // claims the official identity; joining it again under its
     // official package would create two result-key owners.
     let copy = package_dir(&project.root, "copy-of-abc351");
-    write_problem(&copy.join("a"), "abc351", "abc351_a");
+    write_problem(&copy.join("cases/a"), "abc351", "abc351_a");
 
     let err = commit_joins(&project, pending_problem("abc351", "abc351_a", "a"))
         .expect_err("cross-package identity claim must be refused");
     assert!(err.to_string().contains("already claims"), "{err}");
-    assert!(!project.root.join("abc351/a").exists());
+    assert!(!project.root.join("abc351/cases/a").exists());
 }
 
 #[test]
@@ -417,7 +457,7 @@ fn collection_dup_identity_blocks_contest_scoped_join() {
     // rather than deepening the ambiguity.
     for name in ["pkg-a", "pkg-b"] {
         let pkg = package_dir(&project.root, name);
-        write_problem(&pkg.join("x"), "abc351", "abc351_a");
+        write_problem(&pkg.join("cases/x"), "abc351", "abc351_a");
     }
     let err = commit_joins(&project, pending_problem("abc352", "abc352_a", "a"))
         .expect_err("broken collection index must refuse join");
@@ -429,15 +469,13 @@ fn collection_dup_identity_blocks_contest_scoped_join() {
 fn join_refuses_junctioned_cases_dir() {
     let (_dir, project) = temp_root();
     let contest_dir = package_dir(&project.root, "abc351");
-    write_problem(&contest_dir.join("z"), "abc351", "abc351_z");
-    let problem_dir = contest_dir.join("a");
-    fs::create_dir_all(&problem_dir).expect("mkdir a");
-    write_problem(&problem_dir, "abc351", "abc351_a");
+    write_problem(&contest_dir.join("cases/z"), "abc351", "abc351_z");
+    fs::create_dir_all(contest_dir.join("cases")).expect("mkdir cases");
     let outside = project.root.join("outside-cases");
     fs::create_dir_all(&outside).expect("mkdir outside");
     let sentinel = outside.join("sentinel.txt");
     fs::write(&sentinel, "do not touch").expect("sentinel");
-    crate::workspace::boundary::junction_for_test(&problem_dir.join("cases"), &outside);
+    crate::workspace::boundary::junction_for_test(&contest_dir.join("cases").join("a"), &outside);
 
     let err = commit_joins(&project, pending_problem("abc351", "abc351_a", "a"))
         .expect_err("junctioned cases dir must be refused");

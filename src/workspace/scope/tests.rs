@@ -31,7 +31,7 @@ fn package(root: &Path, name: &str, problems: &[(&str, &str)]) {
     )
     .expect("write manifest");
     for (label, task) in problems {
-        write_problem(&dir.join(label), name, task, label);
+        write_problem(&dir.join("cases").join(label), name, task, label);
     }
 }
 
@@ -51,7 +51,7 @@ fn root_with(contests: &[(&str, &[(&str, &str)])]) -> (tempfile::TempDir, Worksp
 #[test]
 fn find_root_walks_ancestors() {
     let (_dir, root) = root_with(&[]);
-    let deep = root.root.join("abc350/a/cases");
+    let deep = root.root.join("abc350/cases/a");
     fs::create_dir_all(&deep).expect("mkdir deep");
     assert_eq!(find_root(&deep).expect("root").root, root.root);
     assert!(find_root(Path::new("/nonexistent-ac-root")).is_none());
@@ -81,7 +81,7 @@ fn contest_and_problem_scopes() {
     let problems = select_problems(&scope, None).expect("contest all");
     assert_eq!(problems.len(), 2);
 
-    let problem_dir = contest_dir.join("a");
+    let problem_dir = contest_dir.join("cases").join("a");
     let scope = resolve_scope(&root, &problem_dir).expect("scope");
     match &scope.kind {
         ScopeKind::Problem { problem, .. } => assert_eq!(problem.label, "a"),
@@ -101,7 +101,7 @@ fn standalone_root_is_its_own_contest() {
         "[package]\nname=\"x\"\nversion=\"0.1.0\"\nedition=\"2021\"\n\n[workspace]\n",
     )
     .expect("write manifest");
-    write_problem(&dir.path().join("a"), "abc350", "abc350_a", "a");
+    write_problem(&dir.path().join("cases/a"), "abc350", "abc350_a", "a");
     init_project(dir.path()).expect("init");
     let root = WorkspaceRoot {
         root: dir.path().to_path_buf(),
@@ -109,7 +109,7 @@ fn standalone_root_is_its_own_contest() {
     };
     let scope = resolve_scope(&root, &root.root).expect("scope");
     assert!(matches!(scope.kind, ScopeKind::Contest(_)));
-    let scope = resolve_scope(&root, &dir.path().join("a")).expect("scope");
+    let scope = resolve_scope(&root, &dir.path().join("cases/a")).expect("scope");
     assert!(matches!(scope.kind, ScopeKind::Problem { .. }));
 }
 
@@ -164,7 +164,7 @@ fn key_selector_covers_renamed_standalone_package() {
     .expect("write manifest");
     // The directory name differs from the official contest id; the
     // `contest/task` key still resolves through problem.json.
-    write_problem(&dir.path().join("a"), "abc350", "abc350_a", "a");
+    write_problem(&dir.path().join("cases/a"), "abc350", "abc350_a", "a");
     init_project(dir.path()).expect("init");
     let root = WorkspaceRoot {
         root: dir.path().to_path_buf(),
@@ -192,7 +192,7 @@ fn select_problem_requires_single_target() {
         select_problem(&scope, Some("a")).expect("a").task(),
         "abc350_a"
     );
-    let problem_scope = resolve_scope(&root, &root.root.join("abc350/a")).expect("scope");
+    let problem_scope = resolve_scope(&root, &root.root.join("abc350/cases/a")).expect("scope");
     assert_eq!(
         select_problem(&problem_scope, None).expect("self").task(),
         "abc350_a"
@@ -210,7 +210,7 @@ fn claiming_package(root: &Path, dir_name: &str, contest: &str, task: &str) {
         "[package]\nname=\"x\"\nversion=\"0.1.0\"\nedition=\"2021\"\n\n[workspace]\n",
     )
     .expect("write manifest");
-    write_problem(&dir.join("a"), contest, task, "a");
+    write_problem(&dir.join("cases/a"), contest, task, "a");
 }
 
 #[test]
@@ -237,4 +237,34 @@ fn duplicate_identity_across_packages_fails_every_scope() {
     let err =
         select_problems(&scope, Some("abc350/abc350_a")).expect_err("compound selector must fail");
     assert!(err.to_string().contains("both claim"), "{err}");
+}
+
+#[test]
+fn source_path_selectors_resolve() {
+    let (_dir, root) = root_with(&[
+        ("abc350", &[("a", "abc350_a")]),
+        ("abc351", &[("a", "abc351_a")]),
+    ]);
+    let scope = resolve_scope(&root, &root.root).expect("scope");
+    // `src/<label>.rs` is ambiguous across contests, like the bare
+    // label — never a first-match guess.
+    let err = select_problems(&scope, Some("src/a.rs")).expect_err("ambiguous");
+    assert!(err.to_string().contains("ambiguous"), "{err}");
+    // `<contest>/src/<label>.rs` pins the package.
+    let p = select_problems(&scope, Some("abc350/src/a.rs")).expect("qualified");
+    assert_eq!(p[0].key(), "abc350/abc350_a");
+    // The filesystem spelling of the source may differ in case.
+    let p = select_problems(&scope, Some("abc351/src/A.rs")).expect("case-folded");
+    assert_eq!(p[0].key(), "abc351/abc351_a");
+    // Unknown source paths fail closed.
+    assert!(select_problems(&scope, Some("src/zzz.rs")).is_err());
+    assert!(select_problems(&scope, Some("abc350/src/zzz.rs")).is_err());
+}
+
+#[test]
+fn source_path_selector_inside_contest_scope() {
+    let (_dir, root) = root_with(&[("abc350", &[("a", "abc350_a"), ("b", "abc350_b")])]);
+    let scope = resolve_scope(&root, &root.root.join("abc350")).expect("scope");
+    let p = select_problems(&scope, Some("src/b.rs")).expect("src selector");
+    assert_eq!(p[0].task(), "abc350_b");
 }

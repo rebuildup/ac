@@ -15,7 +15,7 @@ use crate::workspace::scope::{require_root, scope_here, select_problems};
 /// One problem refreshed by [`refresh_targets`].
 #[derive(Debug)]
 pub(crate) struct Refreshed {
-    /// Problem directory (`<contest>/<label>`).
+    /// Problem case directory (`<contest>/cases/<label>`).
     pub problem: ProblemRef,
     /// Number of files changed on disk.
     pub changed: usize,
@@ -103,12 +103,7 @@ fn refresh_targets_inner(
 
     let mut results = Vec::new();
     for (problem, statement) in targets.iter().zip(statements) {
-        // The contest package dir is the problem dir's parent.
-        let contest_dir = problem
-            .dir
-            .parent()
-            .ok_or_else(|| AppError::env(format!("{} has no parent", problem.dir.display())))?;
-        let changed = refresh_problem(contest_dir, &problem.label, &statement)?;
+        let changed = refresh_problem(&problem.package, &problem.label, &statement)?;
         results.push(Refreshed {
             problem: problem.clone(),
             changed: changed.len(),

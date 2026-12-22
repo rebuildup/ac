@@ -26,7 +26,7 @@ fn contest_package(root: &Path, name: &str) {
         "[package]\nname = \"x\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
     )
     .expect("write manifest");
-    write_problem(&dir.join("a"), name, &format!("{name}_a"));
+    write_problem(&dir.join("cases/a"), name, &format!("{name}_a"));
 }
 
 #[test]
@@ -112,7 +112,7 @@ fn contest_package_requires_manifest_and_problem() {
 fn list_problems_skips_malformed_entries() {
     let dir = tempfile::tempdir().expect("tempdir");
     contest_package(dir.path(), "abc350");
-    let bad = dir.path().join("abc350/bad");
+    let bad = dir.path().join("abc350/cases/bad");
     fs::create_dir_all(&bad).expect("mkdir bad");
     fs::write(bad.join("problem.json"), "{oops").expect("write bad");
     let problems = list_problems(&dir.path().join("abc350")).expect("list problems");
@@ -199,12 +199,12 @@ fn problem_info_validate_pins_official_identity() {
 fn read_problem_rejects_invalid_metadata_and_unsafe_names() {
     let dir = tempfile::tempdir().expect("tempdir");
     // Unsafe directory name: valid metadata, unsafe label.
-    let weird = dir.path().join("a b");
+    let weird = dir.path().join("cases/a b");
     write_problem(&weird, "abc351", "abc351_a");
     assert!(read_problem(&weird).is_err());
 
     // Safe name but metadata that fails validation.
-    let bad = dir.path().join("a");
+    let bad = dir.path().join("cases/a");
     fs::create_dir_all(&bad).expect("mkdir");
     let info = ProblemInfo {
         contest: "abc351".to_owned(),
@@ -231,7 +231,7 @@ fn list_problems_rejects_mixed_contest_package() {
     // A foreign problem claiming another contest makes the package
     // identity ambiguous: refuse the whole listing instead of
     // guessing which contest the package "really" is.
-    write_problem(&contest_dir.join("b"), "abc999", "abc999_b");
+    write_problem(&contest_dir.join("cases/b"), "abc999", "abc999_b");
     let error = list_problems(&contest_dir).expect_err("mixed package must fail");
     assert!(error.to_string().contains("multiple contests"), "{error}");
 }
@@ -243,7 +243,7 @@ fn list_problems_rejects_duplicate_task_claims() {
     let contest_dir = dir.path().join("abc350");
     // Two directories claiming the same official task is a collision;
     // ac never picks one by guess.
-    write_problem(&contest_dir.join("b"), "abc350", "abc350_a");
+    write_problem(&contest_dir.join("cases/b"), "abc350", "abc350_a");
     let error = list_problems(&contest_dir).expect_err("duplicate claim must fail");
     assert!(error.to_string().contains("both claiming"), "{error}");
 }
@@ -255,7 +255,7 @@ fn symlinked_entries_are_never_workspace_content() {
     contest_package(dir.path(), "abc350");
     let outside = dir.path().join("outside");
     write_problem(&outside, "abc999", "abc999_a");
-    let link = dir.path().join("abc350").join("link");
+    let link = dir.path().join("abc350").join("cases").join("link");
     std::os::unix::fs::symlink(&outside, &link).expect("symlink");
     assert!(!is_problem_dir(&link));
     assert_eq!(
@@ -263,6 +263,25 @@ fn symlinked_entries_are_never_workspace_content() {
             .expect("list problems")
             .len(),
         1
+    );
+}
+
+#[test]
+fn list_problems_refuses_previous_layout_package() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    contest_package(dir.path(), "abc350");
+    let contest_dir = dir.path().join("abc350");
+    // A top-level `<label>/` problem directory is the replaced
+    // v2.0.0 layout: detected (so the package stays visible) but
+    // refused with migration guidance — never silently skipped or
+    // mixed with `cases/<label>/`.
+    write_problem(&contest_dir.join("old"), "abc350", "abc350_old");
+    fs::create_dir_all(contest_dir.join("old/cases")).expect("mkdir old/cases");
+    fs::write(contest_dir.join("old/main.rs"), "fn main() {}\n").expect("main.rs");
+    let error = list_problems(&contest_dir).expect_err("previous layout must fail");
+    assert!(
+        error.to_string().contains("replaced v2.0.0 layout"),
+        "{error}"
     );
 }
 
@@ -280,7 +299,7 @@ fn list_all_problems_refuses_cross_package_identity_collision() {
             "[package]\nname = \"x\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
         )
         .expect("write manifest");
-        write_problem(&pkg.join("a"), "abc351", "abc351_a");
+        write_problem(&pkg.join("cases/a"), "abc351", "abc351_a");
     }
     let ac_dir = dir.path().join(".ac");
     fs::create_dir_all(&ac_dir).expect("mkdir .ac");

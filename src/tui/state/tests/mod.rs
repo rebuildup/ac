@@ -25,11 +25,11 @@ fn write_activity(project: &WorkspaceRoot, pid: u32, seq: u64, key: &str, starte
         .expect("write activity");
 }
 
-/// Materializes `<root>/<contest>/<label>/` as a real problem
-/// package: contest `Cargo.toml` (once), `problem.json`, `main.rs`,
-/// and an empty `cases/`. Returns the problem directory. Overwrite
-/// `problem.json` afterwards to customize `ProblemInfo` before the
-/// first `sync` discovers it.
+/// Materializes `<root>/<contest>/` as a real contest package with
+/// one problem: contest `Cargo.toml` (once), `cases/<label>/`
+/// (`problem.json`), and `src/<label>.rs`. Returns the problem's
+/// case directory. Overwrite `problem.json` afterwards to customize
+/// `ProblemInfo` before the first `sync` discovers it.
 fn seed_problem(project: &WorkspaceRoot, contest: &str, label: &str) -> PathBuf {
     let contest_dir = project.root.join(contest);
     fs::create_dir_all(&contest_dir).expect("mkdir contest");
@@ -41,8 +41,8 @@ fn seed_problem(project: &WorkspaceRoot, contest: &str, label: &str) -> PathBuf 
         )
         .expect("write manifest");
     }
-    let dir = contest_dir.join(label);
-    fs::create_dir_all(dir.join("cases")).expect("mkdir problem");
+    let dir = contest_dir.join("cases").join(label);
+    fs::create_dir_all(&dir).expect("mkdir problem");
     let task = format!("{contest}_{label}");
     let info = ProblemInfo {
         contest: contest.to_owned(),
@@ -58,7 +58,9 @@ fn seed_problem(project: &WorkspaceRoot, contest: &str, label: &str) -> PathBuf 
         serde_json::to_string(&info).expect("json"),
     )
     .expect("write problem.json");
-    fs::write(dir.join("main.rs"), "fn main() {}\n").expect("write main.rs");
+    let src_dir = contest_dir.join("src");
+    fs::create_dir_all(&src_dir).expect("mkdir src");
+    fs::write(src_dir.join(format!("{label}.rs")), "fn main() {}\n").expect("write src");
     dir
 }
 
@@ -66,18 +68,23 @@ fn seed_problem(project: &WorkspaceRoot, contest: &str, label: &str) -> PathBuf 
 fn auto_follow_tracks_bin_saves() {
     let (_dir, project) = temp_project();
     seed_problem(&project, "abc351", "a");
-    let b = seed_problem(&project, "abc351", "b");
-    // Auto-follow selects the newest `main.rs` on the first sync too:
-    // make `a` unambiguously newest so the baseline selection is 0.
+    seed_problem(&project, "abc351", "b");
+    // Auto-follow selects the newest `src/<label>.rs` on the first
+    // sync too: make `a` unambiguously newest so the baseline
+    // selection is 0.
     std::thread::sleep(std::time::Duration::from_millis(20));
-    let a = project.root.join("abc351/a/main.rs");
+    let a = project.root.join("abc351/src/a.rs");
     fs::write(&a, "fn main() { first(); }\n").expect("rewrite a");
     let mut s = fixture_state(&[]);
     s.sync(&project);
     assert_eq!(s.problems.len(), 2);
     assert_eq!(s.selected, 0);
     std::thread::sleep(std::time::Duration::from_millis(20));
-    fs::write(b.join("main.rs"), "fn main() { v2(); }\n").expect("rewrite b");
+    fs::write(
+        project.root.join("abc351/src/b.rs"),
+        "fn main() { v2(); }\n",
+    )
+    .expect("rewrite b");
     s.sync(&project);
     assert_eq!(s.selected, 1);
     assert_eq!(s.follow, Follow::Auto);
@@ -157,7 +164,7 @@ fn stale_activity_swept_on_sync() {
 #[test]
 fn auto_test_on_save_debounces_into_pending_job() {
     let (_dir, project) = temp_project();
-    let dir = seed_problem(&project, "abc351", "a");
+    seed_problem(&project, "abc351", "a");
     let mut s = fixture_state(&[]);
     s.config.auto_test_on_save = true;
     s.sync(&project); // baseline: no save detected
@@ -166,7 +173,11 @@ fn auto_test_on_save_debounces_into_pending_job() {
     // Save again → debounce armed; fires only after the window. The
     // job selector is the `contest/task` problem key.
     std::thread::sleep(std::time::Duration::from_millis(30));
-    fs::write(dir.join("main.rs"), "fn main() { changed(); }\n").expect("rewrite a");
+    fs::write(
+        project.root.join("abc351/src/a.rs"),
+        "fn main() { changed(); }\n",
+    )
+    .expect("rewrite a");
     s.sync(&project);
     assert!(!s.pending_jobs.iter().any(|j| matches!(j, Job::Test { .. }))); // still inside debounce
     std::thread::sleep(std::time::Duration::from_millis(AUTO_TEST_DEBOUNCE_MS + 50));
@@ -185,11 +196,15 @@ fn auto_test_on_save_debounces_into_pending_job() {
 #[test]
 fn auto_test_disabled_arms_nothing() {
     let (_dir, project) = temp_project();
-    let dir = seed_problem(&project, "abc351", "a");
+    seed_problem(&project, "abc351", "a");
     let mut s = fixture_state(&[]);
     s.sync(&project);
     std::thread::sleep(std::time::Duration::from_millis(30));
-    fs::write(dir.join("main.rs"), "fn main() { v2(); }\n").expect("rewrite a");
+    fs::write(
+        project.root.join("abc351/src/a.rs"),
+        "fn main() { v2(); }\n",
+    )
+    .expect("rewrite a");
     s.sync(&project);
     assert!(s.auto_test_due.is_empty());
 }
@@ -322,10 +337,14 @@ fn auto_follow_reveals_problem_in_other_contest() {
 fn contest_default_selects_visible_problem() {
     let (_dir, project) = temp_project();
     seed_problem(&project, "abc351", "a");
-    let b = seed_problem(&project, "abc490", "b");
-    // Make b's main.rs unambiguously the newest save.
+    seed_problem(&project, "abc490", "b");
+    // Make b's src/b.rs unambiguously the newest save.
     std::thread::sleep(std::time::Duration::from_millis(20));
-    fs::write(b.join("main.rs"), "fn main() { fresh(); }\n").expect("rewrite b");
+    fs::write(
+        project.root.join("abc490/src/b.rs"),
+        "fn main() { fresh(); }\n",
+    )
+    .expect("rewrite b");
     let mut s = fixture_state(&[]);
     s.config.auto_follow = false;
     s.sync(&project);

@@ -21,7 +21,7 @@ fn temp_project() -> (tempfile::TempDir, WorkspaceRoot) {
 
 fn problem(contest: &str, task: &str, label: &str) -> ProblemRef {
     ProblemRef {
-        dir: PathBuf::from(format!("/x/{contest}/{label}")),
+        package: PathBuf::from(format!("/x/{contest}")),
         label: label.to_owned(),
         info: ProblemInfo {
             contest: contest.to_owned(),

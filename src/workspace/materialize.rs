@@ -1,10 +1,12 @@
-//! Problem materialization: `<contest>/<label>/` written by
-//! `ac join` (never clobbers) and refreshed by `ac get`.
+//! Problem materialization: `cases/<label>/` + `src/<label>.rs`
+//! written by `ac join` (never clobbers) and refreshed by `ac get`.
 //!
-//! A problem directory holds `main.rs` (solution scaffold), `cases/`
-//! (sample + user cases), and `problem.json` (official identity and
-//! constraints). There is no `problem.md`/`meta.json` — the
-//! statement text lives on `AtCoder` (design doc §5.1).
+//! A problem's case directory `cases/<label>/` holds the sample and
+//! user `.in`/`.out` files plus `problem.json` (official identity and
+//! constraints); its solution source is `src/<label>.rs`, the path
+//! the package's `[[bin]]` target points at. There is no
+//! `problem.md`/`meta.json` — the statement text lives on `AtCoder`
+//! (design doc §5.1).
 
 use std::fs;
 use std::path::Path;
@@ -14,7 +16,7 @@ use crate::error::{AppError, Result, io};
 use crate::parse::problem::ProblemStatement;
 use crate::state::atomic_write;
 
-/// Rust template written to `<label>/main.rs` on join (never
+/// Rust template written to `src/<label>.rs` on join (never
 /// overwrites an existing file).
 pub(crate) const SOLUTION_TEMPLATE: &str = "use std::io::{self, Read};\n\nfn main() {\n    let mut input = String::new();\n    io::stdin().read_to_string(&mut input).unwrap();\n    // TODO: read the problem input and solve it.\n}\n";
 
@@ -27,9 +29,9 @@ pub struct Materialized {
     pub kept: Vec<String>,
 }
 
-/// Writes `<contest>/<label>/` for one problem: `cases/` samples,
-/// `problem.json`, and (unless `scaffold` is false) the `main.rs`
-/// template. Existing files are kept (reported in
+/// Writes `cases/<label>/` and `src/<label>.rs` for one problem:
+/// `cases/` samples, `problem.json`, and (unless `scaffold` is false)
+/// the solution template. Existing files are kept (reported in
 /// [`Materialized::kept`]); use [`refresh_problem`] via `ac get` to
 /// overwrite statement-derived files.
 ///
@@ -42,9 +44,8 @@ pub fn materialize_problem(
     label: &str,
     scaffold: bool,
 ) -> Result<Materialized> {
-    let dir = contest.dir.join(label);
-    let case_dir = dir.join("cases");
-    // Never write through a linked problem directory or `cases/` —
+    let case_dir = contest.dir.join("cases").join(label);
+    // Never write through a linked `cases/` or case directory —
     // samples and `problem.json` would land outside the package.
     super::boundary::reject_symlinked_components(&contest.dir, &case_dir)?;
     fs::create_dir_all(&case_dir).map_err(|e| io(&case_dir, e))?;
@@ -55,11 +56,13 @@ pub fn materialize_problem(
     for (index, sample) in localized.samples.iter().enumerate() {
         let n = index + 1;
         write_or_keep(
+            &contest.dir,
             &case_dir.join(format!("sample_{n}.in")),
             sample.input.as_bytes(),
             &mut out,
         )?;
         write_or_keep(
+            &contest.dir,
             &case_dir.join(format!("sample_{n}.out")),
             sample.output.as_bytes(),
             &mut out,
@@ -79,7 +82,8 @@ pub fn materialize_problem(
         samples: localized.samples.len(),
     };
     write_or_keep(
-        &dir.join("problem.json"),
+        &contest.dir,
+        &case_dir.join("problem.json"),
         serde_json::to_string_pretty(&info)
             .map_err(|e| AppError::env(format!("cannot serialize problem.json: {e}")))?
             .as_bytes(),
@@ -87,14 +91,24 @@ pub fn materialize_problem(
     )?;
 
     if scaffold {
-        write_or_keep(&dir.join("main.rs"), SOLUTION_TEMPLATE.as_bytes(), &mut out)?;
+        let src_dir = contest.dir.join("src");
+        // Same write boundary for the solution source: a linked
+        // `src/` must not receive the scaffold.
+        super::boundary::reject_symlinked_components(&contest.dir, &src_dir)?;
+        fs::create_dir_all(&src_dir).map_err(|e| io(&src_dir, e))?;
+        write_or_keep(
+            &contest.dir,
+            &src_dir.join(format!("{label}.rs")),
+            SOLUTION_TEMPLATE.as_bytes(),
+            &mut out,
+        )?;
     }
     Ok(out)
 }
 
-/// Overwrites `<contest>/<label>/cases/` samples and `problem.json`
-/// with fresh statement data (`ac get`). `main.rs` and user-added
-/// case files are never touched; surplus `sample_N.*` beyond the new
+/// Overwrites `cases/<label>/` samples and `problem.json` with fresh
+/// statement data (`ac get`). `src/<label>.rs` and user-added case
+/// files are never touched; surplus `sample_N.*` beyond the new
 /// sample count are removed. Returns the list of changed paths
 /// relative to the contest directory.
 ///
@@ -106,9 +120,8 @@ pub fn refresh_problem(
     label: &str,
     statement: &ProblemStatement,
 ) -> Result<Vec<String>> {
-    let dir = contest_dir.join(label);
-    let case_dir = dir.join("cases");
-    // Same write boundary as join: a linked `cases/` (or problem
+    let case_dir = contest_dir.join("cases").join(label);
+    // Same write boundary as join: a linked `cases/` (or case
     // directory) must not receive refreshed samples.
     super::boundary::reject_symlinked_components(contest_dir, &case_dir)?;
     fs::create_dir_all(&case_dir).map_err(|e| io(&case_dir, e))?;
@@ -118,11 +131,13 @@ pub fn refresh_problem(
     for (index, sample) in localized.samples.iter().enumerate() {
         let n = index + 1;
         write_if_changed(
+            contest_dir,
             &case_dir.join(format!("sample_{n}.in")),
             sample.input.as_bytes(),
             &mut changed,
         )?;
         write_if_changed(
+            contest_dir,
             &case_dir.join(format!("sample_{n}.out")),
             sample.output.as_bytes(),
             &mut changed,
@@ -139,7 +154,8 @@ pub fn refresh_problem(
         samples: localized.samples.len(),
     };
     write_if_changed(
-        &dir.join("problem.json"),
+        contest_dir,
+        &case_dir.join("problem.json"),
         serde_json::to_string_pretty(&info)
             .map_err(|e| AppError::env(format!("cannot serialize problem.json: {e}")))?
             .as_bytes(),
@@ -183,37 +199,41 @@ fn remove_stale_samples(case_dir: &Path, keep: usize) -> Result<()> {
 
 /// Writes via sibling tmp + rename so a concurrent `ac test` or
 /// detail view never reads a torn file mid-refresh.
-fn write_or_keep(path: &Path, bytes: &[u8], out: &mut Materialized) -> Result<()> {
+fn write_or_keep(base: &Path, path: &Path, bytes: &[u8], out: &mut Materialized) -> Result<()> {
     if path.exists() {
-        out.kept.push(display_rel(path));
+        out.kept.push(display_rel(base, path));
         return Ok(());
     }
     atomic_write(path, bytes, false)?;
-    out.written.push(display_rel(path));
+    out.written.push(display_rel(base, path));
     Ok(())
 }
 
-fn write_if_changed(path: &Path, bytes: &[u8], changed: &mut Vec<String>) -> Result<()> {
+fn write_if_changed(
+    base: &Path,
+    path: &Path,
+    bytes: &[u8],
+    changed: &mut Vec<String>,
+) -> Result<()> {
     if let Ok(existing) = fs::read(path) {
         if existing == bytes {
             return Ok(());
         }
     }
     atomic_write(path, bytes, false)?;
-    changed.push(display_rel(path));
+    changed.push(display_rel(base, path));
     Ok(())
 }
 
-fn display_rel(path: &Path) -> String {
-    // `<contest>/<label>/<file>` → `<label>/<file>` for readability.
-    let name = path.file_name().map_or_else(
-        || path.display().to_string(),
-        |n| n.to_string_lossy().into_owned(),
-    );
-    match path.parent().and_then(|p| p.file_name()) {
-        Some(dir) => format!("{}/{name}", dir.to_string_lossy()),
-        None => name,
-    }
+/// Path relative to the contest directory (`cases/a/sample_1.in`,
+/// `src/a.rs`) for readability.
+fn display_rel(base: &Path, path: &Path) -> String {
+    path.strip_prefix(base)
+        .map_or_else(
+            |_| path.display().to_string(),
+            |rel| rel.display().to_string(),
+        )
+        .replace('\\', "/")
 }
 
 /// `true` for exhibition/practice tasks that get a statement but no
@@ -257,13 +277,13 @@ mod refresh_tests {
     }
 
     #[test]
-    fn materialize_writes_problem_dir_without_overwriting() {
+    fn materialize_writes_problem_entries_without_overwriting() {
         let (_dir, contest) = temp_contest();
         let statement = statement_with_samples(2);
         let out = materialize_problem(&contest, &statement, "a", true).expect("materialize");
-        assert!(contest.dir.join("a/main.rs").is_file());
-        assert!(contest.dir.join("a/cases/sample_1.in").is_file());
-        assert!(contest.dir.join("a/problem.json").is_file());
+        assert!(contest.dir.join("src/a.rs").is_file());
+        assert!(contest.dir.join("cases/a/sample_1.in").is_file());
+        assert!(contest.dir.join("cases/a/problem.json").is_file());
         assert_ne!(out.written.len(), 0);
         // Second join keeps everything.
         let out2 = materialize_problem(&contest, &statement, "a", true).expect("re-join");
@@ -272,19 +292,19 @@ mod refresh_tests {
     }
 
     #[test]
-    fn statement_only_skips_main_rs() {
+    fn statement_only_skips_solution_scaffold() {
         let (_dir, contest) = temp_contest();
         let mut statement = statement_with_samples(1);
         statement.task = "abc351_ex".to_owned();
         materialize_problem(&contest, &statement, "ex", false).expect("materialize");
-        assert!(!contest.dir.join("ex/main.rs").exists());
-        assert!(contest.dir.join("ex/problem.json").is_file());
+        assert!(!contest.dir.join("src/ex.rs").exists());
+        assert!(contest.dir.join("cases/ex/problem.json").is_file());
     }
 
     #[test]
     fn refresh_prunes_samples_beyond_new_count() {
         let (_dir, contest) = temp_contest();
-        let case_dir = contest.dir.join("a/cases");
+        let case_dir = contest.dir.join("cases/a");
         fs::create_dir_all(&case_dir).expect("mkdir cases");
         // Stale third sample plus a user-added case that must survive.
         fs::write(case_dir.join("sample_3.in"), "old\n").expect("write");
@@ -292,7 +312,8 @@ mod refresh_tests {
         fs::write(case_dir.join("sample_10.in"), "old\n").expect("write");
         fs::write(case_dir.join("extra.in"), "user\n").expect("write");
         // User solution must survive a refresh too.
-        fs::write(contest.dir.join("a/main.rs"), "fn main() {}\n").expect("write main");
+        fs::create_dir_all(contest.dir.join("src")).expect("mkdir src");
+        fs::write(contest.dir.join("src/a.rs"), "fn main() {}\n").expect("write src");
 
         refresh_problem(&contest.dir, "a", &statement_with_samples(2)).expect("refresh");
 
@@ -303,11 +324,11 @@ mod refresh_tests {
         assert!(case_dir.join("sample_2.out").exists());
         assert!(case_dir.join("extra.in").exists());
         assert_eq!(
-            fs::read_to_string(contest.dir.join("a/main.rs")).expect("read main"),
+            fs::read_to_string(contest.dir.join("src/a.rs")).expect("read src"),
             "fn main() {}\n"
         );
         let info: ProblemInfo = crate::json::from_str(
-            &fs::read_to_string(contest.dir.join("a/problem.json")).expect("read json"),
+            &fs::read_to_string(case_dir.join("problem.json")).expect("read json"),
         )
         .expect("parse json");
         assert_eq!(info.samples, 2);
@@ -321,8 +342,8 @@ mod refresh_tests {
         fs::create_dir_all(&outside).expect("mkdir outside");
         let sentinel = outside.join("sentinel.txt");
         fs::write(&sentinel, "do not touch").expect("sentinel");
-        fs::create_dir_all(contest.dir.join("a")).expect("mkdir a");
-        std::os::unix::fs::symlink(&outside, contest.dir.join("a/cases")).expect("symlink");
+        fs::create_dir_all(contest.dir.join("cases")).expect("mkdir cases");
+        std::os::unix::fs::symlink(&outside, contest.dir.join("cases/a")).expect("symlink");
 
         let err = refresh_problem(&contest.dir, "a", &statement_with_samples(1))
             .expect_err("linked cases dir must be refused");
@@ -342,8 +363,8 @@ mod refresh_tests {
         fs::create_dir_all(&outside).expect("mkdir outside");
         let sentinel = outside.join("sentinel.txt");
         fs::write(&sentinel, "do not touch").expect("sentinel");
-        fs::create_dir_all(contest.dir.join("a")).expect("mkdir a");
-        super::super::boundary::junction_for_test(&contest.dir.join("a").join("cases"), &outside);
+        fs::create_dir_all(contest.dir.join("cases")).expect("mkdir cases");
+        super::super::boundary::junction_for_test(&contest.dir.join("cases").join("a"), &outside);
 
         let err = refresh_problem(&contest.dir, "a", &statement_with_samples(1))
             .expect_err("junctioned cases dir must be refused");

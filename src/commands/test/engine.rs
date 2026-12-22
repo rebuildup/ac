@@ -205,14 +205,14 @@ pub(crate) fn execute(
     Ok((reports, skipped))
 }
 
-/// The contest package directory owning `problem` (`<label>/..`).
+/// The contest package directory owning `problem`.
 fn contest_dir(problem: &ProblemRef) -> &Path {
-    problem.dir.parent().unwrap_or(&problem.dir)
+    &problem.package
 }
 
 /// Builds the problem's `[[bin]]` target inside its contest package
 /// and returns `(bin name, executable path)`. The bin name resolves
-/// back from `path = "<label>/main.rs"` so a user-renamed target keeps
+/// back from `path = "src/<label>.rs"` so a user-renamed target keeps
 /// working — and resolution is fail-closed: an unparseable manifest,
 /// a missing target, or duplicate path targets are errors, never a
 /// guess at the label.
@@ -225,10 +225,10 @@ fn build_problem(problem: &ProblemRef, profile: &str) -> Result<(String, PathBuf
             dir.display()
         )));
     }
-    if !problem.main_rs().is_file() {
+    if !problem.source_path().is_file() {
         return Err(AppError::usage(format!(
             "no solution file {} (statement-only problem?)",
-            problem.main_rs().display()
+            problem.source_path().display()
         )));
     }
     let bin = resolve_bin(dir, &problem.label)?;

@@ -17,11 +17,11 @@ pub(crate) fn temp_project() -> (tempfile::TempDir, WorkspaceRoot) {
 /// `abc351` and default settings.
 ///
 /// Problems are synthetic: their `dir` points at a nonexistent
-/// fixture path, so filesystem-backed syncs (results, `main.rs`
+/// fixture path, so filesystem-backed syncs (results, `src/*.rs`
 /// mtimes, `cases/`) find nothing. `problems_sig` stays empty,
 /// matching an empty `temp_project` workspace — `sync` therefore
 /// never rescans over these fixture problems. Tests that need real
-/// on-disk problems must materialize `<contest>/<label>/` packages
+/// on-disk problems must materialize `<contest>/cases/<label>/` packages
 /// themselves.
 pub(crate) fn fixture_state(problems: &[&str]) -> AppState {
     AppState {
@@ -32,7 +32,7 @@ pub(crate) fn fixture_state(problems: &[&str]) -> AppState {
         problems: problems
             .iter()
             .map(|label| ProblemRef {
-                dir: PathBuf::from(format!("/fixture/abc351/{label}")),
+                package: PathBuf::from("/fixture/abc351"),
                 label: (*label).to_owned(),
                 info: ProblemInfo {
                     contest: "abc351".to_owned(),
