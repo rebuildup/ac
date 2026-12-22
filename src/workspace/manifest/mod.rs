@@ -1,13 +1,19 @@
 //! Contest-package `Cargo.toml` management (design doc §5.1).
 //!
 //! ac owns only the `[[bin]]` entries that map problem labels to
-//! `<label>/main.rs`. Manifest edits go through `toml_edit`, so
+//! `src/<label>.rs`. Manifest edits go through `toml_edit`, so
 //! comments, inline comments, quoting styles, and every unrelated
 //! table survive byte-for-byte; unparseable TOML fails closed
 //! instead of being scanned by guesswork. Targets are resolved
-//! *back* from `path = "<label>/main.rs"`, so a user-renamed bin
+//! *back* from `path = "src/<label>.rs"`, so a user-renamed bin
 //! keeps working, and duplicate path targets are an ambiguity
 //! error — never a first-match guess.
+//!
+//! Cargo's own autodiscovery is respected: `src/main.rs`,
+//! `src/lib.rs`, and `src/bin/<name>.rs` are targets cargo builds
+//! without a `[[bin]]` entry, so labels that would collide with
+//! them (`main`, `lib`, or a `src/bin/<label>.rs` already present)
+//! are refused rather than renamed.
 //!
 //! Writes are atomic (sibling tmp + rename via
 //! [`crate::state::atomic_write`]) and every mutation is planned
@@ -90,6 +96,8 @@ fn is_ac_entry(path: &Path, file_type: fs::FileType) -> bool {
         // Cargo output and VCS metadata (worktrees use a `.git`
         // *file*, not a directory).
         "target" | ".git" => file_type.is_dir() || file_type.is_file(),
+        // ac-managed source and case trees.
+        "src" | "cases" => file_type.is_dir(),
         _ => is_problem_dir(path),
     }
 }
@@ -127,7 +135,14 @@ pub fn ensure_adoptable(dir: &Path) -> Result<()> {
     for entry in &entries {
         let path = entry.path();
         // Never adopt or write through symlinked entries.
-        if is_symlink(&path) || !is_ac_entry(&path, entry.file_type().map_err(|e| io(&path, e))?) {
+        if is_symlink(&path) {
+            return Err(AppError::usage(format!(
+                "`{}` is a symlink; refusing to adopt `{}`",
+                path.display(),
+                dir.display()
+            )));
+        }
+        if !is_ac_entry(&path, entry.file_type().map_err(|e| io(&path, e))?) {
             return Err(foreign_package(dir));
         }
     }
@@ -174,7 +189,39 @@ fn package_name(contest: &str) -> String {
 
 /// The `path` ac assigns to a problem label's solution target.
 fn target_path(label: &str) -> String {
-    format!("{label}/main.rs")
+    format!("src/{label}.rs")
+}
+
+/// Labels cargo reserves through autodiscovery or target semantics:
+/// `src/main.rs` is the package's default bin and `src/lib.rs` its
+/// library root, so an explicit `[[bin]]` for either name/path pair
+/// collides. ac refuses these labels instead of renaming.
+fn check_reserved_label(label: &str) -> Result<()> {
+    if matches!(label, "main" | "lib") {
+        return Err(AppError::usage(format!(
+            "problem label `{label}` collides with Cargo's `src/{label}.rs` convention; choose a different official label"
+        )));
+    }
+    Ok(())
+}
+
+/// Filesystem autodiscovery collisions: `src/bin/<label>.rs` is a
+/// bin cargo builds without any `[[bin]]` entry, so registering one
+/// named `label` would produce a duplicate-target error at build
+/// time. Checked against the real tree, not just the manifest.
+fn check_autobin_collision(dir: &Path, label: &str) -> Result<()> {
+    for autobin in [
+        dir.join("src/bin").join(format!("{label}.rs")),
+        dir.join("src/bin").join(label).join("main.rs"),
+    ] {
+        if autobin.is_file() {
+            return Err(AppError::usage(format!(
+                "`{}` is an autodiscovered Cargo bin; move or rename it before joining problem `{label}`",
+                autobin.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Normalizes a manifest `path` value for comparison: backslashes to
@@ -209,15 +256,17 @@ fn bin_entries(doc: &DocumentMut) -> Vec<BinEntry> {
 
 /// Plans bin registration for every `label`: existing path mappings
 /// are reused (user-renamed bins keep working), missing ones are
-/// planned as `name = label, path = "<label>/main.rs"`.
+/// planned as `name = label, path = "src/<label>.rs"`.
 ///
 /// Fails before any write on: a *different* target already named
-/// `label`, duplicate labels in `labels`, or duplicate existing path
-/// targets for the same `<label>/main.rs`.
+/// `label`, duplicate labels in `labels`, duplicate existing path
+/// targets for the same `src/<label>.rs`, or a label Cargo reserves
+/// (`main`/`lib`).
 fn plan_bins(doc: &DocumentMut, labels: &[&str]) -> Result<Vec<BinPlan>> {
     let bins = bin_entries(doc);
     let mut plans = Vec::with_capacity(labels.len());
     for label in labels {
+        check_reserved_label(label)?;
         let want = target_path(label);
         let path_matches: Vec<&BinEntry> = bins
             .iter()
@@ -277,7 +326,7 @@ fn append_bins(doc: &mut DocumentMut, plans: &[BinPlan]) -> Result<()> {
 }
 
 /// Fail-closed bin resolution for execution: exactly one `[[bin]]`
-/// target must map `<label>/main.rs`.
+/// target must map `src/<label>.rs`.
 ///
 /// # Errors
 ///
@@ -321,6 +370,9 @@ pub fn resolve_bin(dir: &Path, label: &str) -> Result<String> {
 ///
 /// Unparseable manifest, name/path collisions.
 pub fn check_bins(dir: &Path, labels: &[&str]) -> Result<()> {
+    for label in labels {
+        check_autobin_collision(dir, label)?;
+    }
     let manifest = dir.join("Cargo.toml");
     let Ok(text) = fs::read_to_string(&manifest) else {
         return Ok(());
@@ -338,6 +390,9 @@ pub fn check_bins(dir: &Path, labels: &[&str]) -> Result<()> {
 ///
 /// I/O failures, missing/unparseable manifest, name/path collisions.
 pub fn ensure_bins(dir: &Path, labels: &[&str]) -> Result<Vec<String>> {
+    for label in labels {
+        check_autobin_collision(dir, label)?;
+    }
     let manifest = dir.join("Cargo.toml");
     let text = fs::read_to_string(&manifest).map_err(|e| {
         io(

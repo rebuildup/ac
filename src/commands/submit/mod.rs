@@ -180,7 +180,7 @@ fn submit_solution_inner(
     let client = Client::new(root.clone());
     client.ensure_authenticated()?;
 
-    let source_path = problem.main_rs();
+    let source_path = problem.source_path();
     if !source_path.is_file() {
         return Err(AppError::usage(format!(
             "no solution file {}",

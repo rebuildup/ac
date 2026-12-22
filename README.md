@@ -2,7 +2,7 @@
 
 AtCoder の Rust 向け CLI・TUI です。問題文はブラウザで読み、解答はいつものエディタで書きます。ターミナルではサンプルの実行、出力の比較、提出、判定の確認ができます。
 
-**1 コンテストが 1 つの Cargo プロジェクトです。** A 問題の解答は `abc350/a/main.rs` に、B 問題は `abc350/b/main.rs` に置きます。コンテストのフォルダだけを取り出しても、Cargo でビルド・実行できます。
+**1 コンテストが 1 つの Cargo プロジェクトです。** A 問題の解答は `abc350/src/a.rs` に、B 問題は `abc350/src/b.rs` に置き、ケースと問題情報は `abc350/cases/a/` にまとめます。コンテストのフォルダだけを取り出しても、Cargo でビルド・実行できます。
 
 [配布ファイル](https://github.com/rebuildup/ac/releases) · [crates.io](https://crates.io/crates/atcoder-cli) · [TUI のキー操作](#tui) · [旧版からの移行](#migration)
 
@@ -46,7 +46,7 @@ cargo install atcoder-cli --version 2.0.0 --locked
 ac init
 ac doctor
 ac join abc350_a
-nvim abc350/a/main.rs
+nvim abc350/src/a.rs
 ```
 
 `nvim` は好きなエディタに置き換えられます。解答を書いて保存したら、同じディレクトリから実行します。
@@ -63,32 +63,33 @@ atcoder/
 ├── .ac/                  設定、セッション、実行結果
 ├── abc350/
 │   ├── Cargo.toml
-│   ├── a/
-│   │   ├── main.rs
-│   │   ├── cases/
-│   │   │   ├── sample_1.in
-│   │   │   └── sample_1.out
-│   │   └── problem.json
-│   └── b/
+│   ├── src/
+│   │   ├── a.rs
+│   │   └── b.rs
+│   └── cases/
+│       └── a/
+│           ├── sample_1.in
+│           ├── sample_1.out
+│           └── problem.json
 └── abc351/
     ├── Cargo.toml
-    └── a/
+    └── src/a.rs
 ```
 
-`abc350/a/` に移動すると、引数なしの `ac test` でその問題を実行できます。作業ディレクトリに複数の A 問題がある場合は、`abc350_a` のように問題を指定してください。
+`abc350/cases/a/` に移動すると、引数なしの `ac test` でその問題を実行できます。作業ディレクトリに複数の A 問題がある場合は、`abc350_a` のように問題を指定してください。
 
 ### Cargo だけで実行する
 
 `abc350/` に移動し、入力を渡して標準出力を確認します。親の `.ac/` や `ac` コマンドは不要です。
 
 ```sh
-cargo run --quiet --bin a < a/cases/sample_1.in
+cargo run --quiet --bin a < cases/a/sample_1.in
 ```
 
 PowerShell では次のように入力を渡せます。
 
 ```powershell
-Get-Content -Raw a/cases/sample_1.in | cargo run --quiet --bin a
+Get-Content -Raw cases/a/sample_1.in | cargo run --quiet --bin a
 ```
 
 <a id="tui"></a>
@@ -135,7 +136,7 @@ ac submit abc350_a
 
 ## v0.5 系からの移行
 
-旧版の作業ディレクトリはそのまま保存してください。v2 は旧レイアウトを自動変換しません。新しいディレクトリで `ac init` と `ac join` を実行し、必要な解答を対応する問題の `main.rs` に移してください。
+旧版の作業ディレクトリはそのまま保存してください。v2 は旧レイアウトを自動変換しません。新しいディレクトリで `ac init` と `ac join` を実行し、必要な解答を対応する問題の `src/<label>.rs` に移してください。v2.0.0 の `<label>/main.rs` 形式の contest package も同様に拒否されるため、`src/<label>.rs` + `cases/<label>/` へ移すか package を作り直してください。
 
 旧版の `ac-*` ライブラリ18件は保守を終了し、v2 では使用していません。新しいプロジェクトの依存先には追加しないでください。[旧版のソース](https://github.com/rebuildup/ac/tree/legacy-v0-5) と [対象パッケージ一覧](https://github.com/rebuildup/ac-legacy-retirement/blob/main/RETIREMENT.md) を参照できます。
 

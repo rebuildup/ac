@@ -61,12 +61,21 @@ pub(super) fn workspace_signature(project: &WorkspaceRoot) -> BTreeMap<PathBuf, 
         }
     }
     for contest in list_contests(project) {
-        if let Ok(entries) = fs::read_dir(&contest.dir) {
+        let cases = contest.dir.join("cases");
+        if let Ok(entries) = fs::read_dir(&cases) {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if is_problem_dir(&path) {
                     insert(path.join("problem.json"), &mut sig);
                 }
+            }
+        }
+        // `src/<label>.rs` mtimes feed the save-age/auto-test
+        // signature below; include them so a new solution file
+        // rescans the workspace.
+        if let Ok(entries) = fs::read_dir(contest.dir.join("src")) {
+            for entry in entries.flatten() {
+                insert(entry.path(), &mut sig);
             }
         }
     }
@@ -218,12 +227,13 @@ impl AppState {
             .retain(|key, _| self.results_mtimes.contains_key(key));
     }
 
-    /// Stats every joined problem's `main.rs` for save ages and feeds
-    /// the auto-test debounce (FR-003). Keyed by problem key.
+    /// Stats every joined problem's `src/<label>.rs` for save ages
+    /// and feeds the auto-test debounce (FR-003). Keyed by problem
+    /// key.
     fn sync_sources(&mut self) {
         let mut mtimes = BTreeMap::new();
         for problem in &self.problems {
-            if let Ok(mtime) = fs::metadata(problem.main_rs()).and_then(|m| m.modified()) {
+            if let Ok(mtime) = fs::metadata(problem.source_path()).and_then(|m| m.modified()) {
                 mtimes.insert(problem.key(), mtime);
             }
         }
@@ -284,7 +294,7 @@ impl AppState {
         }
     }
 
-    /// Auto-follow: the newest event wins — a `main.rs` save
+    /// Auto-follow: the newest event wins — a `src/<label>.rs` save
     /// (nvim/CLI write) or an activity start. Applies only when the
     /// config enables auto-follow AND the mode is [`Follow::Auto`].
     pub(super) fn sync_follow(&mut self) {

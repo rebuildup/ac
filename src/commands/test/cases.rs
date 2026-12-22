@@ -127,8 +127,8 @@ mod tests {
     use std::fs;
 
     fn fixture(dir: &tempfile::TempDir, label: &str) -> ProblemRef {
-        let problem_dir = dir.path().join("abc351").join(label);
-        fs::create_dir_all(problem_dir.join("cases")).expect("mkdir cases");
+        let problem_dir = dir.path().join("abc351").join("cases").join(label);
+        fs::create_dir_all(&problem_dir).expect("mkdir cases");
         fs::write(
             problem_dir.join("problem.json"),
             serde_json::to_string(&ProblemInfo {

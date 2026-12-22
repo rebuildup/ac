@@ -83,7 +83,7 @@ fn header_strip(
             theme.primary().add_modifier(Modifier::BOLD),
         ),
         Span::styled(format!("({})", entry.display()), theme.muted()),
-        chip_span(&format!(" {}/main.rs ", entry.display()), theme),
+        chip_span(&format!(" {} ", entry.source_display()), theme),
     ];
     if let Some(tl) = &info.time_limit {
         spans.push(chip_span(&format!(" TL {tl} "), theme));

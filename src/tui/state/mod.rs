@@ -2,10 +2,10 @@
 //!
 //! The panel polls `.ac/` every tick: `activities/<pid>-<seq>.json`
 //! (parallel CLI *and* TUI jobs), `results/<contest>/<task>.json`,
-//! `session.json`, `config.json`, each problem's `main.rs` mtime,
-//! and the selected problem's `cases/` I/O files. The problem list
-//! itself is derived from the filesystem (`<contest>/<label>/`
-//! packages) and re-scanned only when [`sync::workspace_signature`]
+//! `session.json`, `config.json`, each problem's `src/<label>.rs`
+//! mtime, and the selected problem's `cases/<label>/` I/O files.
+//! The problem list itself is derived from the filesystem
+//! (`<contest>/cases/<label>/` + `src/<label>.rs`) and re-scanned only when [`sync::workspace_signature`]
 //! detects a change. Auto-follow tracks the newest solution save
 //! and the newest CLI/TUI activity; `auto_test_on_save` debounces
 //! saves into background test jobs. Overlay (palette/settings/modal)
@@ -45,7 +45,7 @@ const TOAST_ERR_TTL_MS: u64 = 8_000;
 /// How the active problem is chosen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Follow {
-    /// Track the newest `main.rs` save or activity problem key.
+    /// Track the newest `src/<label>.rs` save or activity problem key.
     Auto,
     /// User-selected problem; auto-follow suspended until `a`.
     Pin,
@@ -182,7 +182,7 @@ pub struct AppState {
     /// Per-problem results mirrored from `.ac/results/`, keyed by
     /// the `contest/task` problem key.
     pub results: BTreeMap<String, ProblemResults>,
-    /// `<contest>/<label>/main.rs` mtimes for save-age display, keyed
+    /// `<contest>/src/<label>.rs` mtimes for save-age display, keyed
     /// by problem key.
     pub src_mtimes: BTreeMap<String, SystemTime>,
     /// Detail data for the selected problem.
@@ -225,7 +225,7 @@ pub struct AppState {
     pub(crate) follow_seen: Option<(u64, String)>,
     /// Signature `(problem key, max case-file mtime ms)` of `detail`.
     pub(crate) detail_sig: Option<(String, u64)>,
-    /// `main.rs` mtimes (unix ms) seen at last sync (auto-test
+    /// `src/<label>.rs` mtimes (unix ms) seen at last sync (auto-test
     /// debounce input).
     pub(crate) last_src_ms: BTreeMap<String, u64>,
     /// Per-problem auto-test due times (unix ms), keyed by problem
@@ -365,7 +365,7 @@ impl AppState {
             .count()
     }
 
-    /// `main.rs` save time for the rail's age column, by problem key.
+    /// `src/<label>.rs` save time for the rail's age column, by problem key.
     #[must_use]
     pub fn src_mtime(&self, key: &str) -> Option<SystemTime> {
         self.src_mtimes.get(key).copied()

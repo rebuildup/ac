@@ -154,19 +154,19 @@ atcoder/                    # user-owned collection root
     Cargo.toml              # [package] + 明示 [[bin]] + ユーザー依存
     Cargo.lock              # 通常の Cargo 生成 lock
     .gitignore              # /target 等
-    a/                      # 1 問題 = 1 ディレクトリ
-      main.rs
-      cases/
+    src/
+      a.rs                  # 問題 a の解答ソース([[bin]] path)
+      b.rs
+    cases/                  # 問題ケース + 公式メタデータの集合
+      a/
         sample_1.in / .out   # + ユーザー追加ケース
-      problem.json          # 公式 task 識別・制約の最小メタデータ
-    b/
-      main.rs
-      cases/
-      problem.json
+        problem.json        # 公式 task 識別・制約の最小メタデータ
+      b/
+        ...
   abc351/
     Cargo.toml
-    a/
-      main.rs
+    src/a.rs
+    cases/a/
     ...
 ```
 
@@ -177,16 +177,22 @@ atcoder/                    # user-owned collection root
   生成マニフェストはルートパッケージとして `[workspace]` テーブルを
   持ち、祖先 workspace への吸収・設定継承を防ぐ。`src/lib.rs` 等の
   ダミーは置かない。
-- 問題ターゲットは `a/main.rs` のように問題ディレクトリ内に置き、
-  `Cargo.toml` に `[[bin]] name = "a", path = "a/main.rs"` を
-  明示する。`cargo build --bin a`・`cargo run --bin a`・
-  rust-analyzer が ac なしでそのまま動く。ac 固有のビルド設定・
-  依存・runner は生成しない。
+- 問題の解答ソースは Cargo 標準の `src/<label>.rs` に置き、
+  `Cargo.toml` に `[[bin]] name = "<label>", path = "src/<label>.rs"`
+  を明示する。ケースと公式メタデータは `cases/<label>/`(`sample_N.*`
+  + ユーザー追加ケース + `problem.json`)に集約する。問題 1 件が
+  `src/` と `cases/` の 2 箇所に現れるのはこの対応だけであり、
+  それ以外の ac 固有ディレクトリは作らない。
+- `cargo build --bin a`・`cargo run --bin a`・rust-analyzer が
+  ac なしでそのまま動く。ac 固有のビルド設定・依存・runner は
+  生成しない。
 - ac はマニフェストを**冪等に更新**する: 不足する `[[bin]]` のみ
   追加し、ユーザーの依存・コメント・設定・独自ターゲットを保持
-  する。同名 bin の path 衝突など解釈不能な競合は明確に失敗する。
-  ユーザーが bin を改名しても、`path = "<label>/main.rs"` から
-  ターゲットを逆引きして `ac test`/`ac submit` は動く。
+  する。同名 bin の path 衝突・解釈不能な TOML・Cargo の予約名
+  (`main`/`lib`)・`src/bin/<label>.rs` 等の autodiscovery 衝突は
+  明確に失敗し、改名や推測で回避しない。ユーザーが bin を改名
+  しても、`path = "src/<label>.rs"` からターゲットを逆引きして
+  `ac test`/`ac submit` は動く。
 - 問題ディレクトリ名(label)はコンテスト公式の問題識別子
   (tasks 表の問題列、例: `A`→`a`)を正規化したもの。task ID の
   末尾を機械的に切るのではなく、取得した公式識別子を使う。
@@ -197,9 +203,9 @@ atcoder/                    # user-owned collection root
   `{contest, task, url, time_limit, memory_limit, score, samples}`。
   文面スナップショット(`problem.md`)は持たない — 文面・editorial
   はブラウザが正本(§8.5)であり、ac はローカルに重複した問題文を
-  要求しない。`main.rs`・ユーザーケース・マニフェストは ac の
-  管理対象外であり、`ac get` は `cases/` のサンプルと
-  `problem.json` の制約だけを更新し `main.rs` に触れない。
+  要求しない。`src/<label>.rs`・ユーザーケース・マニフェストは ac の
+  管理対象外であり、`ac get` は `cases/<label>/` のサンプルと
+  `problem.json` の制約だけを更新し `src/<label>.rs` に触れない。
 - 問題 identity は `(contest, task)` の複合であり、大域 slug では
   ない。`abc350/a` と `abc351/a` は別問題として共存し、`a-2`
   のような連番リネームは存在しない。
@@ -214,14 +220,15 @@ atcoder/                    # user-owned collection root
 - manifest の `[[bin]]` 管理は実 TOML パーサ(`toml_edit`)で行い、
   コメント・inline table・引用符・ユーザーの任意テーブルを
   保持する。パース不能な TOML は推測走査せず失敗とする。
-  `path = "<label>/main.rs"` からの逆引きは一意一致のみ有効で、
+  `path = "src/<label>.rs"` からの逆引きは一意一致のみ有効で、
   重複・不在は fail-closed(`ac test`/`ac submit` は label 名への
   フォールバックをしない)。
 - `ac join` は書き込み前に全 item の衝突(ラベル重複・大小文字
-  畳み込み・別 task を名乗る既存問題ディレクトリ・symlink・
+  畳み込み・別 task を名乗る既存ケースディレクトリ・symlink・
   manifest 衝突)を検証し、いずれかが失敗すればワークスペースを
-  一切変更しない。`main.rs` が実在するときだけ `[[bin]]` を登録し、
-  statement-only 問題や削除済み解答に壊れたターゲットを残さない。
+  一切変更しない。`src/<label>.rs` が実在するときだけ `[[bin]]` を
+  登録し、statement-only 問題や削除済み解答に壊れたターゲットを
+  残さない。
   join は `sample_N.*` を削除しない — 余剰サンプルの刈り込みは
   `ac get` のみが行う。
 
@@ -249,18 +256,20 @@ cwd から操作対象を一意に解決する。境界は「`.ac/` を持つ最
 
 - collection cwd: `ac join abc350` が `abc350/` を生成。
   `ac join abc351_a` はそのコンテストと選択問題のみ作成/更新。
-  問題指定は `abc350/a`(dir/label)または公式 task ID
-  (`abc350_a`)で一意に解決する。
+  問題指定は `abc350/a`(contest/label)・`abc350/src/a.rs`
+  (ソースパス)または公式 task ID(`abc350_a`)で一意に解決する。
 - contest cwd(`abc350/` 内): `ac test a`・`ac submit a` はその
   コンテスト内でのみ解決する。裸の `ac test`/`ac get` はその
   コンテスト全問題、`ac submit` は問題が 1 つのときのみ自動解決。
-- problem cwd(`abc350/a/` 内): `ac test`/`ac submit` はその問題。
-  selector を付けた場合は属するコンテスト内で解決する。
+  `src/a.rs` も同スコープ内の selector として解決する。
+- problem cwd(`abc350/cases/a/` 内): `ac test`/`ac submit` はその
+  問題。selector を付けた場合は属するコンテスト内で解決する。
 - 一意に定まらない対象(複数コンテストに同名 label 等)は推測せず
   ambiguous エラーで候補を列挙する。submit は特に対象を推測しない。
-  selector は `contest/label`(dir 形式)・`contest/task`(公式 identity
-  key、改名済み standalone package も解決)・公式 task ID・contest
-  名・裸 label の順で解決する。
+  selector は `src/<label>.rs`・`<contest>/src/<label>.rs`(ソース
+  パス、大小文字非区別)・`contest/label`(dir 形式)・`contest/task`
+  (公式 identity key、改名済み standalone package も解決)・公式
+  task ID・contest 名・裸 label の順で解決する。
 - CLI と TUI は同一の scope resolver を共有し、TUI 独自の
   フォールバック・別名規則を持たない。TUI のジョブ selector と
   結果キーは `contest/task` の複合 identity を使い、裸 label や
@@ -317,12 +326,13 @@ contest project のファイル群から再構成できる)。
   祖先に `.ac/` がある場合は既存 workspace 内とみなし拒否する。
 - `ac join <target>` は contest package を `<root>/<contest>/` に
   生成/更新する。全問題 join は tasks 表の公式識別子で label を
-  決め、問題ごとに `<label>/`(`main.rs` 雛形 + `cases/` サンプル +
-  `problem.json`)と `[[bin]]` を作る。単一問題 join はその
-  コンテスト package と選択問題のみを作る/更新する。task は
-  コンテスト公式 task 表に列挙されているものに限り、表に無い
-  task ID は推測で文面を取りに行かず明示的に失敗する。既存の
-  `main.rs`・ユーザーケース・マニフェスト内容は上書きしない。
+  決め、問題ごとに `src/<label>.rs`(解答雛形)と
+  `cases/<label>/`(`sample_N.*` + `problem.json`)と `[[bin]]` を
+  作る。単一問題 join はそのコンテスト package と選択問題のみを
+  作る/更新する。task はコンテスト公式 task 表に列挙されている
+  ものに限り、表に無い task ID は推測で文面を取りに行かず明示的に
+  失敗する。既存の `src/<label>.rs`・ユーザーケース・マニフェスト
+  内容は上書きしない。
 - contest package は単一コンテストの容器である。既に他コンテスト
   の問題を保持する package への join、同一 `(contest, task)` を
   別 label ディレクトリが既に claim している状態での join は、
@@ -341,9 +351,10 @@ contest project のファイル群から再構成できる)。
   (`/register` への POST)を一切行わず、practice 相当として文面・
   ケース取得だけを行う。開いているコンテストに限り登録フローを
   実行し、登録済みかどうかは事前に確認する。
-- `ac get [problem]` は `cases/` のサンプルと `problem.json` の
-  制約・サンプル数を更新する。`main.rs` とユーザー追加ケースは
-  保持し、サンプル数が減った場合のみ余剰 `sample_N.*` を除去する。
+- `ac get [problem]` は `cases/<label>/` のサンプルと
+  `problem.json` の制約・サンプル数を更新する。`src/<label>.rs` と
+  ユーザー追加ケースは保持し、サンプル数が減った場合のみ余剰
+  `sample_N.*` を除去する。
 - 状態は JSON + atomic rename で保存する。SQLite は導入しない
   (現規模で必要性が証明されていない)。
 - `bridge.json` の port は初回に乱数決定して永続化し、bind 失敗時のみ
@@ -379,6 +390,14 @@ default config 生成・ネットワークアクセスのいずれの副作用�
 先に失敗する(commit 側でも lock 下で再検査する)。既存バイトは
 一切変更しない。ユーザーは新しい collection ディレクトリで
 `ac init` からやり直す(§5.4)。
+
+置き換えられた v2.0.0 の問題レイアウト(package 直下の
+`<label>/main.rs` + `<label>/cases/` + `<label>/problem.json`)を
+持つ contest package も同じく**検出のみで拒否**する。問題
+ディレクトリを `cases/<label>/` へ、解答ソースを `src/<label>.rs`
+へ移し `[[bin]]` の `path` を更新するか、package を削除して
+`ac join` をやり直す。新旧レイアウトの混在は認めず、一覧走査・
+selector 解決・join のいずれの経路でも同じ拒否エラーになる。
 
 ## 6. macOS / Windows 共通設計
 

@@ -10,14 +10,14 @@ fn package_name_sanitizes_contest_ids() {
 
 #[test]
 fn parse_bins_reads_only_bin_tables() {
-    let text = "[package]\nname = \"x\"\n\n[dependencies]\nserde = \"1\"\n\n[[bin]]\nname = \"a\"\npath = \"a/main.rs\"\n\n[profile.dev]\nopt-level = 1\n\n[[bin]]\nname = \"custom\"\npath = \"src/custom.rs\"\n";
+    let text = "[package]\nname = \"x\"\n\n[dependencies]\nserde = \"1\"\n\n[[bin]]\nname = \"a\"\npath = \"src/a.rs\"\n\n[profile.dev]\nopt-level = 1\n\n[[bin]]\nname = \"custom\"\npath = \"src/custom.rs\"\n";
     let doc = parse_manifest(text).expect("toml");
     assert_eq!(
         bin_entries(&doc),
         vec![
             BinEntry {
                 name: "a".to_owned(),
-                path: "a/main.rs".to_owned()
+                path: "src/a.rs".to_owned()
             },
             BinEntry {
                 name: "custom".to_owned(),
@@ -32,13 +32,13 @@ fn parse_bins_handles_comments_and_quoting() {
     // Inline comments, quoted keys, and `[[ bin ]]` spacing are
     // all real TOML — the old line scanner misread several of
     // these shapes.
-    let text = "[[bin]] # trailing comment\nname = \"a\" # the a problem\npath = 'a/main.rs'\n";
+    let text = "[[bin]] # trailing comment\nname = \"a\" # the a problem\npath = 'src/a.rs'\n";
     let doc = parse_manifest(text).expect("toml");
     assert_eq!(
         bin_entries(&doc),
         vec![BinEntry {
             name: "a".to_owned(),
-            path: "a/main.rs".to_owned()
+            path: "src/a.rs".to_owned()
         }]
     );
     // A `[bin]` *table* (not `[[bin]]`) is not a bin array — cargo
@@ -74,7 +74,7 @@ fn ensure_bins_batch_writes_once() {
     assert_eq!(names, ["a", "b", "ex-1"]);
     let text = fs::read_to_string(dir.path().join("Cargo.toml")).expect("read");
     assert_eq!(text.matches("[[bin]]").count(), 3);
-    assert!(text.contains("path = \"ex-1/main.rs\""));
+    assert!(text.contains("path = \"src/ex-1.rs\""));
 }
 
 #[test]
@@ -92,7 +92,7 @@ fn ensure_bins_preserves_user_content() {
     assert!(text.contains("# user comment"));
     assert!(text.contains("anyhow = \"1\""));
     assert!(text.contains("name = \"b\""));
-    assert!(text.contains("path = \"b/main.rs\""));
+    assert!(text.contains("path = \"src/b.rs\""));
 }
 
 #[test]
@@ -102,7 +102,7 @@ fn resolve_bin_resolves_renamed_target_by_path() {
     let manifest = dir.path().join("Cargo.toml");
     fs::write(
         &manifest,
-        "[package]\nname = \"abc350\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n\n[[bin]]\nname = \"my-a\"\npath = \"./a/main.rs\"\n",
+        "[package]\nname = \"abc350\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n\n[[bin]]\nname = \"my-a\"\npath = \"./src/a.rs\"\n",
     )
     .expect("write");
     assert_eq!(resolve_bin(dir.path(), "a").expect("resolve"), "my-a");
@@ -147,7 +147,7 @@ fn resolve_bin_fails_on_duplicate_path_targets() {
     let manifest = dir.path().join("Cargo.toml");
     fs::write(
         &manifest,
-        "[package]\nname = \"abc350\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n\n[[bin]]\nname = \"one\"\npath = \"a/main.rs\"\n\n[[bin]]\nname = \"two\"\npath = \"./a/main.rs\"\n",
+        "[package]\nname = \"abc350\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n\n[[bin]]\nname = \"one\"\npath = \"src/a.rs\"\n\n[[bin]]\nname = \"two\"\npath = \"./src/a.rs\"\n",
     )
     .expect("write");
     let err = resolve_bin(dir.path(), "a").expect_err("ambiguous");
@@ -195,4 +195,28 @@ fn adoptable_accepts_empty_skeleton_and_package() {
     fs::create_dir_all(&broken).expect("mkdir");
     fs::write(broken.join("Cargo.toml"), "[[[not toml").expect("write");
     assert!(ensure_adoptable(&broken).is_err());
+}
+
+#[test]
+fn ensure_bins_refuses_reserved_and_autobin_labels() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    ensure_package(dir.path(), "abc350").expect("package");
+    // `src/main.rs`/`src/lib.rs` are Cargo's own roots: an explicit
+    // `[[bin]]` for either label collides and is refused, not renamed.
+    for label in ["main", "lib"] {
+        let err = ensure_bins(dir.path(), &[label]).expect_err("reserved label");
+        assert!(err.to_string().contains("collides"), "{err}");
+    }
+    // `src/bin/<label>.rs` and `src/bin/<label>/main.rs` are bins
+    // cargo autodiscovers — registering `[[bin]]` for the same label
+    // would duplicate the target at build time.
+    fs::create_dir_all(dir.path().join("src/bin")).expect("mkdir src/bin");
+    fs::write(dir.path().join("src/bin/a.rs"), "fn main() {}\n").expect("autobin");
+    let err = ensure_bins(dir.path(), &["a"]).expect_err("autobin collision");
+    assert!(err.to_string().contains("autodiscovered"), "{err}");
+    assert!(check_bins(dir.path(), &["a"]).is_err());
+    fs::remove_file(dir.path().join("src/bin/a.rs")).expect("rm autobin");
+    fs::create_dir_all(dir.path().join("src/bin/a")).expect("mkdir src/bin/a");
+    fs::write(dir.path().join("src/bin/a/main.rs"), "fn main() {}\n").expect("autobin dir");
+    assert!(check_bins(dir.path(), &["a"]).is_err());
 }
