@@ -268,3 +268,81 @@ fn source_path_selector_inside_contest_scope() {
     let p = select_problems(&scope, Some("src/b.rs")).expect("src selector");
     assert_eq!(p[0].task(), "abc350_b");
 }
+
+#[test]
+fn windows_backslash_source_selectors_resolve() {
+    let (_dir, root) = root_with(&[("abc350", &[("a", "abc350_a"), ("b", "abc350_b")])]);
+    let scope = resolve_scope(&root, &root.root.join("abc350")).expect("scope");
+    // `src\a.rs` is the Windows spelling of `src/a.rs`.
+    let p = select_problems(&scope, Some("src\\a.rs")).expect("backslash selector");
+    assert_eq!(p[0].task(), "abc350_a");
+    let p = select_problems(&scope, Some("abc350\\src\\b.rs")).expect("qualified");
+    assert_eq!(p[0].task(), "abc350_b");
+}
+
+#[test]
+fn invalid_problem_metadata_errors_instead_of_widening() {
+    let (_dir, root) = root_with(&[("abc350", &[("a", "abc350_a")])]);
+    let problem_dir = root.root.join("abc350/cases/a");
+    fs::write(problem_dir.join("problem.json"), "not json").expect("corrupt");
+    // cwd inside the broken problem dir must error — never fall
+    // back to contest scope and run the whole contest.
+    let err = resolve_scope(&root, &problem_dir).expect_err("invalid metadata");
+    assert!(
+        err.to_string().contains("invalid problem directory"),
+        "{err}"
+    );
+    // A `problem.json` that is itself a directory is just as invalid.
+    fs::remove_file(problem_dir.join("problem.json")).expect("rm");
+    fs::create_dir(problem_dir.join("problem.json")).expect("mkdir json");
+    assert!(resolve_scope(&root, &problem_dir).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_problem_dir_and_metadata_error_instead_of_widening() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    init_project(dir.path()).expect("init");
+    let root = WorkspaceRoot {
+        root: dir.path().to_path_buf(),
+        ac_dir: dir.path().join(".ac"),
+    };
+    package(dir.path(), "abc350", &[("a", "abc350_a")]);
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(&outside).expect("mkdir outside");
+
+    // A symlinked `cases/<label>` must error, not widen to contest.
+    let link = root.root.join("abc350/cases/b");
+    std::os::unix::fs::symlink(&outside, &link).expect("symlink dir");
+    let err = resolve_scope(&root, &link).expect_err("linked problem dir");
+    assert!(err.to_string().contains("symlink/junction"), "{err}");
+
+    // A linked `problem.json` inside a real dir must error too.
+    let real = root.root.join("abc350/cases/c");
+    fs::create_dir_all(&real).expect("mkdir c");
+    let target = outside.join("problem.json");
+    write_problem(&outside, "abc350", "abc350_c", "c");
+    std::os::unix::fs::symlink(&target, real.join("problem.json")).expect("symlink json");
+    let err = resolve_scope(&root, &real).expect_err("linked metadata");
+    assert!(err.to_string().contains("symlink/junction"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_contest_dir_errors_instead_of_collection_scope() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    init_project(dir.path()).expect("init");
+    let root = WorkspaceRoot {
+        root: dir.path().to_path_buf(),
+        ac_dir: dir.path().join(".ac"),
+    };
+    package(dir.path(), "abc350", &[("a", "abc350_a")]);
+    let outside = dir.path().join("outside-contest");
+    fs::create_dir_all(&outside).expect("mkdir outside");
+    let link = root.root.join("linked");
+    std::os::unix::fs::symlink(&outside, &link).expect("symlink");
+    let nested = link.join("deeper");
+    fs::create_dir_all(&nested).expect("mkdir nested");
+    let err = resolve_scope(&root, &nested).expect_err("linked contest dir");
+    assert!(err.to_string().contains("symlink/junction"), "{err}");
+}

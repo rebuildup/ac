@@ -229,6 +229,13 @@ fn select_targets(
 /// local run needs. Reasons name the actual gap so bare `ac test`
 /// does not misreport a missing scaffold as missing test cases.
 fn untestable_reason(problem: &ProblemRef) -> Option<String> {
+    // A linked package/metadata/source/case entry is untestable —
+    // the explicit-selector path fails hard in `build_problem`,
+    // while scope defaults skip it like any other untestable
+    // problem (design doc §5.6).
+    if problem.verify_files().is_err() {
+        return Some("linked file in problem package".to_owned());
+    }
     if !problem.source_path().is_file() {
         return Some(format!("missing src/{}.rs", problem.label));
     }

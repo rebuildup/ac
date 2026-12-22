@@ -89,6 +89,15 @@ fn package_dir(root: &Path, name: &str) -> PathBuf {
     dir
 }
 
+/// A recognized contest package (manifest + one valid problem) is
+/// adoptable without the deep skeleton scan — per-item counterpart
+/// rules in `validate_items` are what guard it.
+fn recognized_package(project: &WorkspaceRoot) -> PathBuf {
+    let contest_dir = package_dir(&project.root, "abc351");
+    write_problem(&contest_dir.join("cases/z"), "abc351", "abc351_z");
+    contest_dir
+}
+
 /// Builds a pre-#774 flat-layout root and returns the project plus
 /// the sentinel bytes that must survive any refused join untouched.
 fn legacy_root() -> (
@@ -336,23 +345,24 @@ fn join_refuses_symlinked_src_dir() {
 }
 
 #[test]
-fn join_adopts_plain_directory_without_clobbering() {
+fn join_refuses_nonempty_unrecognized_case_slot() {
     let (_dir, project) = temp_root();
-    let contest_dir = package_dir(&project.root, "abc351");
-    // Inside an already-valid package a plain directory named like
-    // the label is adopted — every pre-existing file is kept.
-    write_problem(&contest_dir.join("cases/z"), "abc351", "abc351_z");
+    let contest_dir = recognized_package(&project);
+    // Inside an already-valid package a `cases/<label>/` directory
+    // holding files but no `problem.json` is unverified content —
+    // refused, and every byte is preserved.
     fs::create_dir_all(contest_dir.join("cases/a")).expect("mkdir a");
     fs::write(contest_dir.join("cases/a/notes.txt"), "user file").expect("user file");
 
-    commit_joins(&project, pending_contest("abc351", &[("abc351_a", "a")]))
-        .expect("adopt plain directory");
+    let err = commit_joins(&project, pending_contest("abc351", &[("abc351_a", "a")]))
+        .expect_err("unverified case slot must be refused");
+    assert!(err.to_string().contains("no valid problem.json"), "{err}");
     assert_eq!(
         fs::read_to_string(contest_dir.join("cases/a/notes.txt")).expect("user file"),
         "user file"
     );
-    assert!(contest_dir.join("cases/a/problem.json").is_file());
-    assert!(contest_dir.join("src/a.rs").is_file());
+    assert!(!contest_dir.join("cases/a/problem.json").exists());
+    assert!(!contest_dir.join("src/a.rs").exists());
 }
 
 #[test]
@@ -381,108 +391,4 @@ fn standalone_root_rejects_foreign_contest_join() {
     assert!(!dir.path().join("src/a.rs").exists());
 }
 
-/// Builds a package still carrying the replaced v2.0.0 layout:
-/// `<label>/` at package top level holding `problem.json`,
-/// `main.rs`, and `cases/` — the shape #793 retires.
-fn previous_layout_package(project: &WorkspaceRoot) -> PathBuf {
-    let contest_dir = package_dir(&project.root, "abc351");
-    write_problem(&contest_dir.join("a"), "abc351", "abc351_a");
-    fs::create_dir_all(contest_dir.join("a/cases")).expect("mkdir a/cases");
-    fs::write(contest_dir.join("a/main.rs"), "fn main() {}\n").expect("main.rs");
-    contest_dir
-}
-
-#[test]
-fn join_refuses_previous_layout_package() {
-    let (_dir, project) = temp_root();
-    let contest_dir = previous_layout_package(&project);
-
-    let err = commit_joins(&project, pending_problem("abc351", "abc351_b", "b"))
-        .expect_err("previous layout must be refused");
-    assert!(err.to_string().contains("replaced v2.0.0 layout"), "{err}");
-    // Nothing was migrated or mixed in: no `src/`, no `cases/`,
-    // and the old entries are byte-identical.
-    assert!(!contest_dir.join("src").exists());
-    assert!(!contest_dir.join("cases").exists());
-    assert!(contest_dir.join("a/main.rs").is_file());
-    assert!(contest_dir.join("a/problem.json").is_file());
-}
-
-#[test]
-fn join_target_refuses_previous_layout_before_side_effects() {
-    let (_dir, project) = temp_root();
-    let contest_dir = previous_layout_package(&project);
-
-    let err = super::join_target(&project, "abc351_b", &|_| {}, &|_| {})
-        .expect_err("entry must refuse previous layout");
-    assert!(err.to_string().contains("replaced v2.0.0 layout"), "{err}");
-    assert!(!project.ac_dir.join("activities").exists());
-    assert!(!project.ac_dir.join("config.json").exists());
-    assert!(contest_dir.join("a/main.rs").is_file());
-}
-
-#[test]
-fn ensure_package_still_produces_adoptable_project() {
-    // Sanity: the contest dir helper used above yields a package
-    // `ensure_adoptable` accepts (guards against fixture drift).
-    let dir = tempfile::tempdir().expect("tempdir");
-    let contest_dir = package_dir(dir.path(), "abc351");
-    let project = ContestProject {
-        dir: contest_dir,
-        name: "abc351".to_owned(),
-    };
-    crate::workspace::manifest::ensure_adoptable(&project.dir).expect("adoptable");
-}
-
-#[test]
-fn join_refuses_task_claimed_by_another_package() {
-    let (_dir, project) = temp_root();
-    // A copied/renamed package elsewhere in the collection already
-    // claims the official identity; joining it again under its
-    // official package would create two result-key owners.
-    let copy = package_dir(&project.root, "copy-of-abc351");
-    write_problem(&copy.join("cases/a"), "abc351", "abc351_a");
-
-    let err = commit_joins(&project, pending_problem("abc351", "abc351_a", "a"))
-        .expect_err("cross-package identity claim must be refused");
-    assert!(err.to_string().contains("already claims"), "{err}");
-    assert!(!project.root.join("abc351/cases/a").exists());
-}
-
-#[test]
-fn collection_dup_identity_blocks_contest_scoped_join() {
-    let (_dir, project) = temp_root();
-    // Two packages already claim the same identity — the collection
-    // index itself is broken, so even an unrelated join fails closed
-    // rather than deepening the ambiguity.
-    for name in ["pkg-a", "pkg-b"] {
-        let pkg = package_dir(&project.root, name);
-        write_problem(&pkg.join("cases/x"), "abc351", "abc351_a");
-    }
-    let err = commit_joins(&project, pending_problem("abc352", "abc352_a", "a"))
-        .expect_err("broken collection index must refuse join");
-    assert!(err.to_string().contains("both claim"), "{err}");
-}
-
-#[cfg(windows)]
-#[test]
-fn join_refuses_junctioned_cases_dir() {
-    let (_dir, project) = temp_root();
-    let contest_dir = package_dir(&project.root, "abc351");
-    write_problem(&contest_dir.join("cases/z"), "abc351", "abc351_z");
-    fs::create_dir_all(contest_dir.join("cases")).expect("mkdir cases");
-    let outside = project.root.join("outside-cases");
-    fs::create_dir_all(&outside).expect("mkdir outside");
-    let sentinel = outside.join("sentinel.txt");
-    fs::write(&sentinel, "do not touch").expect("sentinel");
-    crate::workspace::boundary::junction_for_test(&contest_dir.join("cases").join("a"), &outside);
-
-    let err = commit_joins(&project, pending_problem("abc351", "abc351_a", "a"))
-        .expect_err("junctioned cases dir must be refused");
-    assert!(err.to_string().contains("symlink/junction"), "{err}");
-    assert_eq!(
-        fs::read_to_string(&sentinel).expect("sentinel"),
-        "do not touch"
-    );
-    assert!(!outside.join("sample_1.in").exists());
-}
+mod preflight;

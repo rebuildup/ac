@@ -217,6 +217,10 @@ fn contest_dir(problem: &ProblemRef) -> &Path {
 /// a missing target, or duplicate path targets are errors, never a
 /// guess at the label.
 fn build_problem(problem: &ProblemRef, profile: &str) -> Result<(String, PathBuf)> {
+    // Boundary check before `cargo` is spawned: no linked
+    // package/manifest/source/case entry may feed the build or the
+    // executed binary's inputs (design doc §5.6).
+    problem.verify_files()?;
     let dir = contest_dir(problem);
     let manifest = dir.join("Cargo.toml");
     if !manifest.is_file() {
@@ -450,4 +454,33 @@ mod tests {
             Verdict::Wa
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn build_problem_refuses_linked_source_before_cargo() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let package = dir.path().join("abc350");
+    fs::create_dir_all(package.join("src")).expect("mkdir src");
+    fs::create_dir_all(package.join("cases/a")).expect("mkdir cases/a");
+    let outside = dir.path().join("outside.rs");
+    fs::write(&outside, "fn main() {}\n").expect("sentinel");
+    std::os::unix::fs::symlink(&outside, package.join("src/a.rs")).expect("symlink");
+    let problem = ProblemRef {
+        package,
+        label: "a".to_owned(),
+        info: crate::workspace::ProblemInfo {
+            contest: "abc350".to_owned(),
+            task: "abc350_a".to_owned(),
+            url: "https://atcoder.jp/contests/abc350/tasks/abc350_a".to_owned(),
+            time_limit: None,
+            memory_limit: None,
+            score: None,
+            samples: 0,
+        },
+    };
+    // The boundary check precedes `resolve_bin`/`build_bin`, so the
+    // error is the link refusal — `cargo` is never spawned.
+    let err = build_problem(&problem, "dev").expect_err("linked source");
+    assert!(err.to_string().contains("symlink/junction"), "{err}");
 }

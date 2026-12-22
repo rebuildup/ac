@@ -206,7 +206,7 @@ pub fn previous_layout_package(root: &WorkspaceRoot) -> Option<PathBuf> {
 /// migration path (design doc §5.5).
 pub(crate) fn previous_layout_error(dir: &Path) -> AppError {
     AppError::usage(format!(
-        "{} still uses the replaced v2.0.0 layout (`<label>/main.rs`, `<label>/cases/`, `<label>/problem.json` at package top level); migrate each problem to `src/<label>.rs` + `cases/<label>/` and point `[[bin]]` paths at `src/<label>.rs`, or delete the package and re-run `ac join`",
+        "{} still uses the replaced v2.0.0 layout (`<label>/main.rs`, `<label>/cases/`, `<label>/problem.json` at package top level); back the package up first, then migrate each problem to `src/<label>.rs` + `cases/<label>/` and point `[[bin]]` paths at `src/<label>.rs` — deleting the package loses solutions and custom cases",
         dir.display()
     ))
 }
@@ -233,6 +233,14 @@ fn contest_dirs(dir: &Path) -> impl Iterator<Item = PathBuf> {
 /// while scope resolution surfaces the error instead of silently
 /// escalating to the parent contest.
 pub fn read_problem(dir: &Path) -> Result<ProblemRef> {
+    let package = dir
+        .parent()
+        .and_then(Path::parent)
+        .map_or_else(|| dir.to_path_buf(), Path::to_path_buf);
+    // `problem.json` and every directory component down to the
+    // package must be real entries — a linked metadata file would
+    // let outside content pose as official problem identity.
+    boundary::reject_linked_components(&package, &dir.join("problem.json"))?;
     let info: ProblemInfo = crate::json::from_str(
         &fs::read_to_string(dir.join("problem.json"))
             .map_err(|e| io(&dir.join("problem.json"), e))?,
@@ -249,10 +257,6 @@ pub fn read_problem(dir: &Path) -> Result<ProblemRef> {
                 dir.display()
             ))
         })?;
-    let package = dir
-        .parent()
-        .and_then(Path::parent)
-        .map_or_else(|| dir.to_path_buf(), Path::to_path_buf);
     Ok(ProblemRef {
         package,
         label: label.to_owned(),

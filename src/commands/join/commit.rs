@@ -200,6 +200,14 @@ fn validate_items<'a>(
         // failure leaves every earlier item untouched too.
         crate::workspace::boundary::reject_symlinked_components(contest_dir, &case_dir)?;
         crate::workspace::boundary::reject_symlinked_components(contest_dir, &source)?;
+        // Slot types are part of the same Phase-1 plan: a `cases/`
+        // or `src/` parent that is a file, a case path that is a
+        // file, or a source path that is a directory would only
+        // fail mid-write in Phase 2.
+        check_dir_slot(&contest_dir.join("cases"))?;
+        check_dir_slot(&contest_dir.join("src"))?;
+        check_dir_slot(&case_dir)?;
+        check_file_slot(&source)?;
         // A *different* entry already claiming this official
         // task — in this package (renamed label) or any other package
         // of the collection (copied package) — makes the re-join
@@ -215,6 +223,7 @@ fn validate_items<'a>(
                 )));
             }
         }
+        let mut recognized = false;
         if crate::workspace::is_problem_dir(&case_dir) {
             let existing_info = crate::workspace::read_problem(&case_dir)
                 .map_err(|e| {
@@ -230,16 +239,41 @@ fn validate_items<'a>(
                     item.label, existing_info.contest, existing_info.task, item.task
                 )));
             }
-        } else {
-            // Case-folded near-miss: an existing entry differing
-            // only by case would collide on case-insensitive
-            // filesystems.
-            if existing
-                .iter()
-                .any(|name| name.eq_ignore_ascii_case(&item.label) && name != &item.label)
+            recognized = true;
+        }
+        // Case-folded near-miss: an existing entry differing only by
+        // case would collide on case-insensitive filesystems. Runs
+        // for recognized problems too — existing metadata never
+        // exempts the check.
+        if existing
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(&item.label) && name != &item.label)
+        {
+            return Err(AppError::usage(format!(
+                "problem entry `{}` already exists with different casing",
+                item.label
+            )));
+        }
+        if !recognized {
+            // An unrecognized counterpart is never silently bound to
+            // the official task: a non-empty `cases/<label>/` without
+            // valid `problem.json`, or any `src/<label>.rs`, has no
+            // verified identity. Only an absent or *empty* slot may
+            // receive the join (a manually migrated problem is
+            // recognized above and keeps working).
+            if fs::symlink_metadata(&case_dir).is_ok()
+                && fs::read_dir(&case_dir).is_ok_and(|mut d| d.next().is_some())
             {
                 return Err(AppError::usage(format!(
-                    "problem entry `{}` already exists with different casing",
+                    "`{}` contains files but no valid problem.json; move them aside or restore the metadata before joining",
+                    case_dir.display()
+                )));
+            }
+            if fs::symlink_metadata(&source).is_ok() {
+                return Err(AppError::usage(format!(
+                    "`{}` exists without a recognized `cases/{}` problem; move it aside or restore `cases/{}/problem.json` before joining",
+                    source.display(),
+                    item.label,
                     item.label
                 )));
             }
@@ -249,6 +283,34 @@ fn validate_items<'a>(
         }
     }
     Ok(needed_bins)
+}
+
+/// Phase-1 slot-type check: an existing path must be a directory.
+/// Absent paths are fine — Phase 2 creates them.
+fn check_dir_slot(path: &std::path::Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_dir() => Err(AppError::usage(format!(
+            "`{}` exists but is not a directory",
+            path.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(crate::error::io(path, e)),
+    }
+}
+
+/// Phase-1 slot-type check: an existing path must be a regular
+/// file. Absent paths are fine — Phase 2 creates them.
+fn check_file_slot(path: &std::path::Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() => Err(AppError::usage(format!(
+            "`{}` exists but is not a file",
+            path.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(crate::error::io(path, e)),
+    }
 }
 
 /// Entry names that compete with a problem label for the same

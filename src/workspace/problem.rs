@@ -141,4 +141,35 @@ impl ProblemRef {
     pub fn cases_dir(&self) -> PathBuf {
         self.package.join("cases").join(&self.label)
     }
+
+    /// Verifies the problem's on-disk boundary before ac *uses* it:
+    /// no symlink/junction may sit on the package, manifest, `cases/`
+    /// tree, `problem.json`, any case file, `src/` tree, or
+    /// `src/<label>.rs`. Commands that submit or execute the
+    /// solution call this first so a planted link cannot route an
+    /// unrelated outside file into a POST body or a `cargo` build
+    /// (design doc §5.6).
+    ///
+    /// # Errors
+    ///
+    /// [`AppError::usage`] naming the first linked component.
+    pub fn verify_files(&self) -> Result<()> {
+        use super::boundary::reject_linked_components;
+        let package = &self.package;
+        reject_linked_components(package, package)?;
+        let manifest = package.join("Cargo.toml");
+        if manifest.symlink_metadata().is_ok() {
+            reject_linked_components(package, &manifest)?;
+        }
+        let case_dir = self.cases_dir();
+        reject_linked_components(package, &case_dir.join("problem.json"))?;
+        if let Ok(entries) = std::fs::read_dir(&case_dir) {
+            for entry in entries.flatten() {
+                reject_linked_components(package, &entry.path())?;
+            }
+        }
+        let source = self.source_path();
+        reject_linked_components(package, &source)?;
+        Ok(())
+    }
 }
