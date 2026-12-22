@@ -19,12 +19,11 @@ mkdir atcoder
 cd atcoder
 ```
 
-[Releases](https://github.com/rebuildup/ac/releases) で利用する版を選び、次の **どちらか一方** を実行します。正式版の公開前に v2 を試す場合は [RC.3](https://github.com/rebuildup/ac/releases/tag/v2.0.0-rc.3) を使ってください。
+[Releases](https://github.com/rebuildup/ac/releases) で利用する版を選び、次を実行します。
 
 | 利用する版 | 作業ディレクトリで実行 |
 | --- | --- |
-| v2.0.0（正式版の公開後） | `mise use github:rebuildup/ac@2.0.0` |
-| v2.0.0-rc.3 | `mise use github:rebuildup/ac@2.0.0-rc.3` |
+| v2.1.0 | `mise use github:rebuildup/ac@2.1.0` |
 
 `mise` を有効にしたシェルで `ac --version` を実行し、選んだ版を確認します。別のコマンドが起動する場合は `mise exec -- ac --version` で確認できます。
 
@@ -32,10 +31,10 @@ cd atcoder
 
 ### Cargo で導入する場合
 
-パッケージ名は [`atcoder-cli`](https://crates.io/crates/atcoder-cli)、実行ファイル名は `ac` です。crates.io の同名パッケージ `ac` は別のプロジェクトです。2.0.0 の公開後は以下でバージョンを指定できます。
+パッケージ名は [`atcoder-cli`](https://crates.io/crates/atcoder-cli)、実行ファイル名は `ac` です。crates.io の同名パッケージ `ac` は別のプロジェクトです。以下でバージョンを指定できます。
 
 ```sh
-cargo install atcoder-cli --version 2.0.0 --locked
+cargo install atcoder-cli --version 2.1.0 --locked
 ```
 
 ## 過去問を解く
@@ -78,7 +77,7 @@ atcoder/
 
 `abc350/cases/a/` に移動すると、引数なしの `ac test` でその問題を実行できます。作業ディレクトリに複数の A 問題がある場合は、`abc350_a` のように問題を指定してください。
 
-> **レイアウトについて**:上のツリーは次回リリース候補の構成です。公開済みの v2.0.0 / RC.3 で `ac join` すると `<label>/main.rs` + `<label>/cases/` 形式で生成され、v2.0.0 の package は新しい ac では拒否されます。[移行手順](#migration) を参照してください。
+> **レイアウトについて**:v2.1.0 で問題レイアウトが `src/<label>.rs` + `cases/<label>/` に変わりました。公開済みの v2.0.0 で `ac join` すると `<label>/main.rs` + `<label>/cases/` 形式で生成され、v2.0.0 の package は v2.1.0 では拒否されます。[移行手順](#migration) を参照してください。
 
 ### Cargo だけで実行する
 
@@ -165,6 +164,6 @@ package 内の移動だけなので、`Cargo.toml` の依存や手動で追加�
 
 ## 開発
 
-リポジトリのルートで `cargo build --release --locked` を実行すると、`target/release/` に実行ファイルが生成されます。[設計仕様](https://github.com/rebuildup/ac/blob/release-2-1-0/docs/v2-design.md) と [開発手順](https://github.com/rebuildup/ac/blob/release-2-1-0/AGENTS.md) も参照してください。
+リポジトリのルートで `cargo build --release --locked` を実行すると、`target/release/` に実行ファイルが生成されます。[設計仕様](docs/v2-design.md) と [開発手順](AGENTS.md) も参照してください。
 
 ライセンスは MIT または Apache-2.0 です。

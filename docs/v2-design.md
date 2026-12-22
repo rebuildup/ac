@@ -722,94 +722,75 @@ quality-gate スキルの worker / integration / release の責務分離に
 
 ## 11. 昇格契約(非破壊・履歴保存)
 
-### 11.1 前提(実 ancestry)
+### 11.1 モデル
 
-- `main` / `legacy-v0-5` は `71ac313`(v0.5.0 系)。`v2` は独立した
-  履歴を持ち、GitHub compare は「No common ancestor」(404)を返す。
-- したがって `v2 -> main` の通常 PR は作成できず、`v2` をそのまま
-  merge する経路は存在しない。
-- force-push・履歴置換・旧コードとの併存・無承認の `main` 操作は
-  禁止。`main` への更新は release-class PR(§11.4)のみ。
+- `main` はリリース済み source state。active な `release-x-y-z`
+  branch は `main` から分岐し、ticket PR を merge commit で
+  統合する開発線である。
+- 凍結候補は `release-x-y-z` の head SHA に固定し、
+  `release-x-y-z -> main` の release PR を経て、明示承認後に
+  merge commit で `main` へ統合する。`main` を更新するのは
+  この release-class PR のみ。
+- force-push・履歴置換・`main` への直接 push・無承認の release
+  merge は禁止。
 
-### 11.2 契約
+### 11.2 初回昇格の記録(履歴。現行手順ではない)
 
-安定版昇格は、`main` を祖先に持つ `release-2-0-0` 上に「親が
-`main` tip と凍結 v2 candidate SHA の 2 つで、tree が凍結 v2
-candidate と完全一致する merge commit」を作り、そこから
-`main` への release PR を経る。これにより:
+v2.0.0 の昇格は `v2` が `main` と共通祖先を持たなかったため、
+parents = (`main` tip, 凍結 v2 SHA)・tree = 凍結 v2 tree の
+synthetic merge commit を `release-2-0-0` に作り、そこから
+`main` への release PR(#790)を merge した。この
+`git commit-tree` 手順は初回固有の履歴であり、以降の release
+では繰り返さない — `release-x-y-z` は常に `main` から分岐する
+ため、通常の merge で祖先関係が保たれる。
 
-- `main` と `v2` 双方の全履歴が新 `main` の祖先として残る
-  (非破壊)。
-- 昇格後の tree は凍結 v2 candidate と一致し、v0.5.0 のコードは
-  tree に一切残らない(履歴としては `legacy-v0-5`・タグ・旧
-  merge 経由で到達可能)。
-- `release-2-0-0 -> main` は共通祖先を持つ通常 PR となる。
+### 11.3 手順
 
-### 11.3 手順(凍結時に実施。設計のみ確定済み)
+1. **release train 開始**: `main` から `release-x-y-z` を切る。
+2. **ticket 統合**: ticket PR(number-only branch →
+   `release-x-y-z`)を merge commit で統合する。
+3. **凍結**: release decision で scope を確定し、head SHA を
+   freeze SHA として記録する。凍結中は候補外 ticket の landing
+   を保留し、修正が入れば applicable gate を再実行する。
+4. **release gate**: 凍結 SHA に対して `validate:release` と CI
+   `release` lane(3 OS + locked release build)を実行する。
+5. **release PR**: `release-x-y-z -> main` を作成し、凍結 SHA・
+   gate 結果・breaking changes・移行注意・公開後確認項目を
+   記録する。
+6. **昇格**: 現スレッドの明示承認後に限り merge commit で
+   merge する。merge method は merge commit のみ。
 
-1. **凍結**: v2 candidate SHA を記録する(凍結タグまたは release
-   decision record に pin)。凍結中は v2 への候補外 ticket
-   landing を保留する。tree 同一性の比較対象はこの SHA に固定する。
-2. **統合 merge commit**: parents = (`main` tip, 凍結 v2 SHA)、
-   tree = 凍結 v2 SHA の tree と一致する commit を作成する。
-   決定的な作り方:
+### 11.4 検証不変条件(昇格前後に確認)
 
-   ```sh
-   new="$(git commit-tree "$(git rev-parse <v2-sha>^{tree})" \
-     -p <main-tip> -p <v2-sha> \
-     -m "release-2-0-0: integrate v2 candidate (tree = v2, history preserved)")"
-   git branch release-2-0-0 "$new"
-   git push -u origin release-2-0-0
-   ```
+- release PR の head が freeze SHA と一致すること。
+- release branch が `main` tip を祖先に持つこと
+  (`git merge-base --is-ancestor <main-tip> release-x-y-z`)。
+- merge 後の `main` tree が freeze SHA の tree と一致すること
+  (`git diff <freeze-sha> main` が空 — `main` は release 経路で
+  のみ更新されるため merge 結果は release tree を引き継ぐ)。
+- 既存 tag・GitHub Release・registry publish 済み version を
+  変更しないこと(昇格は source state のみを動かす)。
+- 公開物(tag/GitHub Release/crates.io/mise 導入)は §10.3 の
+  独立状態として別途検証する。
 
-   `git merge` + tree restore で同等の merge commit を作っても
-   よいが、結果の tree・parents・検証(11.4)は同一でなければ
-   ならない。いずれの方法でも既存 commit の書き換え・
-   force-push は行わない。`release-2-0-0` が既に存在する場合は
-   新しい名前で作り直すか、内容が main tip と同一であることを
-   確認してから進める。
-3. **release PR**: `release-2-0-0 -> main` を作成し、release
-   decision record(Issue/PR 本文)に凍結 SHA・統合 commit・
-   検証結果を記録する。
+### 11.5 リリース単位の位置づけ
 
-### 11.4 検証不変条件(昇格前にすべて確認)
-
-```sh
-# tree が凍結 v2 candidate と完全一致
-git rev-parse release-2-0-0^{tree}   # == git rev-parse <v2-sha>^{tree}
-git diff --stat release-2-0-0 <v2-sha>   # 空であること
-
-# main と v2 の両方が祖先として残る
-git merge-base --is-ancestor <main-tip> release-2-0-0
-git merge-base --is-ancestor <v2-sha>   release-2-0-0
-
-# 第 1 親が main tip、第 2 親が凍結 v2 SHA であること
-git rev-list --parents -n 1 release-2-0-0
-```
-
-- いずれかが不成立なら昇格しない。tree 不一致は v0.5.0 由来
-  ファイルの混入または v2 差分の欠落を意味し、昇格 blocker。
-- release PR の merge は明示的なユーザー承認を要する
-  (release-class)。merge method は merge commit のみ。
-- merge 後は `main` の新 tip が両系統を含むこと、公開バージョン
-  (tag/GitHub Release/配布物)が §10.3 の独立状態を満たすことを
-  確認して完了とする。
-
-### 11.5 v2 の位置づけ
-
-- v2 は凍結までの統合線であり続ける。ticket PR は number-only
-  branch → `v2`(本 Issue #598 の PR を含む)。
-- 安定版の release PR・`main` merge・tag/公開は現スレッドの
-  明示承認まで実行しない。凍結・昇格・公開の実施は本契約の
-  範囲外の別作業である。
+- 各 `release-x-y-z` は 1 version = 1 release branch。version
+  は変更の意味に従い SemVer で選ぶ。
+- ticket PR の base は active `release-x-y-z`。候補外の未完了
+  ticket は次 release へ retarget する。
+- tag push・GitHub Release・crates.io publish は昇格とは独立した
+  publication 工程であり、§9 と `release.yml`/`publish.yml` の
+  契約に従う。実 publish は明示承認後に限る。
 
 ## 12. 確定事項と残る未確定点
 
 オーナー確定事項(2026-12-19 M0 + 2026-12-20 #590 監査決定):
 
 - **v2 育成方針**: v0.5.0 は `legacy-v0-5` / `main` @ `71ac313`
-  に凍結。v2 は `v2` ブランチで育て、安定版は §11 の非破壊
-  昇格契約で `main` へ統合する。
+  に凍結。v2 は `v2` ブランチで育て、v2.0.0 として §11(当時の
+  初回昇格手順)で `main` へ統合済み。以降は `main` から分岐した
+  `release-x-y-z` train で育て、§11 の現行契約で昇格する。
 - **最小依存方針**: HTTP は同期クライアント(`ureq`)のみ。
   非同期ランタイム・daemon を導入しない。
 - **TUI 契約**: #592/#594/#593 が現行契約(§8)。
@@ -824,10 +805,13 @@ git rev-list --parents -n 1 release-2-0-0
   経路とし、ストア公開は非目標(§1, §6)。
 - join のデータ源: `atcoder.jp/contests/` HTML、問題ページ、
   kenkoooo の problem-models / submissions API(§5, §8)。
+- crate `version` = tag = GitHub Release version の一致契約と
+  crates.io 単一配布 → #596/#785 で確定・v2.0.0 で実施済み
+  (§9, `release.yml`/`publish.yml` の verify job が fail-closed
+  で強制)。
 
 残る未確定点・別 Issue 管理:
 
-- crate `version` と tag/release の対応契約 → #596。
 - 共通 CI ルーターの上流実装(rebuildup/aude-skills#349)。
   実装後、または waiver 期限(2027-01-10)到達時に
   `scripts/ci-classify.sh` を委譲へ置換し、
