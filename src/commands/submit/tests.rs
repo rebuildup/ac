@@ -125,15 +125,16 @@ fn linked_problem_metadata_is_refused_before_any_client_or_post() {
 
 #[cfg(windows)]
 #[test]
-fn junctioned_case_dir_is_refused_before_any_client_or_post() {
+fn junctioned_source_dir_is_refused_before_any_client_or_post() {
     let (_dir, root, scope) = fixture();
     let package = root.root.join("abc350");
-    let outside = root.root.join("outside-cases");
+    let outside = root.root.join("outside-src");
     fs::create_dir_all(&outside).expect("mkdir outside");
-    // Reparse-point equivalent of the unix symlink cases: the whole
-    // `cases/a` directory is a junction, so scope resolution or
-    // `verify_files` must refuse before `Client` exists.
-    crate::workspace::boundary::junction_for_test(&package.join("cases").join("a"), &outside);
+    fs::write(outside.join("a.rs"), "fn main() {}\n").expect("outside src");
+    // Reparse-point equivalent of the unix symlink cases: `src/`
+    // itself is a junction, so `verify_files` must refuse before
+    // `Client` exists even though problem metadata resolves cleanly.
+    crate::workspace::boundary::junction_for_test(&package.join("src"), &outside);
 
     let err = submit_solution_inner(&root, &scope, Some("a"), None, &|_| {}, &|_| {})
         .expect_err("junctioned case dir must be refused");
