@@ -604,9 +604,26 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
   過去 version・tag・`legacy-v0-5` は保存する。
 - crates.io への publish は `.github/workflows/crates-publish.yml`
   の `workflow_dispatch` のみで行う(tag push では自動実行しない)。
-  認証は crates.io Trusted Publishing(OIDC)を優先し、無い場合は
-  `CARGO_REGISTRY_TOKEN` secret による least-privilege token を
-  使う。実 publish は §11.5 の明示承認後に限る。
+  入力は stable semver tag(`vX.Y.Z`、prerelease 不可)に限定し、
+  tag を commit SHA へ解決して verify / publish の全 job で同一
+  SHA を checkout する。認証は `auth` input で明示選択する:
+  `oidc` は rust-lang/crates-io-auth-action(commit SHA pin)が
+  GitHub OIDC を crates.io token へ交換する Trusted Publishing
+  経路、`token` は `CARGO_REGISTRY_TOKEN` secret の
+  least-privilege token 経路。credential 欠落は fail closed。
+  再実行は冪等: registry に同 version が既にある場合は公開済み
+  .crate とローカル package の内容を比較し、一致なら publish を
+  skip、不一致は fail closed とする(crates.io の version は不変
+  であり二重 publish は起きない)。実 publish は §11.5 の明示承認
+  後に限る。
+- 旧 18 `ac-*` crate の retirement source は専用 repository
+  `rebuildup/ac-legacy-retirement`(main `b647a0d`)を正本とする。
+  `legacy-v0-5` (= `71ac313`) の `Cargo.toml`/`Cargo.lock`/`crates/`
+  に notice patch(version 0.5.1、`[RETIRED]` description と
+  `NOTICE.md`、`src/` 無変更)を適用したもので、凍結 branch は
+  変更しない。`retirement-source.diff` が base→最終 tree の
+  provenance patch。公開順序・dry-run・公開後確認手順は同 repo
+  の `RETIREMENT.md` が正本。
 - `ac` 自身はグローバル PATH/profile を改変しない。導入は
   `mise` 等のプロジェクトローカルツール管理に委ねる。
 
