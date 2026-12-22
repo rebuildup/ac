@@ -8,14 +8,13 @@
 //! share [`scope_here`]; neither has a fallback or alias rule of its
 //! own.
 
+use std::fs;
 use std::path::Path;
 
 use crate::error::{AppError, Result};
 use crate::state::{AC_DIR_NAME, WorkspaceRoot};
 
-use super::{
-    ContestProject, ProblemRef, is_contest_package, is_problem_dir, is_symlink, read_problem,
-};
+use super::{ContestProject, ProblemRef, is_contest_package, is_symlink, read_problem};
 
 /// What the current directory resolves to inside an ac root.
 #[derive(Clone, Debug)]
@@ -95,7 +94,7 @@ pub fn require_root() -> Result<WorkspaceRoot> {
 ///
 /// Invalid problem metadata or contest mismatch.
 pub fn resolve_scope(root: &WorkspaceRoot, cwd: &Path) -> Result<Scope> {
-    let kind = if is_contest_package(&root.root) {
+    let kind = if looks_like_contest_package(&root.root) {
         resolve_standalone(root, cwd)?
     } else {
         resolve_collection(root, cwd)?
@@ -159,7 +158,7 @@ fn resolve_standalone(root: &WorkspaceRoot, cwd: &Path) -> Result<ScopeKind> {
         return Ok(ScopeKind::Contest(contest));
     }
     let problem_dir = root.root.join("cases").join(second);
-    if is_problem_dir(&problem_dir) {
+    if problem_scope_candidate(&problem_dir) {
         let problem = problem_in_scope(&contest, &problem_dir)?;
         return Ok(ScopeKind::Problem { contest, problem });
     }
@@ -177,9 +176,17 @@ fn resolve_collection(root: &WorkspaceRoot, cwd: &Path) -> Result<ScopeKind> {
         return Ok(ScopeKind::Collection);
     };
     let contest_dir = root.root.join(first);
-    // A symlinked contest directory is never a package: commands
-    // must not write through it outside the collection boundary.
-    if is_symlink(&contest_dir) || !is_contest_package(&contest_dir) {
+    // A symlinked directory is never workspace content: commands
+    // must not read or write through it outside the collection
+    // boundary, and silently widening to collection scope would run
+    // against unrelated contests.
+    if is_symlink(&contest_dir) {
+        return Err(AppError::usage(format!(
+            "`{}` is a symlink/junction; refusing to treat it as workspace content",
+            contest_dir.display()
+        )));
+    }
+    if !looks_like_contest_package(&contest_dir) {
         return Ok(ScopeKind::Collection);
     }
     let contest = ContestProject {
@@ -199,11 +206,34 @@ fn resolve_collection(root: &WorkspaceRoot, cwd: &Path) -> Result<ScopeKind> {
         return Ok(ScopeKind::Contest(contest));
     };
     let problem_dir = contest.dir.join("cases").join(third);
-    if is_problem_dir(&problem_dir) {
+    if problem_scope_candidate(&problem_dir) {
         let problem = problem_in_scope(&contest, &problem_dir)?;
         return Ok(ScopeKind::Problem { contest, problem });
     }
     Ok(ScopeKind::Contest(contest))
+}
+
+/// `true` when `dir` is shaped like a contest package — a manifest
+/// plus a `cases/` tree — even when every `problem.json` inside is
+/// broken. [`is_contest_package`] requires at least one *valid*
+/// problem; without this wider check a package whose metadata is
+/// entirely corrupt would silently widen problem scope to the whole
+/// collection instead of erroring on the invalid entry.
+fn looks_like_contest_package(dir: &Path) -> bool {
+    is_contest_package(dir) || (dir.join("Cargo.toml").is_file() && dir.join("cases").is_dir())
+}
+
+/// `true` when `problem_dir` must be treated as a problem scope:
+/// either it is a symlink (which [`read_problem`] then refuses) or
+/// a real directory carrying *any* `problem.json` entry — even an
+/// unreadable or linked one. Anything less stays at contest scope;
+/// anything more must surface the validation error instead of
+/// silently widening to the parent scope.
+fn problem_scope_candidate(problem_dir: &Path) -> bool {
+    if is_symlink(problem_dir) {
+        return true;
+    }
+    problem_dir.is_dir() && fs::symlink_metadata(problem_dir.join("problem.json")).is_ok()
 }
 
 fn dir_name(dir: &Path) -> String {

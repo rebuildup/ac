@@ -338,11 +338,20 @@ impl AppState {
     /// (time/memory limit, score) come from `problem.json` via
     /// [`ProblemRef::info`], not a separate meta file.
     fn sync_detail(&mut self) {
-        let Some((key, dir)) = self.selected_entry().map(|p| (p.key(), p.cases_dir())) else {
+        let Some(problem) = self.selected_entry().cloned() else {
             self.detail = None;
             self.detail_sig = None;
             return;
         };
+        let key = problem.key();
+        let dir = problem.cases_dir();
+        // Never preview linked case files: outside content must not
+        // surface through the detail pane (design doc §5.6).
+        if problem.verify_files().is_err() {
+            self.detail = None;
+            self.detail_sig = None;
+            return;
+        }
         let mut newest = 0u64;
         if let Ok(entries) = fs::read_dir(&dir) {
             for entry in entries.flatten() {

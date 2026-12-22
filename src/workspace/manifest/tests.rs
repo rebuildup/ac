@@ -13,7 +13,7 @@ fn parse_bins_reads_only_bin_tables() {
     let text = "[package]\nname = \"x\"\n\n[dependencies]\nserde = \"1\"\n\n[[bin]]\nname = \"a\"\npath = \"src/a.rs\"\n\n[profile.dev]\nopt-level = 1\n\n[[bin]]\nname = \"custom\"\npath = \"src/custom.rs\"\n";
     let doc = parse_manifest(text).expect("toml");
     assert_eq!(
-        bin_entries(&doc),
+        bin_entries(&doc).expect("bins"),
         vec![
             BinEntry {
                 name: "a".to_owned(),
@@ -35,17 +35,38 @@ fn parse_bins_handles_comments_and_quoting() {
     let text = "[[bin]] # trailing comment\nname = \"a\" # the a problem\npath = 'src/a.rs'\n";
     let doc = parse_manifest(text).expect("toml");
     assert_eq!(
-        bin_entries(&doc),
+        bin_entries(&doc).expect("bins"),
         vec![BinEntry {
             name: "a".to_owned(),
             path: "src/a.rs".to_owned()
         }]
     );
     // A `[bin]` *table* (not `[[bin]]`) is not a bin array — cargo
-    // would reject the manifest shape, but ac must not read bins
-    // out of it either.
+    // would reject the manifest shape, and ac must not silently
+    // read bins out of it either: malformed is an error.
     let doc = parse_manifest("[bin]\nname = \"weird\"\n").expect("toml");
-    assert_eq!(bin_entries(&doc), Vec::new());
+    assert!(bin_entries(&doc).is_err());
+}
+
+#[test]
+fn malformed_bin_targets_fail_closed() {
+    // A `[[bin]]` missing `name` or `path` used to be silently
+    // dropped, hiding a possible collision — it must error instead.
+    for text in [
+        "[[bin]]\nname = \"a\"\n",
+        "[[bin]]\npath = \"src/a.rs\"\n",
+        "[[bin]]\nname = 1\npath = \"src/a.rs\"\n",
+        "bin = \"src/a.rs\"\n",
+    ] {
+        let doc = parse_manifest(text).expect("toml");
+        assert!(bin_entries(&doc).is_err(), "{text}");
+    }
+    // Extra cargo keys (`test`, `doc`, …) are fine.
+    let doc = parse_manifest(
+        "[[bin]]\nname = \"a\"\npath = \"src/a.rs\"\ntest = false\nrequired-features = [\"x\"]\n",
+    )
+    .expect("toml");
+    assert_eq!(bin_entries(&doc).expect("bins").len(), 1);
 }
 
 #[test]
@@ -219,4 +240,133 @@ fn ensure_bins_refuses_reserved_and_autobin_labels() {
     fs::create_dir_all(dir.path().join("src/bin/a")).expect("mkdir src/bin/a");
     fs::write(dir.path().join("src/bin/a/main.rs"), "fn main() {}\n").expect("autobin dir");
     assert!(check_bins(dir.path(), &["a"]).is_err());
+}
+
+#[test]
+fn check_bins_validates_labels_even_without_manifest() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // No Cargo.toml at all: reserved labels and autodiscovery
+    // collisions must still fail in Phase 1 — they used to be
+    // skipped for fresh packages and only surfaced in Phase 2.
+    for label in ["main", "lib"] {
+        assert!(check_bins(dir.path(), &[label]).is_err(), "{label}");
+    }
+    fs::create_dir_all(dir.path().join("src/bin")).expect("mkdir src/bin");
+    fs::write(dir.path().join("src/bin/a.rs"), "fn main() {}\n").expect("autobin");
+    assert!(check_bins(dir.path(), &["a"]).is_err());
+    fs::remove_file(dir.path().join("src/bin/a.rs")).expect("rm");
+    assert!(check_bins(dir.path(), &["a"]).is_ok());
+}
+
+#[test]
+fn plan_rejects_case_variant_name_and_path_collisions() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    ensure_package(dir.path(), "abc350").expect("package");
+    let manifest = dir.path().join("Cargo.toml");
+    // A bin *name* differing only by case collides in artifact
+    // output on case-insensitive filesystems.
+    fs::write(
+        &manifest,
+        "[package]\nname = \"abc350\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n\n[[bin]]\nname = \"A\"\npath = \"src/other.rs\"\n",
+    )
+    .expect("write");
+    let before = fs::read_to_string(&manifest).expect("read");
+    let err = ensure_bins(dir.path(), &["a"]).expect_err("case-variant name");
+    assert!(err.to_string().contains("already has [[bin]]"), "{err}");
+    assert_eq!(fs::read_to_string(&manifest).expect("read"), before);
+
+    // A bin *path* differing only by case is ambiguous on
+    // case-insensitive volumes — fail closed, never guess.
+    fs::write(
+        &manifest,
+        "[package]\nname = \"abc350\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n\n[[bin]]\nname = \"other\"\npath = \"src/A.rs\"\n",
+    )
+    .expect("write");
+    let err = ensure_bins(dir.path(), &["a"]).expect_err("case-variant path");
+    assert!(err.to_string().contains("only by case"), "{err}");
+}
+
+#[test]
+fn check_bins_rejects_unwritable_manifest() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    ensure_package(dir.path(), "abc350").expect("package");
+    let manifest = dir.path().join("Cargo.toml");
+    let mut perms = fs::metadata(&manifest).expect("meta").permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&manifest, perms).expect("chmod");
+    assert!(check_bins(dir.path(), &["a"]).is_err());
+    let mut perms = fs::metadata(&manifest).expect("meta").permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    perms.set_readonly(false);
+    fs::set_permissions(&manifest, perms).expect("chmod back");
+}
+
+#[test]
+fn adoptable_rejects_unverified_src_and_cases_trees() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // `src/<label>.rs` without a recognized `cases/<label>/`
+    // problem.json is an unverified counterpart — refused.
+    let lonely = dir.path().join("lonely");
+    fs::create_dir_all(lonely.join("src")).expect("mkdir src");
+    fs::write(lonely.join("src/a.rs"), "fn main() {}\n").expect("src");
+    assert!(ensure_adoptable(&lonely).is_err());
+
+    // Same source paired with an *empty* (unrecognized) case dir.
+    let unpaired = dir.path().join("unpaired");
+    fs::create_dir_all(unpaired.join("src")).expect("mkdir src");
+    fs::create_dir_all(unpaired.join("cases/a")).expect("mkdir cases/a");
+    fs::write(unpaired.join("src/a.rs"), "fn main() {}\n").expect("src");
+    assert!(ensure_adoptable(&unpaired).is_err());
+
+    // Non-empty `cases/<label>/` without valid problem.json.
+    let foreign_cases = dir.path().join("foreign-cases");
+    fs::create_dir_all(foreign_cases.join("cases/a")).expect("mkdir");
+    fs::write(foreign_cases.join("cases/a/x.in"), "1\n").expect("case");
+    assert!(ensure_adoptable(&foreign_cases).is_err());
+
+    // A real workspace manifest ([workspace] with members) is a
+    // foreign project even with an ac-looking skeleton around it.
+    let workspace = dir.path().join("workspace");
+    fs::create_dir_all(workspace.join("member")).expect("mkdir member");
+    fs::write(
+        workspace.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"member\"]\n",
+    )
+    .expect("manifest");
+    assert!(ensure_adoptable(&workspace).is_err());
+
+    // A virtual manifest ([workspace] only, no [package]) cannot
+    // host `[[bin]]` targets — refused.
+    let virtual_ws = dir.path().join("virtual");
+    fs::create_dir_all(&virtual_ws).expect("mkdir");
+    fs::write(virtual_ws.join("Cargo.toml"), "[workspace]\n").expect("manifest");
+    assert!(ensure_adoptable(&virtual_ws).is_err());
+}
+
+#[test]
+fn adoptable_accepts_verified_manual_migration() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pkg = dir.path().join("abc350");
+    fs::create_dir_all(pkg.join("src")).expect("mkdir src");
+    fs::create_dir_all(pkg.join("cases/a")).expect("mkdir cases/a");
+    fs::write(pkg.join("src/a.rs"), "fn main() {}\n").expect("src");
+    let info = crate::workspace::ProblemInfo {
+        contest: "abc350".to_owned(),
+        task: "abc350_a".to_owned(),
+        url: "https://atcoder.jp/contests/abc350/tasks/abc350_a".to_owned(),
+        time_limit: None,
+        memory_limit: None,
+        score: None,
+        samples: 0,
+    };
+    fs::write(
+        pkg.join("cases/a/problem.json"),
+        serde_json::to_string(&info).expect("json"),
+    )
+    .expect("problem.json");
+    // No Cargo.toml: this exercises the deep skeleton scan (a
+    // manifest plus a problem would shortcut via
+    // `is_contest_package`). The verified `src/a.rs` ↔
+    // `cases/a/problem.json` pair is the only content allowed.
+    ensure_adoptable(&pkg).expect("verified migration is adoptable");
 }

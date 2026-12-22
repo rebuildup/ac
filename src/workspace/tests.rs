@@ -310,3 +310,70 @@ fn list_all_problems_refuses_cross_package_identity_collision() {
     let error = list_all_problems(&root).expect_err("identity collision must fail");
     assert!(error.to_string().contains("both claim"), "{error}");
 }
+
+fn fixture_problem(root: &Path, label: &str) -> ProblemRef {
+    read_problem(&root.join("abc350/cases").join(label)).expect("read problem")
+}
+
+#[test]
+fn verify_files_accepts_a_clean_problem() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    contest_package(dir.path(), "abc350");
+    let problem = fixture_problem(dir.path(), "a");
+    problem.verify_files().expect("clean problem");
+}
+
+#[cfg(unix)]
+#[test]
+fn verify_files_rejects_every_linked_entry() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    contest_package(dir.path(), "abc350");
+    let package = dir.path().join("abc350");
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(&outside).expect("mkdir outside");
+    fs::write(outside.join("sentinel.rs"), "fn main() {}\n").expect("sentinel");
+
+    // Linked solution source.
+    fs::create_dir_all(package.join("src")).expect("mkdir src");
+    std::os::unix::fs::symlink(outside.join("sentinel.rs"), package.join("src/a.rs"))
+        .expect("symlink src");
+    let problem = fixture_problem(dir.path(), "a");
+    let err = problem.verify_files().expect_err("linked source");
+    assert!(err.to_string().contains("symlink/junction"), "{err}");
+    fs::remove_file(package.join("src/a.rs")).expect("rm link");
+
+    // Linked case input inside the problem dir.
+    std::os::unix::fs::symlink(
+        outside.join("sentinel.rs"),
+        package.join("cases/a/sample_1.in"),
+    )
+    .expect("symlink case");
+    let err = problem.verify_files().expect_err("linked case file");
+    assert!(err.to_string().contains("symlink/junction"), "{err}");
+    fs::remove_file(package.join("cases/a/sample_1.in")).expect("rm link");
+
+    // Linked manifest.
+    let manifest = package.join("Cargo.toml");
+    let real = dir.path().join("real-manifest.toml");
+    fs::rename(&manifest, &real).expect("move manifest");
+    std::os::unix::fs::symlink(&real, &manifest).expect("symlink manifest");
+    let err = problem.verify_files().expect_err("linked manifest");
+    assert!(err.to_string().contains("symlink/junction"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn read_problem_rejects_linked_metadata() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    contest_package(dir.path(), "abc350");
+    let package = dir.path().join("abc350");
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(&outside).expect("mkdir outside");
+    write_problem(&outside, "abc999", "abc999_a");
+    let case_dir = package.join("cases/b");
+    fs::create_dir_all(&case_dir).expect("mkdir b");
+    std::os::unix::fs::symlink(outside.join("problem.json"), case_dir.join("problem.json"))
+        .expect("symlink json");
+    let err = read_problem(&case_dir).expect_err("linked metadata");
+    assert!(err.to_string().contains("symlink/junction"), "{err}");
+}

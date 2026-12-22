@@ -53,6 +53,20 @@ fn has_reparse_point(_meta: &fs::Metadata) -> bool {
 }
 
 /// Rejects `path` when `base` itself or any existing component of
+/// `path` below `base` is a symlink/junction — the read-side
+/// counterpart of [`reject_symlinked_components`]. Commands that
+/// *consume* workspace content (submit source, test case files,
+/// `problem.json`) use this so a planted link cannot smuggle
+/// outside files into an execution or a POST.
+///
+/// # Errors
+///
+/// [`AppError::usage`] naming the first linked component.
+pub(crate) fn reject_linked_components(base: &Path, path: &Path) -> Result<()> {
+    reject_components(base, path, "refusing to read through it")
+}
+
+/// Rejects `path` when `base` itself or any existing component of
 /// `path` below `base` is a symlink/junction.
 ///
 /// `base` is the boundary anchor — the ac root for `.ac/` runtime
@@ -67,8 +81,12 @@ fn has_reparse_point(_meta: &fs::Metadata) -> bool {
 ///
 /// [`AppError::usage`] naming the first linked component.
 pub(crate) fn reject_symlinked_components(base: &Path, path: &Path) -> Result<()> {
+    reject_components(base, path, "refusing to write through it")
+}
+
+fn reject_components(base: &Path, path: &Path, action: &str) -> Result<()> {
     if is_link(base) {
-        return Err(link_error(base));
+        return Err(link_error(base, action));
     }
     // Fail closed on out-of-base paths: silently accepting them would
     // let a caller bypass the boundary check entirely.
@@ -83,15 +101,15 @@ pub(crate) fn reject_symlinked_components(base: &Path, path: &Path) -> Result<()
     for component in relative.components() {
         current.push(component);
         if is_link(&current) {
-            return Err(link_error(&current));
+            return Err(link_error(&current, action));
         }
     }
     Ok(())
 }
 
-fn link_error(path: &Path) -> AppError {
+fn link_error(path: &Path, action: &str) -> AppError {
     AppError::usage(format!(
-        "`{}` is a symlink/junction; refusing to write through it",
+        "`{}` is a symlink/junction; {action}",
         path.display()
     ))
 }

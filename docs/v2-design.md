@@ -382,6 +382,15 @@ TOCTOU 窓は閉じない — ac は単一ユーザのローカルツールで�
 敵対的な同時実行プロセスは防御対象外とする(§5.1 の走査側と同じ
 前提)。
 
+読み取り・実行経路にも同じ境界を適用する。`ProblemRef::
+verify_files` は package・manifest・`cases/`・`problem.json`・
+case file・`src/`・`src/<label>.rs` の既存リンクを拒否し、
+submit では `Client` 生成前、test では cargo 起動前、TUI の
+詳細表示でも case file の preview 前に失敗する — 外部ファイルが
+POST body や実行入力に紛れ込むことはない。`problem.json` が
+リンク・破損・不正な problem scope は上位 scope へ拡大せず
+エラーになる(§5.3)。
+
 旧 flat レイアウト(`.ac/state.json` + root `Cargo.toml` +
 `src/bin`/`cases` の痕跡)を持つ root は legacy として検出し、
 join 等の新レイアウト生成コマンドは**移行も混在もせず拒否**する。
@@ -393,11 +402,15 @@ default config 生成・ネットワークアクセスのいずれの副作用�
 
 置き換えられた v2.0.0 の問題レイアウト(package 直下の
 `<label>/main.rs` + `<label>/cases/` + `<label>/problem.json`)を
-持つ contest package も同じく**検出のみで拒否**する。問題
-ディレクトリを `cases/<label>/` へ、解答ソースを `src/<label>.rs`
-へ移し `[[bin]]` の `path` を更新するか、package を削除して
-`ac join` をやり直す。新旧レイアウトの混在は認めず、一覧走査・
-selector 解決・join のいずれの経路でも同じ拒否エラーになる。
+持つ contest package も同じく**検出のみで拒否**する。新旧
+レイアウトの混在は認めず、一覧走査・selector 解決・join の
+いずれの経路でも同じ拒否エラーになる。package を削除して
+`ac join` をやり直す方法は解答・自作ケースを失うため推奨
+しない。移行はバックアップを取った上で手動で行う:各問題に
+ついて `<label>/main.rs` を `src/<label>.rs` へ、
+`<label>/cases/` の内容を `cases/<label>/` へ、
+`<label>/problem.json` を `cases/<label>/problem.json` へ移し、
+manifest の `[[bin]]` `path` を `src/<label>.rs` に更新する。
 
 ## 6. macOS / Windows 共通設計
 

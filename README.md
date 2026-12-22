@@ -78,6 +78,8 @@ atcoder/
 
 `abc350/cases/a/` に移動すると、引数なしの `ac test` でその問題を実行できます。作業ディレクトリに複数の A 問題がある場合は、`abc350_a` のように問題を指定してください。
 
+> **レイアウトについて**:上のツリーは次回リリース候補の構成です。公開済みの v2.0.0 / RC.3 で `ac join` すると `<label>/main.rs` + `<label>/cases/` 形式で生成され、v2.0.0 の package は新しい ac では拒否されます。[移行手順](#migration) を参照してください。
+
 ### Cargo だけで実行する
 
 `abc350/` に移動し、入力を渡して標準出力を確認します。親の `.ac/` や `ac` コマンドは不要です。
@@ -134,14 +136,26 @@ ac submit abc350_a
 
 <a id="migration"></a>
 
-## v0.5 系からの移行
+## v0.5 系・v2.0.0 からの移行
 
-旧版の作業ディレクトリはそのまま保存してください。v2 は旧レイアウトを自動変換しません。新しいディレクトリで `ac init` と `ac join` を実行し、必要な解答を対応する問題の `src/<label>.rs` に移してください。v2.0.0 の `<label>/main.rs` 形式の contest package も同様に拒否されるため、`src/<label>.rs` + `cases/<label>/` へ移すか package を作り直してください。
+旧版の作業ディレクトリはそのまま保存してください。ac は旧レイアウトを自動変換しません。新しいディレクトリで `ac init` と `ac join` を実行し、必要な解答を対応する問題の `src/<label>.rs` に移してください。
+
+v2.0.0 の `<label>/main.rs` + `<label>/cases/` + `<label>/problem.json` 形式の contest package も拒否されます。**package を削除すると解答と自作ケースを失うため、先にコピーをバックアップしてください。** そのうえで次のどちらかで移行できます。
+
+**手動で移行する場合** — package 内で各問題 `<label>` について:
+
+1. `<label>/main.rs` を `src/<label>.rs` へ移動する
+2. `<label>/cases/` の中身を `cases/<label>/` へ移動する
+3. `<label>/problem.json` を `cases/<label>/problem.json` へ移動する
+4. `Cargo.toml` の `[[bin]]` の `path` を `src/<label>.rs` に更新する
+5. `cargo build` と `ac test <label>` で動作を確認する
+
+**作り直す場合** — package を別名で退避し、`ac join <contest>` で新しい package を生成してから、解答ファイルだけを `src/<label>.rs` に戻してください。自作ケースは `cases/<label>/` に `sample_N.in` / `sample_N.out` 以外の名前で置き直します。
 
 旧版の `ac-*` ライブラリ18件は保守を終了し、v2 では使用していません。新しいプロジェクトの依存先には追加しないでください。[旧版のソース](https://github.com/rebuildup/ac/tree/legacy-v0-5) と [対象パッケージ一覧](https://github.com/rebuildup/ac-legacy-retirement/blob/main/RETIREMENT.md) を参照できます。
 
 ## 開発
 
-リポジトリのルートで `cargo build --release --locked` を実行すると、`target/release/` に実行ファイルが生成されます。[設計仕様](https://github.com/rebuildup/ac/blob/v2/docs/v2-design.md) と [開発手順](https://github.com/rebuildup/ac/blob/v2/AGENTS.md) も参照してください。
+リポジトリのルートで `cargo build --release --locked` を実行すると、`target/release/` に実行ファイルが生成されます。[設計仕様](https://github.com/rebuildup/ac/blob/release-2-1-0/docs/v2-design.md) と [開発手順](https://github.com/rebuildup/ac/blob/release-2-1-0/AGENTS.md) も参照してください。
 
 ライセンスは MIT または Apache-2.0 です。

@@ -23,6 +23,11 @@ pub(super) fn resolve(
     contests: &[(ContestProject, Vec<ProblemRef>)],
     selector: &str,
 ) -> Result<Vec<ProblemRef>> {
+    // Windows path spellings (`src\a.rs`, `<contest>\src\a.rs`)
+    // normalize to the `/` forms before matching; no other selector
+    // form can contain a backslash.
+    let normalized = selector.replace('\\', "/");
+    let selector = normalized.as_str();
     if selector.is_empty() {
         return Err(AppError::usage("empty problem selector"));
     }

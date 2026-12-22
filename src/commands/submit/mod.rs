@@ -164,6 +164,20 @@ fn submit_solution_inner(
 ) -> Result<SubmitReport> {
     let started = Instant::now();
     let problem = select_problem(scope, problem)?;
+    // Boundary check before anything leaves the package: no linked
+    // package/metadata/source/case entry may feed the POST body —
+    // and the check runs before `Client` exists, so a violation can
+    // never reach the network (design doc §5.6).
+    problem.verify_files()?;
+    let source_path = problem.source_path();
+    if !source_path.is_file() {
+        return Err(AppError::usage(format!(
+            "no solution file {}",
+            source_path.display()
+        )));
+    }
+    let source = fs::read_to_string(&source_path).map_err(|e| io(&source_path, e))?;
+    let source_len = source.len();
     let config = crate::config::load_config(root);
     let language = language.unwrap_or(&config.language);
     if config.submit_require_pass {
@@ -179,16 +193,6 @@ fn submit_solution_inner(
     }
     let client = Client::new(root.clone());
     client.ensure_authenticated()?;
-
-    let source_path = problem.source_path();
-    if !source_path.is_file() {
-        return Err(AppError::usage(format!(
-            "no solution file {}",
-            source_path.display()
-        )));
-    }
-    let source = fs::read_to_string(&source_path).map_err(|e| io(&source_path, e))?;
-    let source_len = source.len();
 
     phase("fetching submit form");
     let form = atcoder::submit_form(&client, problem.contest(), problem.task())?;
@@ -330,3 +334,6 @@ fn await_turnstile(
         std::thread::sleep(Duration::from_millis(250));
     }
 }
+
+#[cfg(test)]
+mod tests;
