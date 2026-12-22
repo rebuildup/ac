@@ -380,7 +380,7 @@ fn manifest_with_bin(path_spelling: &str) -> tempfile::TempDir {
     fs::write(
         dir.path().join("Cargo.toml"),
         format!(
-            "[package]\nname = \"abc350\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n\n[[bin]]\nname = \"my-a\"\npath = \"{path_spelling}\"\n"
+            "[package]\nname = \"abc350\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n\n[[bin]]\nname = \"my-a\"\npath = '{path_spelling}'\n"
         ),
     )
     .expect("manifest");
