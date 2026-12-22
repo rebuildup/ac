@@ -1,0 +1,167 @@
+name: crates-publish
+
+# Publishes the canonical crates.io package `atcoder-cli` (binary `ac`)
+# for an existing *stable* release tag. This is a *separate, manual*
+# lane: the GitHub Release lane (.github/workflows/release.yml) stays
+# binary-only, and crates.io mutation only ever happens through an
+# explicit workflow_dispatch — i.e. after the §11.5 release approval,
+# never on a bare tag push.
+#
+# Contract:
+#   * `tag` must be a stable semver tag (`vX.Y.Z`, no prerelease).
+#     The tag is resolved to its commit SHA once in `verify`; every
+#     later job checks out that exact SHA, so verification and
+#     publishing always operate on identical bits.
+#   * `auth` is an explicit choice, never implicit:
+#       - `oidc`: crates.io Trusted Publishing via
+#         rust-lang/crates-io-auth-action (pinned by commit SHA). The
+#         action exchanges the job's GitHub OIDC token for a
+#         short-lived crates.io token; configure the trusted publisher
+#         for `atcoder-cli` on crates.io (repository rebuildup/ac,
+#         workflow crates-publish.yml) before first use.
+#       - `token`: `CARGO_REGISTRY_TOKEN` repository secret holding a
+#         crates.io API token with publish rights on `atcoder-cli`
+#         only (least-privilege; never a password or broad token).
+#     The chosen path fails closed when its credential is missing.
+#   * Re-runs are idempotent: if the registry already serves the exact
+#     version, the published .crate contents are compared with a fresh
+#     local package — identical contents skip publishing, different
+#     contents fail closed. crates.io itself also rejects duplicate
+#     versions, so a successful publish can never be doubled.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Stable release tag to publish (e.g. v2.0.0)"
+        required: true
+      auth:
+        description: "Registry authentication path"
+        type: choice
+        options:
+          - oidc
+          - token
+        default: oidc
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  TAG: ${{ inputs.tag }}
+  PKG: atcoder-cli
+
+jobs:
+  verify:
+    name: verify publish identity
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+    steps:
+      - name: tag must be a stable semver tag
+        shell: bash
+        run: |
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "tag '$TAG' is not a stable vX.Y.Z release tag" >&2
+            exit 1
+          fi
+      - name: resolve tag to commit SHA
+        id: resolve
+        shell: bash
+        run: |
+          set -euo pipefail
+          refs="$(git ls-remote "https://github.com/${{ github.repository }}" \
+            "refs/tags/${TAG}" "refs/tags/${TAG}^{}")"
+          peeled="$(printf '%s\n' "$refs" | awk -v r="refs/tags/${TAG}^{}" '$2 == r { print $1 }')"
+          plain="$(printf '%s\n' "$refs" | awk -v r="refs/tags/${TAG}" '$2 == r { print $1 }')"
+          sha="${peeled:-$plain}"
+          if [ -z "$sha" ]; then
+            echo "tag refs/tags/${TAG} does not exist on origin" >&2
+            exit 1
+          fi
+          echo "resolved ${TAG} -> ${sha}"
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ steps.resolve.outputs.sha }}
+      # Same identity contract as release.yml: tag == `v` + package
+      # version, and Cargo.lock carries the same version for the
+      # package named in Cargo.toml (`atcoder-cli`).
+      - name: tag matches package version
+        shell: bash
+        run: |
+          pkg="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          pkg_name="$(sed -n '/^\[package\]/,/^\[/s/^name = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          if [ -z "$pkg" ] || [ -z "$pkg_name" ]; then
+            echo "could not read package name/version from Cargo.toml" >&2
+            exit 1
+          fi
+          if [ "v${pkg}" != "${TAG}" ]; then
+            echo "release tag ${TAG} does not match package version ${pkg}" >&2
+            exit 1
+          fi
+          lock="$(awk -v n="$pkg_name" '$0 == "name = \"" n "\"" { getline; gsub(/"/, "", $3); print $3; exit }' Cargo.lock)"
+          if [ "$lock" != "$pkg" ]; then
+            echo "Cargo.lock version ${lock} does not match Cargo.toml ${pkg}" >&2
+            exit 1
+          fi
+          if [ "$pkg_name" != "atcoder-cli" ]; then
+            echo "canonical crates.io package must be atcoder-cli, got ${pkg_name}" >&2
+            exit 1
+          fi
+      - name: install Rust toolchain
+        shell: bash
+        run: |
+          channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$channel"
+      - name: package dry-run (no registry mutation)
+        run: cargo publish --locked --dry-run
+
+  publish-oidc:
+    name: publish atcoder-cli ${{ inputs.tag }} (trusted publishing)
+    needs: verify
+    if: ${{ inputs.auth == 'oidc' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write # crates.io Trusted Publishing (OIDC exchange)
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+      - name: install Rust toolchain
+        shell: bash
+        run: |
+          channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$channel"
+      - name: exchange GitHub OIDC token for crates.io token
+        id: crates-io-auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: check registry state and publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
+        run: scripts/crates-publish.sh "$PKG" "$TAG"
+
+  publish-token:
+    name: publish atcoder-cli ${{ inputs.tag }} (registry token)
+    needs: verify
+    if: ${{ inputs.auth == 'token' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+      - name: install Rust toolchain
+        shell: bash
+        run: |
+          channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$channel"
+      - name: check registry state and publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: scripts/crates-publish.sh "$PKG" "$TAG"

@@ -1,2 +1,0 @@
-error: layout migration failed: migration refused; resolve these conflicts first:
-  - /Users/rebui/work/ac/.tmp/worktrees/522/.tmp/e2e-layout-migration/ws/src/a.rs already exists with different content than /Users/rebui/work/ac/.tmp/worktrees/522/.tmp/e2e-layout-migration/ws/a/src/main.rs

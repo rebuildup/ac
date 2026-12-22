@@ -1,0 +1,93 @@
+// ac bridge content script (runs on https://atcoder.jp/*).
+//
+// Relays URL fragments to the service worker, which owns cookies,
+// bridge fetches, and Turnstile minting:
+//
+//  - `ac-login=<port>.<token>.<expiresAtMs>`  one-time session pairing
+//  - `ac-service=<port>.<token>`             persistent Turnstile pairing
+//  - `ac-turnstile=<port>.<token>`            wake-up ping for `ac submit`
+//
+// Also renders a minimal in-page status pill (待機 / 連携済み / 完了 /
+// エラー) driven by `ac-status` messages from the service worker.
+
+'use strict';
+
+const STATUS_LABELS = {
+    waiting: '待機',
+    connected: '連携済み',
+    challenging: 'Turnstile 認証中…',
+    done: 'Turnstile 完了（閉じてOK）',
+    error: 'エラー',
+};
+
+let pill = null;
+
+function ensurePill() {
+    if (pill || !document.documentElement) return pill;
+    pill = document.createElement('div');
+    pill.id = 'ac-status-pill';
+    pill.style.cssText =
+        'position:fixed;right:12px;bottom:12px;z-index:2147483647;' +
+        'padding:4px 10px;border-radius:12px;font:12px/1.4 sans-serif;' +
+        'background:#1f2328;color:#f0f6fc;opacity:.85;pointer-events:none;';
+    (document.body || document.documentElement).appendChild(pill);
+    return pill;
+}
+
+function setStatus(state) {
+    const el = ensurePill();
+    if (!el) return;
+    el.textContent = `ac: ${STATUS_LABELS[state] || state}`;
+    el.style.background =
+        state === 'error' ? '#cf222e' : state === 'done' ? '#1a7f37' : '#1f2328';
+}
+
+function send(message) {
+    try {
+        chrome.runtime.sendMessage(message, () => void chrome.runtime.lastError);
+    } catch {
+        // Extension context invalidated (reload/update): ignore.
+    }
+}
+
+function parseFragment(hash, name) {
+    const match = new RegExp(`(?:^|[#&])${name}=(\\d+)\\.([0-9a-f]+)(?:\\.(\\d+))?`, 'i').exec(
+        hash || ''
+    );
+    if (!match) return null;
+    const port = Number.parseInt(match[1], 10);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+    const expiresAt = match[3] === undefined ? NaN : Number.parseInt(match[3], 10);
+    return { port, token: match[2].toLowerCase(), expiresAt };
+}
+
+function captureFragments() {
+    const hash = window.location.hash || '';
+    const login = parseFragment(hash, 'ac-login');
+    if (login) {
+        send({
+            type: 'ac-login-pairing',
+            port: login.port,
+            token: login.token,
+            expiresAt: login.expiresAt,
+        });
+        send({ type: 'ac-login-attempt' });
+    }
+    const service = parseFragment(hash, 'ac-service') || parseFragment(hash, 'ac-turnstile');
+    if (service) {
+        // Also serves as the Service Worker wake-up: any runtime message
+        // revives it, and storing the pairing (re)starts its poll loop.
+        send({ type: 'ac-service-pairing', port: service.port, token: service.token });
+    }
+}
+
+chrome.runtime.onMessage.addListener((message) => {
+    if (message && message.type === 'ac-status' && typeof message.state === 'string') {
+        setStatus(message.state);
+    }
+});
+
+setStatus('waiting');
+captureFragments();
+window.addEventListener('hashchange', captureFragments);
+window.addEventListener('load', captureFragments);

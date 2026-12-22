@@ -2,117 +2,71 @@ name: ci
 
 on:
   pull_request:
+    branches: [v2, main]
   push:
-    branches:
-      - main
-      - "release-*"
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
-env:
-  CARGO_TERM_COLOR: always
-
 jobs:
-  check:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        run: rustup show
-
-      - name: Cache cargo artifacts
-        uses: Swatinem/rust-cache@v2
-
-      - name: Format
-        run: cargo fmt --all -- --check
-
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Test
-        run: cargo test --workspace
-
-  windows:
-    # Autonomous Windows verification for ADR-0006 Phase 2 groundwork
-    # (issue #78). Phase 1 targets are macOS/Linux; this job proves which
-    # parts of the workspace compile and pass tests on Windows and keeps
-    # unix-only seams fail-closed via `cfg`. It is intentionally a
-    # separate job so Windows results never gate or slow the primary
-    # `check` job.
-    runs-on: windows-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        run: rustup show
-
-      - name: Cache cargo artifacts
-        uses: Swatinem/rust-cache@v2
-
-      - name: Format
-        run: cargo fmt --all -- --check
-
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Test
-        run: cargo test --workspace
-
-  publish-check:
-    # crates.io publishability gate (ADR-0011, issue #176).
-    # `cargo publish --dry-run` per crate in dependency order. Before the
-    # first release, crates whose internal ac-* deps are not yet on
-    # crates.io fall back to `cargo package --list` validation inside
-    # scripts/release/publish.sh; after v0.2.0 is live this becomes a
-    # strict dry-run for every crate.
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        run: rustup show
-
-      - name: Cache cargo artifacts
-        uses: Swatinem/rust-cache@v2
-
-      - name: Publish dry-run check
-        run: ./scripts/release/publish.sh check
-
-      - name: Publish script regression test
-        run: ./scripts/release/publish_test.sh
-
-  release-boundary:
-    # Integration contract test (issue #389): `main` is the protected
-    # release boundary and only accepts PRs whose head is a `release-*`
-    # branch. Ticket branches must target a `release-*` base — PR #385
-    # was opened with the default base (`main`) and merged release
-    # content into the boundary without authorization; this job makes
-    # that class of mistake fail CI instead of relying on memory.
-    if: github.event_name == 'pull_request'
+  # Lane routing per aude-skills ADR-0038 / quality-profile.yaml.
+  # scripts/ci-classify.sh is the interim repo-local classifier; it is
+  # replaced by the common CI router once upstream ships
+  # (rebuildup/aude-skills#349, waiver in quality-profile.yaml).
+  route:
+    name: route
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    outputs:
+      lane: ${{ steps.classify.outputs.lane }}
+      matrix: ${{ steps.classify.outputs.matrix }}
     steps:
-      - name: Enforce release boundary
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - name: classify lane
+        id: classify
         env:
-          BASE_REF: ${{ github.event.pull_request.base.ref }}
-          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          EVENT_NAME: ${{ github.event_name }}
+          GIT_REF: ${{ github.ref }}
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_REF: ${{ github.head_ref }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: scripts/ci-classify.sh >> "$GITHUB_OUTPUT"
+
+  check:
+    name: check (${{ matrix.os }})
+    needs: route
+    if: needs.route.outputs.lane != 'skip'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.route.outputs.matrix) }}
+    env:
+      LANE: ${{ needs.route.outputs.lane }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: install Rust toolchain
+        if: needs.route.outputs.lane != 'docs'
+        shell: bash
         run: |
-          set -euo pipefail
-          if [ "$BASE_REF" = "main" ]; then
-            case "$HEAD_REF" in
-              release-*)
-                echo "OK: release integration PR $HEAD_REF -> main"
-                ;;
-              *)
-                echo "::error::PRs targeting 'main' must use a 'release-*' head branch (got '$HEAD_REF'). Open the PR against the owning 'release-*' branch instead."
-                exit 1
-                ;;
-            esac
-          fi
-          echo "OK: $HEAD_REF -> $BASE_REF respects the release boundary"
+          channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$channel" --component rustfmt --component clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: needs.route.outputs.lane != 'docs'
+      - name: validate (${{ env.LANE }})
+        shell: bash
+        run: |
+          case "$LANE" in
+            integration) exec scripts/validate-matrix.sh ;;
+            *) exec "scripts/validate-$LANE.sh" ;;
+          esac

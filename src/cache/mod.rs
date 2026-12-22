@@ -1,0 +1,378 @@
+//! `.ac/cache/`: local-first TTL cache for external contest data.
+//!
+//! Two artifacts, both gitignored and written atomically:
+//!
+//! - `contests.json` — parsed `https://atcoder.jp/contests/` table
+//!   (TTL 10 min, 5 s fetch timeout, stale-while-revalidate).
+//! - `diffs.json` — compressed `task_id -> difficulty` map extracted
+//!   from kenkoooo's `problem-models.json` (TTL 7 days).
+//! - `history_<handle>.json` — parsed `users/<handle>/history/json`
+//!   rated-contest list (TTL 6 h).
+//! - `submissions_<handle>.json` — newest 50 entries from kenkoooo's
+//!   `user/submissions` API, last 30 days (TTL 2 min).
+//!
+//! Every loader degrades to `None`/empty on missing or malformed
+//! files; every fetcher is a plain synchronous `ureq` call with a
+//! hard timeout — failures never block `test`/`submit`.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+use std::time::{Duration, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{AppError, Result};
+use crate::state::{WorkspaceRoot, atomic_write};
+
+pub(crate) mod parse;
+
+/// `atcoder.jp/contests/` listing page.
+const CONTESTS_URL: &str = "https://atcoder.jp/contests/";
+/// kenkoooo problem-models dump (~1.2 MB; we keep ~80 KB of it).
+const DIFFS_URL: &str = "https://kenkoooo.com/atcoder/resources/problem-models.json";
+/// `atcoder.jp/users/<handle>/history/json` (public, unauthenticated).
+const HISTORY_URL: &str = "https://atcoder.jp/users/";
+/// kenkoooo v3 user submissions (public, unauthenticated).
+const SUBMISSIONS_URL: &str = "https://kenkoooo.com/atcoder/atcoder-api/v3/user/submissions";
+/// Hard cap for every cache fetch (spec: 5 s).
+const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
+/// `contests.json` freshness window.
+pub const CONTESTS_TTL_MS: u64 = 10 * 60 * 1000;
+/// `diffs.json` freshness window.
+pub const DIFFS_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+/// `history_<handle>.json` freshness window (spec: 6 h).
+pub const HISTORY_TTL_MS: u64 = 6 * 60 * 60 * 1000;
+/// `submissions_<handle>.json` freshness window (spec: 2 min).
+pub const SUBMISSIONS_TTL_MS: u64 = 2 * 60 * 1000;
+/// Submissions lookback window fed to the API (`from_second`).
+const SUBMISSIONS_LOOKBACK_SECS: u64 = 30 * 24 * 60 * 60;
+/// Newest submissions kept in the cache (spec: 50).
+const SUBMISSIONS_CAP: usize = 50;
+
+/// One contest row parsed from the contests listing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContestInfo {
+    /// Contest slug (`abc489`).
+    pub id: String,
+    /// Display title.
+    pub title: String,
+    /// Start instant, unix ms (parsed from the JST `fixtime` cell).
+    pub start_ms: u64,
+    /// End instant, unix ms (`start + duration`).
+    pub end_ms: u64,
+}
+
+/// Lifecycle phase relative to `now`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContestStatus {
+    /// `start <= now < end`.
+    Live,
+    /// `now < start`.
+    Upcoming,
+    /// `now >= end`.
+    Ended,
+}
+
+impl ContestInfo {
+    /// Phase of this contest at `now` (unix ms).
+    #[must_use]
+    pub fn status(&self, now: u64) -> ContestStatus {
+        if now < self.start_ms {
+            ContestStatus::Upcoming
+        } else if now < self.end_ms {
+            ContestStatus::Live
+        } else {
+            ContestStatus::Ended
+        }
+    }
+
+    /// `true` while the contest is running.
+    #[must_use]
+    pub fn is_live(&self, now: u64) -> bool {
+        self.status(now) == ContestStatus::Live
+    }
+}
+
+/// `.ac/cache/contests.json` content.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ContestsCache {
+    /// Write time, unix ms (display/debug only; TTL uses mtime).
+    pub fetched_at_ms: u64,
+    /// Parsed contests, sorted by start time.
+    pub contests: Vec<ContestInfo>,
+}
+
+/// `.ac/cache/submissions_<handle>.json` entry — one judged run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Submission {
+    /// Submission id (used for the `AtCoder` URL).
+    pub id: i64,
+    /// Contest slug (`abc351`).
+    pub contest: String,
+    /// Task screen name (`abc351_a`).
+    pub problem: String,
+    /// Submission instant, unix seconds.
+    pub epoch_second: i64,
+    /// Verdict (`AC` / `WA` / `TLE` / ...).
+    pub result: String,
+    /// Language label from the API.
+    pub language: String,
+    /// Execution time in milliseconds, when reported.
+    pub exec_ms: Option<i64>,
+}
+
+/// `<root>/.ac/cache` directory path.
+#[must_use]
+pub fn cache_dir(project: &WorkspaceRoot) -> PathBuf {
+    project.ac_dir().join("cache")
+}
+
+/// `contests.json` path.
+#[must_use]
+pub fn contests_file(project: &WorkspaceRoot) -> PathBuf {
+    cache_dir(project).join("contests.json")
+}
+
+/// `diffs.json` path.
+#[must_use]
+pub fn diffs_file(project: &WorkspaceRoot) -> PathBuf {
+    cache_dir(project).join("diffs.json")
+}
+
+/// `history_<handle>.json` path. Handles are restricted to
+/// `[A-Za-z0-9_-]` upstream; anything else is replaced defensively.
+#[must_use]
+pub fn history_file(project: &WorkspaceRoot, handle: &str) -> PathBuf {
+    cache_dir(project).join(format!("history_{}.json", safe_handle(handle)))
+}
+
+/// `submissions_<handle>.json` path (same sanitization as history).
+#[must_use]
+pub fn submissions_file(project: &WorkspaceRoot, handle: &str) -> PathBuf {
+    cache_dir(project).join(format!("submissions_{}.json", safe_handle(handle)))
+}
+
+/// Filename-safe handle (`[A-Za-z0-9_-]` kept, rest → `_`).
+fn safe_handle(handle: &str) -> String {
+    handle
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// `true` when `handle` has the `AtCoder` handle shape
+/// (`[A-Za-z0-9_-]+`). Refresh paths reject anything else before it
+/// reaches a URL — the stored handle comes from a local file and is
+/// not guaranteed to have passed through `account_from_settings`.
+fn valid_handle(handle: &str) -> bool {
+    !handle.is_empty()
+        && handle
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// Loads `contests.json`; `None` on missing/malformed content.
+#[must_use]
+pub fn load_contests(project: &WorkspaceRoot) -> Option<ContestsCache> {
+    let text = fs::read_to_string(contests_file(project)).ok()?;
+    crate::json::from_str(&text).ok()
+}
+
+/// Loads `diffs.json` as `task_id -> difficulty`; empty on any error.
+#[must_use]
+pub fn load_diffs(project: &WorkspaceRoot) -> BTreeMap<String, i32> {
+    let Ok(text) = fs::read_to_string(diffs_file(project)) else {
+        return BTreeMap::new();
+    };
+    crate::json::from_str(&text).unwrap_or_default()
+}
+
+/// `true` when `contests.json` is missing or older than [`CONTESTS_TTL_MS`].
+#[must_use]
+pub fn contests_stale(project: &WorkspaceRoot) -> bool {
+    file_stale(&contests_file(project), CONTESTS_TTL_MS)
+}
+
+/// `true` when `diffs.json` is missing or older than [`DIFFS_TTL_MS`].
+#[must_use]
+pub fn diffs_stale(project: &WorkspaceRoot) -> bool {
+    file_stale(&diffs_file(project), DIFFS_TTL_MS)
+}
+
+/// Pure staleness decision on `(mtime_ms, now)` for tests.
+#[must_use]
+pub fn stale_at(mtime_ms: Option<u64>, now: u64, ttl_ms: u64) -> bool {
+    match mtime_ms {
+        None => true,
+        Some(mtime) => now.saturating_sub(mtime) > ttl_ms,
+    }
+}
+
+fn file_stale(path: &std::path::Path, ttl_ms: u64) -> bool {
+    let mtime = fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    stale_at(mtime, crate::activity::now_ms(), ttl_ms)
+}
+
+/// Fetches `atcoder.jp/contests/`, parses it, and atomically writes
+/// `contests.json`. An empty parse is treated as failure so a
+/// challenge/error page never clobbers a good cache.
+///
+/// # Errors
+///
+/// Transport failures or an empty/unparseable listing.
+pub fn refresh_contests(project: &WorkspaceRoot) -> Result<()> {
+    let html = fetch_text(CONTESTS_URL)?;
+    let contests = parse::parse_contests_page(&html);
+    if contests.is_empty() {
+        return Err(AppError::env(
+            "contests listing parsed to zero entries".to_owned(),
+        ));
+    }
+    let cache = ContestsCache {
+        fetched_at_ms: crate::activity::now_ms(),
+        contests,
+    };
+    let bytes = serde_json::to_vec(&cache)
+        .map_err(|e| AppError::env(format!("cannot serialize contests.json: {e}")))?;
+    let path = contests_file(project);
+    project.check_state_path(&path)?;
+    atomic_write(&path, &bytes, false)
+}
+
+/// Loads `history_<handle>.json` (raw `history/json` payload) as
+/// rated contests; `None` on missing/malformed/empty content.
+#[must_use]
+pub fn load_history(
+    project: &WorkspaceRoot,
+    handle: &str,
+) -> Option<Vec<crate::rating::RatedContest>> {
+    let text = fs::read_to_string(history_file(project, handle)).ok()?;
+    let history = crate::rating::parse_history(&text);
+    (!history.is_empty()).then_some(history)
+}
+
+/// Loads `submissions_<handle>.json`; empty on any error.
+#[must_use]
+pub fn load_submissions(project: &WorkspaceRoot, handle: &str) -> Vec<Submission> {
+    let Ok(text) = fs::read_to_string(submissions_file(project, handle)) else {
+        return Vec::new();
+    };
+    crate::json::from_str(&text).unwrap_or_default()
+}
+
+/// `true` when `history_<handle>.json` is missing or older than
+/// [`HISTORY_TTL_MS`].
+#[must_use]
+pub fn history_stale(project: &WorkspaceRoot, handle: &str) -> bool {
+    file_stale(&history_file(project, handle), HISTORY_TTL_MS)
+}
+
+/// `true` when `submissions_<handle>.json` is missing or older than
+/// [`SUBMISSIONS_TTL_MS`].
+#[must_use]
+pub fn submissions_stale(project: &WorkspaceRoot, handle: &str) -> bool {
+    file_stale(&submissions_file(project, handle), SUBMISSIONS_TTL_MS)
+}
+
+/// Fetches `users/<handle>/history/json`, parses it, and writes
+/// `history_<handle>.json`. An empty rated list is a failure so a
+/// bad response never clobbers a good cache.
+///
+/// # Errors
+///
+/// Transport failures or an empty/unparseable history.
+pub fn refresh_history(project: &WorkspaceRoot, handle: &str) -> Result<()> {
+    if !valid_handle(handle) {
+        return Err(AppError::env(format!("invalid account handle `{handle}`")));
+    }
+    let url = format!("{HISTORY_URL}{handle}/history/json");
+    let json = fetch_text(&url)?;
+    if crate::rating::parse_history(&json).is_empty() {
+        return Err(AppError::env(format!(
+            "history for `{handle}` parsed to zero rated contests"
+        )));
+    }
+    // Store the raw payload: parsing happens on load, so schema
+    // additions upstream never strand an old cache file.
+    let path = history_file(project, handle);
+    project.check_state_path(&path)?;
+    atomic_write(&path, json.as_bytes(), false)
+}
+
+/// Fetches the last-30-day submissions for `handle`, keeps the
+/// newest [`SUBMISSIONS_CAP`], and writes `submissions_<handle>.json`.
+/// An empty result still writes (a quiet account is valid data).
+///
+/// # Errors
+///
+/// Transport or serialization failures.
+pub fn refresh_submissions(project: &WorkspaceRoot, handle: &str) -> Result<()> {
+    if !valid_handle(handle) {
+        return Err(AppError::env(format!("invalid account handle `{handle}`")));
+    }
+    let now_s = crate::activity::now_ms() / 1000;
+    let from = now_s.saturating_sub(SUBMISSIONS_LOOKBACK_SECS);
+    let url = format!("{SUBMISSIONS_URL}?user={handle}&from_second={from}");
+    let json = fetch_text(&url)?;
+    let mut submissions = parse::parse_submissions(&json);
+    submissions.truncate(SUBMISSIONS_CAP);
+    let bytes = serde_json::to_vec(&submissions)
+        .map_err(|e| AppError::env(format!("cannot serialize submissions cache: {e}")))?;
+    let path = submissions_file(project, handle);
+    project.check_state_path(&path)?;
+    atomic_write(&path, &bytes, false)
+}
+
+/// Fetches `problem-models.json`, compresses it to `task -> diff`,
+/// and atomically writes `diffs.json`.
+///
+/// # Errors
+///
+/// Transport failures or an empty extraction.
+pub fn refresh_diffs(project: &WorkspaceRoot) -> Result<()> {
+    let text = fetch_text(DIFFS_URL)?;
+    let diffs = parse::compress_diffs(&text);
+    if diffs.is_empty() {
+        return Err(AppError::env(
+            "problem-models extraction produced zero entries".to_owned(),
+        ));
+    }
+    let bytes = serde_json::to_vec(&diffs)
+        .map_err(|e| AppError::env(format!("cannot serialize diffs.json: {e}")))?;
+    let path = diffs_file(project);
+    project.check_state_path(&path)?;
+    atomic_write(&path, &bytes, false)
+}
+
+/// Synchronous GET with the shared 5 s cap. No cookies are sent —
+/// both endpoints are public and the session credential must never
+/// leave `atcoder.jp`.
+///
+/// Uses the same hardened transport pieces as [`crate::http::Client`]:
+/// the bounded DNS pool (an unbounded `getaddrinfo` would hang the
+/// silent fetch workers forever) and a total body deadline via
+/// [`crate::http::read_body`] — `into_string()` alone would let a
+/// trickling multi-MB `problem-models.json` block a worker
+/// indefinitely.
+fn fetch_text(url: &str) -> Result<String> {
+    fetch_text_within(url, FETCH_TIMEOUT)
+}
+
+/// [`fetch_text`] with an explicit cap (tests use short ones).
+fn fetch_text_within(url: &str, cap: Duration) -> Result<String> {
+    crate::http::fetch_text(url, cap)
+}
+
+#[cfg(test)]
+mod tests;

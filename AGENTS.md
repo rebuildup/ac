@@ -1,135 +1,78 @@
-# AGENTS.md — ac root agent contract
+# AGENTS.md — ac v2 agent contract
 
-This file is the **always-on** root contract for AI agents working on this
-repository. It is a dispatcher: it names the canonical sources and the
-skills to read for each kind of work. Details live in the referenced files,
-not here.
+This repository is the clean-tree v2 rebuild of `ac`. The frozen
+v0.5.0 codebase and its verification artifacts are intentionally
+absent. `docs/v2-design.md` is the design/operations SSOT; GitHub
+Issues carry requirements and decisions. On conflict, the later-dated
+decision record wins — file concrete findings as Issues instead of
+silently tolerating drift.
 
-Read this once per session. Read individual skills only when the task
-requires them (progressive disclosure).
+## Canonical sources
 
-## 1. Project identity
+- Design SSOT: `docs/v2-design.md` (parent Issue rebuildup/ac#590;
+  synced to the shipped CLI/TUI contract by #598).
+- Requirements / milestone state: GitHub Issues (#590 parent;
+  #592/#593/#594 TUI contract, #595 distribution, #596 release
+  identity, #597 dogfooding fixes, #598 this sync).
+- Released source state: `main` (v0.5.0, frozen). v2 integrates on
+  the `v2` branch via number-only ticket branches.
 
-- Working title: an AtCoder-dedicated, CLI-first integrated competitive
-  programming environment. The **CLI name `ac` is confirmed**
-  (2026-11-28); the product name and repository/public name remain
-  **undecided** — do not publish or brand anything under an unconfirmed
-  name.
-- Algorithm and Heuristic competitions are **peer, independent**
-  competition foundations — do not model one as a subset of the other.
-- Canonical requirements live in `docs/` (see §2). When documents conflict,
-  the later-dated decision record wins; record the reconciliation in an ADR.
-- Source code, identifiers, comments, developer logs, commit messages:
-  **English**. Internal docs, Issues, PRs, review discussion: **日本語**.
-- Commit message format: `<work-prefix>: <very short title>`.
+## Invariants
 
-## 2. Canonical sources
+- One crate (crates.io package `atcoder-cli`), one binary (`ac`)
+  for the tool itself. No `[workspace]` and no additional packages
+  in *ac's* manifest without owner approval. Contest packages
+  inside a user's ac workspace
+  (`<contest>/Cargo.toml` + `<label>/`) are generated project
+  content managed per design doc §5, not ac crates.
+- Synchronous HTTP only (`ureq`). No async runtime, no resident
+  daemon, no UDS/named-pipe IPC. The loopback bridge lives only for
+  the duration of a command that needs it.
+- One CLI system: `init`, `doctor`, `login`, `logout`, `join`, `get`,
+  `test`, `submit`, plus bare `ac` launching the TUI on a TTY.
+  No compatibility layers or deprecated aliases.
+- CLI and TUI are equal, bidirectional paths over the same
+  `commands::*` cores and `.ac/` state — never fork behavior between
+  them (design doc §8).
+- One workspace layout: ac root holds `.ac/` runtime state plus
+  per-contest packages `<contest>/{Cargo.toml,<label>/{main.rs,
+  cases/,problem.json}}`; a contest directory may also serve as a
+  standalone contest root (design doc §5).
+- Every `.rs` file under `src/` must stay at or below 500 lines;
+  CI enforces this. Split modules instead of growing files.
+- Code, identifiers, comments, commit messages: English.
+- Internal docs, Issues, PRs: Japanese. Commit message format:
+  `<work-prefix>: <very short title>`.
 
-- Released source state: `main` (protected; release PRs only).
-- Active release integration: `release-<major>-<minor>-<patch>` branches.
-- Durable work items / acceptance criteria / dependencies: GitHub Issues.
-- Review / integration / validation evidence: GitHub Pull Requests.
-- Requirements / use cases / feature inventory / architecture / quality &
-  acceptance: canonical docs under `docs/requirements/` (index:
-  `docs/requirements/README.md`). ADRs under `docs/adr/`.
-- The two design-input documents are preserved verbatim under
-  `docs/requirements/`; on conflict the review-decisions document wins
-  (see `docs/requirements/README.md` for precedence rules).
-- Secrets: Infisical is the SoT (see `secrets-management` skill). Never
-  commit secret values.
+## Gates
 
-## 3. Bootstrap and validation
+Gates are independent and risk-proportional (design doc §10); do not
+apply the full matrix mechanically to every change.
 
-- Toolchain bootstrap: `mise install` (see `mise.toml`; Rust itself is
-  pinned by `rust-toolchain.toml` — do not add a competing pin).
-- Fast worker gate: `mise run check` (fmt + clippy + tests).
-- Integration gate: `mise run validate:integration`.
-- CI runs the same commands (`.github/workflows/ci.yml`).
-- Worktree lifecycle: `mise run worktree:setup` /
-  `mise run worktree:teardown` — every worktree frontend (Worktrunk,
-  Orca, plain git) calls these; do not bypass them.
+- Worker gate: `mise run validate:fast` (fmt + clippy + tests +
+  500-line cap + extension JS `node --check`).
+- Ticket integration: the worker gate on a clean candidate, plus the
+  minimum extra verification the changed surface requires
+  (browser/bridge/extension, packaging, platform-specific paths).
+  CI lanes are declared in `quality-profile.yaml` (single source)
+  and routed by `scripts/ci-classify.sh`, which fails closed on
+  unknown events, unroutable bases, and unparseable profiles:
+  docs-only → docs, ordinary ticket PR →
+  fast (ubuntu), workflow/manifest/platform-trigger diffs →
+  integration (3 OS), `release-*` → `main` PRs and
+  `workflow_dispatch` → release (3 OS + release build).
+- Release/freeze: `mise run validate:release` on the frozen
+  candidate; the CI release lane is the full matrix entry point.
+- `main` is only updated through the non-destructive promotion
+  contract in design doc §11: a `release-2-0-0` merge commit whose
+  tree equals the frozen v2 candidate and whose parents are `main`
+  and v2, then an explicitly authorized release PR. No force-push,
+  no history rewrite, no direct v2→main PR.
 
-## 4. Work start
+## Completion states
 
-- Work is tracked as GitHub Issues. Branch names are the Issue number only
-  (`123`), created from the target `release-*` branch — never from `main`
-  directly.
-- First meaningful commit → push → verify remote head → open PR
-  immediately. Details: `github-delivery` skill.
-- Ticket PRs land autonomously on the release branch once readiness gates
-  pass. `release-* -> main` merges require explicit user authorization.
-- Merge method: merge commits only.
-
-## 5. Decision boundaries
-
-- Routine technical decisions: decide autonomously per
-  `engineering-decisions` (precedence, evidence, escalation rules).
-- Non-trivial features / architecture: run `design-refinement` before
-  planning; persist significant decisions as ADRs in `docs/adr/`.
-- New code: follow `code-naming` and `system-quality` — design
-  responsibility, hierarchy, and names up front, and reconcile affected
-  existing code in the same change.
-- Quality gates: `quality-gate` skill + `quality/profile.yaml`.
-- Writing anything durable (docs, ADRs, Issues, PRs): `writing-discipline`
-  (+ `natural-japanese` for Japanese prose).
-
-## 6. Delegation and recovery
-
-- Decompose and delegate parallel work per `parallel-orchestration`.
-  Durable work identity is the GitHub Issue; worker results pin immutable
-  SHAs. The concrete agent runtime is provided by the active harness —
-  do not hardcode a provider here. When Herdr is the selected runtime,
-  apply `herdr-runtime`.
-- Recovery: resume from Issue / PR / branch / checkpoint state, not from
-  conversation history — `agent-recovery` skill.
-- Debugging: `diagnosing-bugs` skill for reproducible failures.
-
-## 7. House rules
-
-- Text search: `rg` / `rg --files`.
-- Do not add new `.py` scripts; use the project language (Rust) or shell.
-- Container definitions, when needed: `Containerfile`.
-- Do not keep project-critical rules only in global config, home
-  directory, or agent-private memory — they belong in this repository.
-- Temporary artifacts go under `.tmp/` (git-ignored); external reference
-  checkouts under `.reference/` (git-ignored, never a build dependency).
-- Env files: only `.env*.example` schemas are committed.
-
-## 8. Adopted skills (capability → owner)
-
-Project-local copies live in `.agents/skills/` (mirrored for Claude Code
-in `.claude/skills/`); `skills-lock.json` pins sources and revisions.
-
-| Capability | Skill | Trigger |
-| --- | --- | --- |
-| delivery | `github-delivery` | Issues / branches / PRs / releases |
-| recovery | `agent-recovery` | resuming interrupted work |
-| orchestration | `parallel-orchestration` | delegating to multiple agents |
-| supervisor runtime | `herdr-runtime` | when Herdr is the runtime |
-| execution isolation | `sandbox-runtime` | concurrent implementation workers |
-| quality gate | `quality-gate` | verification levels, gates, CI |
-| design refinement | `design-refinement` | non-trivial design before build |
-| engineering decisions | `engineering-decisions` | all implementation decisions |
-| correctness | `correctness-assurance` | critical invariants |
-| code naming | `code-naming` | all code implementation/changes |
-| system quality | `system-quality` | init / new features / restructuring |
-| security advisory | `security-maintenance` | dependency vulnerability intake |
-| security audit | `security-audit` | proactive defect hunting (opt-in scope) |
-| secrets | `secrets-management` | secret storage / injection |
-| estimation | `agent-delivery-estimation` | mid/long-term release planning |
-| release planning | `linear-release-control` | Linear release control plane |
-| workspace lifecycle | `worktree-workflow` | worktree create/remove, Cargo caches |
-| resource efficiency | `resource-efficiency` | disk/CPU/network/time waste reduction decisions |
-| onboarding | `onboarding` | docs that let newcomers start cold |
-| skill selection | `skill-selection` | **manual invocation only** — `.agents/skills/skill-selection/SKILL.md` |
-| policy evaluation | `policy-evaluation` | changing skills / policies |
-| interaction style | `interaction-discipline` | user-facing interaction |
-| prose (artifact) | `writing-discipline` | all durable prose |
-| prose (Japanese) | `natural-japanese` | Japanese reader-facing text |
-| debugging | `diagnosing-bugs` | reproducible failures |
-| code review | `code-review` | reviewing a diff/PR |
-| web platform | `modern-web-guidance` | HTML/CSS/DOM/browser JS work |
-| TDD | `tdd` | **manual invocation only** — `.agents/skills/tdd/SKILL.md` |
-
-Manual-invocation skills are never auto-triggered; read the SKILL.md at
-the listed path when the situation calls for it.
+Implementation, ticket integration, published-binary verification,
+human real-machine acceptance, and stable promotion are recorded as
+independent states (design doc §10.3). Human acceptance gates only
+the stable promotion — it never blocks other tracks or ticket
+integration, and it is never marked passed without a real run.
