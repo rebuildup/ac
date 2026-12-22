@@ -1,140 +1,146 @@
 # ac
 
-AtCoder-dedicated, CLI-first competitive programming environment.
-One binary, one workspace layout, no daemon — everything `ac`
-writes stays inside the project directory.
+AtCoder の Rust 向け CLI・TUI です。問題文はブラウザで読み、解答はいつものエディタで書きます。ターミナルではサンプルの実行、出力の比較、提出、判定の確認ができます。
 
-This is the v2 rebuild (Issue
-[rebuildup/ac#590](https://github.com/rebuildup/ac/issues/590)); the
-design SSOT is [`docs/v2-design.md`](docs/v2-design.md).
+**1 コンテストが 1 つの Cargo プロジェクトです。** A 問題の解答は `abc350/a/main.rs` に、B 問題は `abc350/b/main.rs` に置きます。コンテストのフォルダだけを取り出しても、Cargo でビルド・実行できます。
 
-## Install
+[配布ファイル](https://github.com/rebuildup/ac/releases) · [crates.io](https://crates.io/crates/atcoder-cli) · [TUI のキー操作](#tui) · [旧版からの移行](#migration)
 
-`ac` is a project-local tool: pin it in the project's `mise.toml`
-and run `mise install` there.
+## インストール
 
-The current release line is `v2.0.0`. Pin it explicitly:
+サンプルの実行には Rust と Cargo が必要です。バイナリは macOS（Apple Silicon / Intel）、Linux（x86_64）、Windows（x86_64）向けに配布します。
 
-```toml
-[tools]
-"github:rebuildup/ac" = "2.0.0"
-```
+### mise でプロジェクトごとに導入する
 
-A global pin works too:
+複数のコンテストを置く作業ディレクトリを一つ作ります。すでにある場合はその中で始めてください。
 
 ```sh
-mise use -g github:rebuildup/ac@2.0.0
+mkdir atcoder
+cd atcoder
 ```
 
-Prebuilt binaries are published to
-[GitHub Releases](https://github.com/rebuildup/ac/releases) for
-macOS (arm64/x86_64), Linux (x86_64), and Windows (x86_64). From
-source: `cargo build --release` → `target/release/ac`.
+[Releases](https://github.com/rebuildup/ac/releases) で利用する版を選び、次の **どちらか一方** を実行します。正式版の公開前に v2 を試す場合は [RC.3](https://github.com/rebuildup/ac/releases/tag/v2.0.0-rc.3) を使ってください。
 
-The same binary is distributed on crates.io as the `atcoder-cli`
-package (continuity with the v0.5.x line). Once `v2.0.0` is
-published:
+| 利用する版 | 作業ディレクトリで実行 |
+| --- | --- |
+| v2.0.0（正式版の公開後） | `mise use github:rebuildup/ac@2.0.0` |
+| v2.0.0-rc.3 | `mise use github:rebuildup/ac@2.0.0-rc.3` |
+
+`mise` を有効にしたシェルで `ac --version` を実行し、選んだ版を確認します。別のコマンドが起動する場合は `mise exec -- ac --version` で確認できます。
+
+**Windows PowerShell 5.1 / PowerShell 7** では `ac` が `Add-Content` の別名になっていることがあります。以下の例では `ac` を `ac.exe` に読み替えてください。シェルの設定変更は不要です。
+
+### Cargo で導入する場合
+
+パッケージ名は [`atcoder-cli`](https://crates.io/crates/atcoder-cli)、実行ファイル名は `ac` です。crates.io の同名パッケージ `ac` は別のプロジェクトです。2.0.0 の公開後は以下でバージョンを指定できます。
 
 ```sh
-cargo install atcoder-cli --locked   # installs the `ac` binary
+cargo install atcoder-cli --version 2.0.0 --locked
 ```
 
-### Legacy crates.io packages
+## 過去問を解く
 
-The v0.5.x workspace published 18 `ac-*` library crates
-(`ac-algorithm`, `ac-analysis`, `ac-binding`, `ac-daemon`, `ac-fit`,
-`ac-frontend`, `ac-heuristic`, `ac-iogen`, `ac-ipc`, `ac-llbc`,
-`ac-llbc-extract`, `ac-llbc-lowering`, `ac-max`, `ac-network`,
-`ac-resource`, `ac-services`, `ac-session`, `ac-spec`). They are
-**retired**: not maintained, not used by ac v2, and not a supported
-dependency. A final notice release on crates.io marks each one;
-do not add them to new projects. The v0.5.x source remains at
-[`legacy-v0-5`](https://github.com/rebuildup/ac/tree/legacy-v0-5)
-and tag `v0.5.0`. `ac-eval` was never published (`publish = false`).
-The bare crate name `ac` on crates.io belongs to an unrelated
-third-party project — it is not this tool.
-
-`ac` never modifies global or shell-profile state; it only writes
-inside the project directory — `ac init` creates `.ac/` runtime
-state, `ac join` generates per-contest Cargo packages
-(`<contest>/Cargo.toml` + `<contest>/<label>/{main.rs,cases/,
-problem.json}`), and all runtime state lives under `.ac/`.
-
-### Windows note
-
-Both Windows PowerShell 5.1 and PowerShell 7 ship a built-in `ac`
-alias for `Add-Content` that shadows `ac.exe`. `ac` never edits
-your profile — pick one of these instead:
-
-- invoke the binary explicitly: `ac.exe doctor`
-- run through mise: `mise exec -- ac doctor`
-- or remove the alias once per profile:
-  `Remove-Item Alias:ac -Force`
-
-`ac doctor` detects this and other PATH collisions and reports
-which `ac` actually runs.
-
-`ac test` shells out to `cargo`/`rustc` from `PATH`. Under
-`mise exec` your mise environment applies — including any
-`RUSTUP_HOME`/`CARGO_HOME` redirection in your mise config — so a
-rustup proxy resolves against that home and needs a default
-toolchain there. If `ac doctor` warns on `rustup-home`, run
-`rustup default stable` inside the same environment (it installs
-into the active `RUSTUP_HOME`; nothing global changes), or invoke
-`ac.exe` directly outside `mise exec` so your normal toolchain
-environment applies.
-
-## 5-minute flow
+まずはログインせず、[ABC350 A](https://atcoder.jp/contests/abc350/tasks/abc350_a) のサンプルを試します。以下は作業ディレクトリの直下で実行します。
 
 ```sh
-mkdir abc350 && cd abc350
-ac init            # create .ac/ workspace state
-ac doctor          # verify toolchain, browser, PATH
-ac login           # opens AtCoder; load the MV3 extension once
-ac join abc350     # fetch the contest: abc350/<label>/ packages
-cd abc350/a        # or stay at the root and use selectors
-ac test            # build the contest package, run sample cases
-ac submit          # submit and wait for the judge result
+ac init
+ac doctor
+ac join abc350_a
+nvim abc350/a/main.rs
 ```
 
-`ac login` prints the path to the bundled Chrome extension
-(`.ac/browser-extension/`). On first run: `chrome://extensions` →
-Developer mode → **Load unpacked** → select that directory, then
-complete the AtCoder login in the opened tab. The session is
-stored in `.ac/credentials/session.json` and reused until
-`ac logout`.
+`nvim` は好きなエディタに置き換えられます。解答を書いて保存したら、同じディレクトリから実行します。
+
+```sh
+ac test abc350_a
+ac test abc350_a --case 1
+```
+
+コンテスト全体を準備するには `ac join abc350` を使います。次のコンテストも同じ場所で `ac join abc351` と実行できます。
+
+```text
+atcoder/
+├── .ac/                  設定、セッション、実行結果
+├── abc350/
+│   ├── Cargo.toml
+│   ├── a/
+│   │   ├── main.rs
+│   │   ├── cases/
+│   │   │   ├── sample_1.in
+│   │   │   └── sample_1.out
+│   │   └── problem.json
+│   └── b/
+└── abc351/
+    ├── Cargo.toml
+    └── a/
+```
+
+`abc350/a/` に移動すると、引数なしの `ac test` でその問題を実行できます。作業ディレクトリに複数の A 問題がある場合は、`abc350_a` のように問題を指定してください。
+
+### Cargo だけで実行する
+
+`abc350/` に移動し、入力を渡して標準出力を確認します。親の `.ac/` や `ac` コマンドは不要です。
+
+```sh
+cargo run --quiet --bin a < a/cases/sample_1.in
+```
+
+PowerShell では次のように入力を渡せます。
+
+```powershell
+Get-Content -Raw a/cases/sample_1.in | cargo run --quiet --bin a
+```
+
+<a id="tui"></a>
 
 ## TUI
 
-Running bare `ac` inside a project opens the live dashboard:
+作業ディレクトリで `ac` を引数なしで起動します。別ペインでエディタや `ac test` を使いながら、TUI で進捗とテスト結果を確認できます。常駐デーモンは不要です。
 
-| Key | Action |
+| キー | 操作 |
 | --- | --- |
-| `t` / `s` / `r` | test / submit / refresh selected problem |
-| `c` | Contests overlay (workspace, remote, watch-join) |
-| `u` | Profile overlay + rating calculator |
-| `Ctrl+P` or `:` | command palette |
-| `,` | settings |
-| `o` / `O` | open problem page / standings in browser |
-| `?` | help |
-| `q` / `Ctrl+C` | quit |
+| `↑` / `↓` または `k` / `j` | 問題を選択 |
+| `o` / `O` | 問題文 / 順位表をブラウザで開く |
+| `t` / `r` | サンプルを実行 / 問題データを再取得 |
+| `s` | 選択した問題の提出確認を開く |
+| `c` | コンテストの切り替え・開始待ち（Watch-Join） |
+| `u` | プロフィール・レート計算 |
+| `Ctrl+P` または `:` | コマンドパレット |
+| `,` / `?` | 設定 / ヘルプ |
+| `q` / `Ctrl+C` | 終了 |
 
-## CLI reference
+## ログインと提出
 
-`ac init [dir]` · `ac doctor` · `ac login` · `ac logout` ·
-`ac join <contest-or-task>` · `ac get [problem]` ·
-`ac test [problem] [--case N] [--timeout SECS]` ·
-`ac submit [problem] [--language LANG]`
+1. 作業ディレクトリで `ac login` を実行します。
+2. 初回は Chrome の `chrome://extensions` でデベロッパーモードを有効にし、「パッケージ化されていない拡張機能を読み込む」から表示された `.ac/browser-extension/` を選びます。
+3. 拡張機能を読み込んだブラウザで、端末に表示されたペアリング URL を開き、AtCoder へのログインを完了します。端末で接続結果を確認してください。
 
-Every command accepts `--json` for machine-readable output.
-
-## Development gates
+**次のコマンドは AtCoder に実際に提出します。** 問題と保存済みの解答を確認し、提出するときだけ実行してください。提出後は判定結果を待ちます。
 
 ```sh
-cargo fmt --all -- --check
-cargo clippy --all-targets -- -D warnings
-cargo test
+ac submit abc350_a
 ```
 
-Every `src/**/*.rs` file must stay ≤ 500 lines (CI-enforced).
-See `AGENTS.md` for the repository contract.
+セッションは `.ac/credentials/session.json` に保存されます。ペアリング URL やセッションファイルは共有しないでください。`ac logout` で保存済みのセッションを破棄できます。
+
+## 困ったとき
+
+- **別の `ac` が起動する**　macOS では `/usr/sbin/ac`、Windows では PowerShell の別名と競合することがあります。`mise exec -- ac doctor` で実行ファイルの場所を確認してください。
+- **Cargo が見つからない**　`ac test` と同じシェルで `cargo --version` と `rustc --version` を確認します。mise 経由のときだけ失敗する場合は `mise exec -- cargo --version` と比較し、`RUSTUP_HOME` と `CARGO_HOME` の設定を確認してください。
+- **サンプルを取得し直したい**　`ac get abc350_a` で問題データと公式サンプルを更新します。自作ケースには `sample_N.in` / `sample_N.out` 以外の名前を使ってください。
+
+各コマンドの引数は `ac --help` や `ac test --help` で確認できます。機械処理向けの出力には `--json` を付けます。
+
+<a id="migration"></a>
+
+## v0.5 系からの移行
+
+旧版の作業ディレクトリはそのまま保存してください。v2 は旧レイアウトを自動変換しません。新しいディレクトリで `ac init` と `ac join` を実行し、必要な解答を対応する問題の `main.rs` に移してください。
+
+旧版の `ac-*` ライブラリ18件は保守を終了し、v2 では使用していません。新しいプロジェクトの依存先には追加しないでください。[旧版のソース](https://github.com/rebuildup/ac/tree/legacy-v0-5) と [対象パッケージ一覧](https://github.com/rebuildup/ac-legacy-retirement/blob/main/RETIREMENT.md) を参照できます。
+
+## 開発
+
+リポジトリのルートで `cargo build --release --locked` を実行すると、`target/release/` に実行ファイルが生成されます。[設計仕様](https://github.com/rebuildup/ac/blob/v2/docs/v2-design.md) と [開発手順](https://github.com/rebuildup/ac/blob/v2/AGENTS.md) も参照してください。
+
+ライセンスは MIT または Apache-2.0 です。
