@@ -107,6 +107,8 @@ Pop-Location
 
 Set-Location $projA
 . $UpdateMiseEnv
+Write-Host "DEBUG mise.toml content:"
+Write-Host (Get-Content -LiteralPath (Join-Path $projA 'mise.toml') -Raw)
 $trustShow = (Invoke-MiseQuiet @('trust', '--show') | Out-String).Trim()
 Write-Host "DEBUG trust --show: $trustShow"
 $hookEnvOut = ''
