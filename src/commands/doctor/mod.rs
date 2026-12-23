@@ -11,6 +11,8 @@ use crate::browser;
 use crate::commands::emit;
 use crate::error::Result;
 use crate::http::ATCODER_BASE;
+#[cfg(any(windows, test))]
+mod powershell;
 mod project;
 use crate::ui::Ui;
 
@@ -167,7 +169,7 @@ fn rustup_home_diagnosis(home: &Path) -> Option<String> {
 
 #[cfg(windows)]
 fn with_ps_alias_check(mut checks: Vec<Check>) -> Vec<Check> {
-    checks.push(powershell_alias_check());
+    checks.push(powershell::check());
     checks
 }
 
@@ -239,53 +241,6 @@ fn path_scan(path_dirs: &[PathBuf], exe: &Path) -> (bool, Vec<String>) {
         }
     }
     (own_on_path, conflicts)
-}
-
-/// Windows-only: PowerShell ships a built-in `ac` alias for
-/// `Add-Content` that shadows `ac.exe` in `powershell`/`pwsh`.
-#[cfg(windows)]
-fn powershell_alias_check() -> Check {
-    let output = output_bounded(
-        Command::new("powershell").args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "(Get-Alias -Name ac -ErrorAction SilentlyContinue).Definition",
-        ]),
-        PROBE_TIMEOUT,
-    );
-    match output {
-        Ok(Some(out)) if out.status.success() => {
-            let definition = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-            alias_check_from_definition(if definition.is_empty() {
-                None
-            } else {
-                Some(definition.as_str())
-            })
-        }
-        Ok(Some(_)) => Check::warn("ps-alias", "Get-Alias probe failed".to_owned()),
-        Ok(None) => Check::warn(
-            "ps-alias",
-            format!("probe timed out after {}s", PROBE_TIMEOUT.as_secs()),
-        ),
-        Err(e) => Check::warn("ps-alias", format!("powershell not found ({e})")),
-    }
-}
-
-/// Maps a `Get-Alias ac` definition to a check row; `None` means no
-/// alias. Split from the probe so the verdict is unit-testable.
-#[cfg(any(windows, test))]
-fn alias_check_from_definition(definition: Option<&str>) -> Check {
-    match definition {
-        None => Check::ok("ps-alias", "no PowerShell `ac` alias".to_owned()),
-        Some(def) => Check::warn(
-            "ps-alias",
-            format!(
-                "PowerShell alias `ac` = {def} shadows `ac.exe`; fix: \
-                 invoke `ac.exe`, or add the project-local mise hooks in README"
-            ),
-        ),
-    }
 }
 
 #[cfg(unix)]
@@ -416,15 +371,6 @@ mod tests {
         )
         .expect("write settings");
         assert!(rustup_home_diagnosis(dir.path()).is_none());
-    }
-
-    #[test]
-    fn alias_verdicts() {
-        assert!(alias_check_from_definition(None).ok);
-        let warn = alias_check_from_definition(Some("Add-Content"));
-        assert!(!warn.ok && warn.warn);
-        assert!(warn.detail.contains("ac.exe"));
-        assert!(warn.detail.contains("mise hooks"));
     }
 
     #[cfg(unix)]
