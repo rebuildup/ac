@@ -154,19 +154,19 @@ atcoder/                    # user-owned collection root
     Cargo.toml              # [package] + 明示 [[bin]] + ユーザー依存
     Cargo.lock              # 通常の Cargo 生成 lock
     .gitignore              # /target 等
-    a/                      # 1 問題 = 1 ディレクトリ
-      main.rs
-      cases/
+    src/
+      a.rs                  # 問題 a の解答ソース([[bin]] path)
+      b.rs
+    cases/                  # 問題ケース + 公式メタデータの集合
+      a/
         sample_1.in / .out   # + ユーザー追加ケース
-      problem.json          # 公式 task 識別・制約の最小メタデータ
-    b/
-      main.rs
-      cases/
-      problem.json
+        problem.json        # 公式 task 識別・制約の最小メタデータ
+      b/
+        ...
   abc351/
     Cargo.toml
-    a/
-      main.rs
+    src/a.rs
+    cases/a/
     ...
 ```
 
@@ -177,16 +177,22 @@ atcoder/                    # user-owned collection root
   生成マニフェストはルートパッケージとして `[workspace]` テーブルを
   持ち、祖先 workspace への吸収・設定継承を防ぐ。`src/lib.rs` 等の
   ダミーは置かない。
-- 問題ターゲットは `a/main.rs` のように問題ディレクトリ内に置き、
-  `Cargo.toml` に `[[bin]] name = "a", path = "a/main.rs"` を
-  明示する。`cargo build --bin a`・`cargo run --bin a`・
-  rust-analyzer が ac なしでそのまま動く。ac 固有のビルド設定・
-  依存・runner は生成しない。
+- 問題の解答ソースは Cargo 標準の `src/<label>.rs` に置き、
+  `Cargo.toml` に `[[bin]] name = "<label>", path = "src/<label>.rs"`
+  を明示する。ケースと公式メタデータは `cases/<label>/`(`sample_N.*`
+  + ユーザー追加ケース + `problem.json`)に集約する。問題 1 件が
+  `src/` と `cases/` の 2 箇所に現れるのはこの対応だけであり、
+  それ以外の ac 固有ディレクトリは作らない。
+- `cargo build --bin a`・`cargo run --bin a`・rust-analyzer が
+  ac なしでそのまま動く。ac 固有のビルド設定・依存・runner は
+  生成しない。
 - ac はマニフェストを**冪等に更新**する: 不足する `[[bin]]` のみ
   追加し、ユーザーの依存・コメント・設定・独自ターゲットを保持
-  する。同名 bin の path 衝突など解釈不能な競合は明確に失敗する。
-  ユーザーが bin を改名しても、`path = "<label>/main.rs"` から
-  ターゲットを逆引きして `ac test`/`ac submit` は動く。
+  する。同名 bin の path 衝突・解釈不能な TOML・Cargo の予約名
+  (`main`/`lib`)・`src/bin/<label>.rs` 等の autodiscovery 衝突は
+  明確に失敗し、改名や推測で回避しない。ユーザーが bin を改名
+  しても、`path = "src/<label>.rs"` からターゲットを逆引きして
+  `ac test`/`ac submit` は動く。
 - 問題ディレクトリ名(label)はコンテスト公式の問題識別子
   (tasks 表の問題列、例: `A`→`a`)を正規化したもの。task ID の
   末尾を機械的に切るのではなく、取得した公式識別子を使う。
@@ -197,9 +203,9 @@ atcoder/                    # user-owned collection root
   `{contest, task, url, time_limit, memory_limit, score, samples}`。
   文面スナップショット(`problem.md`)は持たない — 文面・editorial
   はブラウザが正本(§8.5)であり、ac はローカルに重複した問題文を
-  要求しない。`main.rs`・ユーザーケース・マニフェストは ac の
-  管理対象外であり、`ac get` は `cases/` のサンプルと
-  `problem.json` の制約だけを更新し `main.rs` に触れない。
+  要求しない。`src/<label>.rs`・ユーザーケース・マニフェストは ac の
+  管理対象外であり、`ac get` は `cases/<label>/` のサンプルと
+  `problem.json` の制約だけを更新し `src/<label>.rs` に触れない。
 - 問題 identity は `(contest, task)` の複合であり、大域 slug では
   ない。`abc350/a` と `abc351/a` は別問題として共存し、`a-2`
   のような連番リネームは存在しない。
@@ -214,14 +220,15 @@ atcoder/                    # user-owned collection root
 - manifest の `[[bin]]` 管理は実 TOML パーサ(`toml_edit`)で行い、
   コメント・inline table・引用符・ユーザーの任意テーブルを
   保持する。パース不能な TOML は推測走査せず失敗とする。
-  `path = "<label>/main.rs"` からの逆引きは一意一致のみ有効で、
+  `path = "src/<label>.rs"` からの逆引きは一意一致のみ有効で、
   重複・不在は fail-closed(`ac test`/`ac submit` は label 名への
   フォールバックをしない)。
 - `ac join` は書き込み前に全 item の衝突(ラベル重複・大小文字
-  畳み込み・別 task を名乗る既存問題ディレクトリ・symlink・
+  畳み込み・別 task を名乗る既存ケースディレクトリ・symlink・
   manifest 衝突)を検証し、いずれかが失敗すればワークスペースを
-  一切変更しない。`main.rs` が実在するときだけ `[[bin]]` を登録し、
-  statement-only 問題や削除済み解答に壊れたターゲットを残さない。
+  一切変更しない。`src/<label>.rs` が実在するときだけ `[[bin]]` を
+  登録し、statement-only 問題や削除済み解答に壊れたターゲットを
+  残さない。
   join は `sample_N.*` を削除しない — 余剰サンプルの刈り込みは
   `ac get` のみが行う。
 
@@ -249,18 +256,20 @@ cwd から操作対象を一意に解決する。境界は「`.ac/` を持つ最
 
 - collection cwd: `ac join abc350` が `abc350/` を生成。
   `ac join abc351_a` はそのコンテストと選択問題のみ作成/更新。
-  問題指定は `abc350/a`(dir/label)または公式 task ID
-  (`abc350_a`)で一意に解決する。
+  問題指定は `abc350/a`(contest/label)・`abc350/src/a.rs`
+  (ソースパス)または公式 task ID(`abc350_a`)で一意に解決する。
 - contest cwd(`abc350/` 内): `ac test a`・`ac submit a` はその
   コンテスト内でのみ解決する。裸の `ac test`/`ac get` はその
   コンテスト全問題、`ac submit` は問題が 1 つのときのみ自動解決。
-- problem cwd(`abc350/a/` 内): `ac test`/`ac submit` はその問題。
-  selector を付けた場合は属するコンテスト内で解決する。
+  `src/a.rs` も同スコープ内の selector として解決する。
+- problem cwd(`abc350/cases/a/` 内): `ac test`/`ac submit` はその
+  問題。selector を付けた場合は属するコンテスト内で解決する。
 - 一意に定まらない対象(複数コンテストに同名 label 等)は推測せず
   ambiguous エラーで候補を列挙する。submit は特に対象を推測しない。
-  selector は `contest/label`(dir 形式)・`contest/task`(公式 identity
-  key、改名済み standalone package も解決)・公式 task ID・contest
-  名・裸 label の順で解決する。
+  selector は `src/<label>.rs`・`<contest>/src/<label>.rs`(ソース
+  パス、大小文字非区別)・`contest/label`(dir 形式)・`contest/task`
+  (公式 identity key、改名済み standalone package も解決)・公式
+  task ID・contest 名・裸 label の順で解決する。
 - CLI と TUI は同一の scope resolver を共有し、TUI 独自の
   フォールバック・別名規則を持たない。TUI のジョブ selector と
   結果キーは `contest/task` の複合 identity を使い、裸 label や
@@ -317,12 +326,13 @@ contest project のファイル群から再構成できる)。
   祖先に `.ac/` がある場合は既存 workspace 内とみなし拒否する。
 - `ac join <target>` は contest package を `<root>/<contest>/` に
   生成/更新する。全問題 join は tasks 表の公式識別子で label を
-  決め、問題ごとに `<label>/`(`main.rs` 雛形 + `cases/` サンプル +
-  `problem.json`)と `[[bin]]` を作る。単一問題 join はその
-  コンテスト package と選択問題のみを作る/更新する。task は
-  コンテスト公式 task 表に列挙されているものに限り、表に無い
-  task ID は推測で文面を取りに行かず明示的に失敗する。既存の
-  `main.rs`・ユーザーケース・マニフェスト内容は上書きしない。
+  決め、問題ごとに `src/<label>.rs`(解答雛形)と
+  `cases/<label>/`(`sample_N.*` + `problem.json`)と `[[bin]]` を
+  作る。単一問題 join はそのコンテスト package と選択問題のみを
+  作る/更新する。task はコンテスト公式 task 表に列挙されている
+  ものに限り、表に無い task ID は推測で文面を取りに行かず明示的に
+  失敗する。既存の `src/<label>.rs`・ユーザーケース・マニフェスト
+  内容は上書きしない。
 - contest package は単一コンテストの容器である。既に他コンテスト
   の問題を保持する package への join、同一 `(contest, task)` を
   別 label ディレクトリが既に claim している状態での join は、
@@ -341,9 +351,10 @@ contest project のファイル群から再構成できる)。
   (`/register` への POST)を一切行わず、practice 相当として文面・
   ケース取得だけを行う。開いているコンテストに限り登録フローを
   実行し、登録済みかどうかは事前に確認する。
-- `ac get [problem]` は `cases/` のサンプルと `problem.json` の
-  制約・サンプル数を更新する。`main.rs` とユーザー追加ケースは
-  保持し、サンプル数が減った場合のみ余剰 `sample_N.*` を除去する。
+- `ac get [problem]` は `cases/<label>/` のサンプルと
+  `problem.json` の制約・サンプル数を更新する。`src/<label>.rs` と
+  ユーザー追加ケースは保持し、サンプル数が減った場合のみ余剰
+  `sample_N.*` を除去する。
 - 状態は JSON + atomic rename で保存する。SQLite は導入しない
   (現規模で必要性が証明されていない)。
 - `bridge.json` の port は初回に乱数決定して永続化し、bind 失敗時のみ
@@ -371,6 +382,15 @@ TOCTOU 窓は閉じない — ac は単一ユーザのローカルツールで�
 敵対的な同時実行プロセスは防御対象外とする(§5.1 の走査側と同じ
 前提)。
 
+読み取り・実行経路にも同じ境界を適用する。`ProblemRef::
+verify_files` は package・manifest・`cases/`・`problem.json`・
+case file・`src/`・`src/<label>.rs` の既存リンクを拒否し、
+submit では `Client` 生成前、test では cargo 起動前、TUI の
+詳細表示でも case file の preview 前に失敗する — 外部ファイルが
+POST body や実行入力に紛れ込むことはない。`problem.json` が
+リンク・破損・不正な problem scope は上位 scope へ拡大せず
+エラーになる(§5.3)。
+
 旧 flat レイアウト(`.ac/state.json` + root `Cargo.toml` +
 `src/bin`/`cases` の痕跡)を持つ root は legacy として検出し、
 join 等の新レイアウト生成コマンドは**移行も混在もせず拒否**する。
@@ -379,6 +399,18 @@ default config 生成・ネットワークアクセスのいずれの副作用�
 先に失敗する(commit 側でも lock 下で再検査する)。既存バイトは
 一切変更しない。ユーザーは新しい collection ディレクトリで
 `ac init` からやり直す(§5.4)。
+
+置き換えられた v2.0.0 の問題レイアウト(package 直下の
+`<label>/main.rs` + `<label>/cases/` + `<label>/problem.json`)を
+持つ contest package も同じく**検出のみで拒否**する。新旧
+レイアウトの混在は認めず、一覧走査・selector 解決・join の
+いずれの経路でも同じ拒否エラーになる。package を削除して
+`ac join` をやり直す方法は解答・自作ケースを失うため推奨
+しない。移行はバックアップを取った上で手動で行う:各問題に
+ついて `<label>/main.rs` を `src/<label>.rs` へ、
+`<label>/cases/` の内容を `cases/<label>/` へ、
+`<label>/problem.json` を `cases/<label>/problem.json` へ移し、
+manifest の `[[bin]]` `path` を `src/<label>.rs` に更新する。
 
 ## 6. macOS / Windows 共通設計
 
@@ -674,7 +706,7 @@ quality-gate スキルの worker / integration / release の責務分離に
 | 状態 | 意味 | ブロックするもの |
 | --- | --- | --- |
 | 実装完了 | acceptance criteria のコードが land 候補に存在 | なし(次状態へ進める) |
-| ticket 統合 | ticket PR が `v2` へ merge commit で land | なし(他トラック並行可) |
+| ticket 統合 | ticket PR が active `release-*` ブランチへ merge commit で land | なし(他トラック並行可) |
 | 公開バイナリ検証 | GitHub Release 資産が期待 version/SHA で再取得できる | 安定版昇格のみ |
 | 人間実機受入 | 人間が実 AtCoder アカウントで実機フローを完走した記録 | 安定版昇格のみ |
 | 安定版昇格 | §11 の昇格契約に基づく `main` への統合 | — |
@@ -690,94 +722,75 @@ quality-gate スキルの worker / integration / release の責務分離に
 
 ## 11. 昇格契約(非破壊・履歴保存)
 
-### 11.1 前提(実 ancestry)
+### 11.1 モデル
 
-- `main` / `legacy-v0-5` は `71ac313`(v0.5.0 系)。`v2` は独立した
-  履歴を持ち、GitHub compare は「No common ancestor」(404)を返す。
-- したがって `v2 -> main` の通常 PR は作成できず、`v2` をそのまま
-  merge する経路は存在しない。
-- force-push・履歴置換・旧コードとの併存・無承認の `main` 操作は
-  禁止。`main` への更新は release-class PR(§11.4)のみ。
+- `main` はリリース済み source state。active な `release-x-y-z`
+  branch は `main` から分岐し、ticket PR を merge commit で
+  統合する開発線である。
+- 凍結候補は `release-x-y-z` の head SHA に固定し、
+  `release-x-y-z -> main` の release PR を経て、明示承認後に
+  merge commit で `main` へ統合する。`main` を更新するのは
+  この release-class PR のみ。
+- force-push・履歴置換・`main` への直接 push・無承認の release
+  merge は禁止。
 
-### 11.2 契約
+### 11.2 初回昇格の記録(履歴。現行手順ではない)
 
-安定版昇格は、`main` を祖先に持つ `release-2-0-0` 上に「親が
-`main` tip と凍結 v2 candidate SHA の 2 つで、tree が凍結 v2
-candidate と完全一致する merge commit」を作り、そこから
-`main` への release PR を経る。これにより:
+v2.0.0 の昇格は `v2` が `main` と共通祖先を持たなかったため、
+parents = (`main` tip, 凍結 v2 SHA)・tree = 凍結 v2 tree の
+synthetic merge commit を `release-2-0-0` に作り、そこから
+`main` への release PR(#790)を merge した。この
+`git commit-tree` 手順は初回固有の履歴であり、以降の release
+では繰り返さない — `release-x-y-z` は常に `main` から分岐する
+ため、通常の merge で祖先関係が保たれる。
 
-- `main` と `v2` 双方の全履歴が新 `main` の祖先として残る
-  (非破壊)。
-- 昇格後の tree は凍結 v2 candidate と一致し、v0.5.0 のコードは
-  tree に一切残らない(履歴としては `legacy-v0-5`・タグ・旧
-  merge 経由で到達可能)。
-- `release-2-0-0 -> main` は共通祖先を持つ通常 PR となる。
+### 11.3 手順
 
-### 11.3 手順(凍結時に実施。設計のみ確定済み)
+1. **release train 開始**: `main` から `release-x-y-z` を切る。
+2. **ticket 統合**: ticket PR(number-only branch →
+   `release-x-y-z`)を merge commit で統合する。
+3. **凍結**: release decision で scope を確定し、head SHA を
+   freeze SHA として記録する。凍結中は候補外 ticket の landing
+   を保留し、修正が入れば applicable gate を再実行する。
+4. **release gate**: 凍結 SHA に対して `validate:release` と CI
+   `release` lane(3 OS + locked release build)を実行する。
+5. **release PR**: `release-x-y-z -> main` を作成し、凍結 SHA・
+   gate 結果・breaking changes・移行注意・公開後確認項目を
+   記録する。
+6. **昇格**: 現スレッドの明示承認後に限り merge commit で
+   merge する。merge method は merge commit のみ。
 
-1. **凍結**: v2 candidate SHA を記録する(凍結タグまたは release
-   decision record に pin)。凍結中は v2 への候補外 ticket
-   landing を保留する。tree 同一性の比較対象はこの SHA に固定する。
-2. **統合 merge commit**: parents = (`main` tip, 凍結 v2 SHA)、
-   tree = 凍結 v2 SHA の tree と一致する commit を作成する。
-   決定的な作り方:
+### 11.4 検証不変条件(昇格前後に確認)
 
-   ```sh
-   new="$(git commit-tree "$(git rev-parse <v2-sha>^{tree})" \
-     -p <main-tip> -p <v2-sha> \
-     -m "release-2-0-0: integrate v2 candidate (tree = v2, history preserved)")"
-   git branch release-2-0-0 "$new"
-   git push -u origin release-2-0-0
-   ```
+- release PR の head が freeze SHA と一致すること。
+- release branch が `main` tip を祖先に持つこと
+  (`git merge-base --is-ancestor <main-tip> release-x-y-z`)。
+- merge 後の `main` tree が freeze SHA の tree と一致すること
+  (`git diff <freeze-sha> main` が空 — `main` は release 経路で
+  のみ更新されるため merge 結果は release tree を引き継ぐ)。
+- 既存 tag・GitHub Release・registry publish 済み version を
+  変更しないこと(昇格は source state のみを動かす)。
+- 公開物(tag/GitHub Release/crates.io/mise 導入)は §10.3 の
+  独立状態として別途検証する。
 
-   `git merge` + tree restore で同等の merge commit を作っても
-   よいが、結果の tree・parents・検証(11.4)は同一でなければ
-   ならない。いずれの方法でも既存 commit の書き換え・
-   force-push は行わない。`release-2-0-0` が既に存在する場合は
-   新しい名前で作り直すか、内容が main tip と同一であることを
-   確認してから進める。
-3. **release PR**: `release-2-0-0 -> main` を作成し、release
-   decision record(Issue/PR 本文)に凍結 SHA・統合 commit・
-   検証結果を記録する。
+### 11.5 リリース単位の位置づけ
 
-### 11.4 検証不変条件(昇格前にすべて確認)
-
-```sh
-# tree が凍結 v2 candidate と完全一致
-git rev-parse release-2-0-0^{tree}   # == git rev-parse <v2-sha>^{tree}
-git diff --stat release-2-0-0 <v2-sha>   # 空であること
-
-# main と v2 の両方が祖先として残る
-git merge-base --is-ancestor <main-tip> release-2-0-0
-git merge-base --is-ancestor <v2-sha>   release-2-0-0
-
-# 第 1 親が main tip、第 2 親が凍結 v2 SHA であること
-git rev-list --parents -n 1 release-2-0-0
-```
-
-- いずれかが不成立なら昇格しない。tree 不一致は v0.5.0 由来
-  ファイルの混入または v2 差分の欠落を意味し、昇格 blocker。
-- release PR の merge は明示的なユーザー承認を要する
-  (release-class)。merge method は merge commit のみ。
-- merge 後は `main` の新 tip が両系統を含むこと、公開バージョン
-  (tag/GitHub Release/配布物)が §10.3 の独立状態を満たすことを
-  確認して完了とする。
-
-### 11.5 v2 の位置づけ
-
-- v2 は凍結までの統合線であり続ける。ticket PR は number-only
-  branch → `v2`(本 Issue #598 の PR を含む)。
-- 安定版の release PR・`main` merge・tag/公開は現スレッドの
-  明示承認まで実行しない。凍結・昇格・公開の実施は本契約の
-  範囲外の別作業である。
+- 各 `release-x-y-z` は 1 version = 1 release branch。version
+  は変更の意味に従い SemVer で選ぶ。
+- ticket PR の base は active `release-x-y-z`。候補外の未完了
+  ticket は次 release へ retarget する。
+- tag push・GitHub Release・crates.io publish は昇格とは独立した
+  publication 工程であり、§9 と `release.yml`/`publish.yml` の
+  契約に従う。実 publish は明示承認後に限る。
 
 ## 12. 確定事項と残る未確定点
 
 オーナー確定事項(2026-12-19 M0 + 2026-12-20 #590 監査決定):
 
 - **v2 育成方針**: v0.5.0 は `legacy-v0-5` / `main` @ `71ac313`
-  に凍結。v2 は `v2` ブランチで育て、安定版は §11 の非破壊
-  昇格契約で `main` へ統合する。
+  に凍結。v2 は `v2` ブランチで育て、v2.0.0 として §11(当時の
+  初回昇格手順)で `main` へ統合済み。以降は `main` から分岐した
+  `release-x-y-z` train で育て、§11 の現行契約で昇格する。
 - **最小依存方針**: HTTP は同期クライアント(`ureq`)のみ。
   非同期ランタイム・daemon を導入しない。
 - **TUI 契約**: #592/#594/#593 が現行契約(§8)。
@@ -792,10 +805,13 @@ git rev-list --parents -n 1 release-2-0-0
   経路とし、ストア公開は非目標(§1, §6)。
 - join のデータ源: `atcoder.jp/contests/` HTML、問題ページ、
   kenkoooo の problem-models / submissions API(§5, §8)。
+- crate `version` = tag = GitHub Release version の一致契約と
+  crates.io 単一配布 → #596/#785 で確定・v2.0.0 で実施済み
+  (§9, `release.yml`/`publish.yml` の verify job が fail-closed
+  で強制)。
 
 残る未確定点・別 Issue 管理:
 
-- crate `version` と tag/release の対応契約 → #596。
 - 共通 CI ルーターの上流実装(rebuildup/aude-skills#349)。
   実装後、または waiver 期限(2027-01-10)到達時に
   `scripts/ci-classify.sh` を委譲へ置換し、

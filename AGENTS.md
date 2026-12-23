@@ -14,8 +14,10 @@ silently tolerating drift.
 - Requirements / milestone state: GitHub Issues (#590 parent;
   #592/#593/#594 TUI contract, #595 distribution, #596 release
   identity, #597 dogfooding fixes, #598 this sync).
-- Released source state: `main` (v0.5.0, frozen). v2 integrates on
-  the `v2` branch via number-only ticket branches.
+- Released source state: `main` (v2.0.0). Ticket work integrates on
+  the active `release-x-y-z` candidate branch via number-only
+  ticket branches; `main` only moves through the §11 promotion
+  contract.
 
 ## Invariants
 
@@ -23,8 +25,9 @@ silently tolerating drift.
   for the tool itself. No `[workspace]` and no additional packages
   in *ac's* manifest without owner approval. Contest packages
   inside a user's ac workspace
-  (`<contest>/Cargo.toml` + `<label>/`) are generated project
-  content managed per design doc §5, not ac crates.
+  (`<contest>/Cargo.toml` + `src/<label>.rs` + `cases/<label>/`)
+  are generated project content managed per design doc §5, not ac
+  crates.
 - Synchronous HTTP only (`ureq`). No async runtime, no resident
   daemon, no UDS/named-pipe IPC. The loopback bridge lives only for
   the duration of a command that needs it.
@@ -35,9 +38,11 @@ silently tolerating drift.
   `commands::*` cores and `.ac/` state — never fork behavior between
   them (design doc §8).
 - One workspace layout: ac root holds `.ac/` runtime state plus
-  per-contest packages `<contest>/{Cargo.toml,<label>/{main.rs,
-  cases/,problem.json}}`; a contest directory may also serve as a
-  standalone contest root (design doc §5).
+  per-contest packages `<contest>/{Cargo.toml,src/<label>.rs,
+  cases/<label>/{problem.json,sample_*}}`; a contest directory may
+  also serve as a standalone contest root (design doc §5). The
+  replaced v2.0.0 `<label>/{main.rs,cases/,problem.json}` layout
+  is detected and refused, never migrated or mixed.
 - Every `.rs` file under `src/` must stay at or below 500 lines;
   CI enforces this. Split modules instead of growing files.
 - Code, identifiers, comments, commit messages: English.
@@ -63,11 +68,12 @@ apply the full matrix mechanically to every change.
   `workflow_dispatch` → release (3 OS + release build).
 - Release/freeze: `mise run validate:release` on the frozen
   candidate; the CI release lane is the full matrix entry point.
-- `main` is only updated through the non-destructive promotion
-  contract in design doc §11: a `release-2-0-0` merge commit whose
-  tree equals the frozen v2 candidate and whose parents are `main`
-  and v2, then an explicitly authorized release PR. No force-push,
-  no history rewrite, no direct v2→main PR.
+- `main` is only updated through the promotion contract in design
+  doc §11: the active `release-x-y-z` branch (cut from `main`)
+  integrates ticket PRs, the frozen candidate ships via an
+  explicitly authorized `release-x-y-z -> main` release PR landed
+  with a merge commit. No force-push, no history rewrite, no
+  direct pushes to `main`.
 
 ## Completion states
 

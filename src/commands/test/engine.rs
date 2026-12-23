@@ -205,18 +205,22 @@ pub(crate) fn execute(
     Ok((reports, skipped))
 }
 
-/// The contest package directory owning `problem` (`<label>/..`).
+/// The contest package directory owning `problem`.
 fn contest_dir(problem: &ProblemRef) -> &Path {
-    problem.dir.parent().unwrap_or(&problem.dir)
+    &problem.package
 }
 
 /// Builds the problem's `[[bin]]` target inside its contest package
 /// and returns `(bin name, executable path)`. The bin name resolves
-/// back from `path = "<label>/main.rs"` so a user-renamed target keeps
+/// back from `path = "src/<label>.rs"` so a user-renamed target keeps
 /// working — and resolution is fail-closed: an unparseable manifest,
 /// a missing target, or duplicate path targets are errors, never a
 /// guess at the label.
 fn build_problem(problem: &ProblemRef, profile: &str) -> Result<(String, PathBuf)> {
+    // Boundary check before `cargo` is spawned: no linked
+    // package/manifest/source/case entry may feed the build or the
+    // executed binary's inputs (design doc §5.6).
+    problem.verify_files()?;
     let dir = contest_dir(problem);
     let manifest = dir.join("Cargo.toml");
     if !manifest.is_file() {
@@ -225,10 +229,10 @@ fn build_problem(problem: &ProblemRef, profile: &str) -> Result<(String, PathBuf
             dir.display()
         )));
     }
-    if !problem.main_rs().is_file() {
+    if !problem.source_path().is_file() {
         return Err(AppError::usage(format!(
             "no solution file {} (statement-only problem?)",
-            problem.main_rs().display()
+            problem.source_path().display()
         )));
     }
     let bin = resolve_bin(dir, &problem.label)?;
@@ -450,4 +454,33 @@ mod tests {
             Verdict::Wa
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn build_problem_refuses_linked_source_before_cargo() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let package = dir.path().join("abc350");
+    fs::create_dir_all(package.join("src")).expect("mkdir src");
+    fs::create_dir_all(package.join("cases/a")).expect("mkdir cases/a");
+    let outside = dir.path().join("outside.rs");
+    fs::write(&outside, "fn main() {}\n").expect("sentinel");
+    std::os::unix::fs::symlink(&outside, package.join("src/a.rs")).expect("symlink");
+    let problem = ProblemRef {
+        package,
+        label: "a".to_owned(),
+        info: crate::workspace::ProblemInfo {
+            contest: "abc350".to_owned(),
+            task: "abc350_a".to_owned(),
+            url: "https://atcoder.jp/contests/abc350/tasks/abc350_a".to_owned(),
+            time_limit: None,
+            memory_limit: None,
+            score: None,
+            samples: 0,
+        },
+    };
+    // The boundary check precedes `resolve_bin`/`build_bin`, so the
+    // error is the link refusal — `cargo` is never spawned.
+    let err = build_problem(&problem, "dev").expect_err("linked source");
+    assert!(err.to_string().contains("symlink/junction"), "{err}");
 }

@@ -1,18 +1,17 @@
 //! Workspace layout: ac root discovery, contest packages, and
-//! problem directories (design doc §5).
+//! problem entries (design doc §5).
 //!
 //! An ac root is either a user-owned **collection** directory or a
 //! standalone **contest project**. Contest projects are independent
 //! Rust packages (`<root>/<contest>/Cargo.toml` + explicit `[[bin]]`
-//! targets); each problem is one directory `<contest>/<label>/` with
-//! `main.rs`, `cases/`, and `problem.json`. Scope resolution and
-//! selector matching live in [`scope`]; manifest edits in
-//! [`manifest`]; problem materialization in [`materialize`].
+//! targets); each problem is identified by `<contest>/cases/<label>/`
+//! (`problem.json` + sample/user cases) and `<contest>/src/<label>.rs`
+//! (the solution source the `[[bin]]` target points at). Scope
+//! resolution and selector matching live in [`scope`]; manifest edits
+//! in [`manifest`]; problem materialization in [`materialize`].
 
 use std::fs;
 use std::path::{Path, PathBuf};
-
-use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, Result, io};
 use crate::state::WorkspaceRoot;
@@ -21,10 +20,12 @@ pub mod boundary;
 pub mod manifest;
 pub mod materialize;
 pub mod order;
+mod problem;
 pub mod scope;
 
 pub use boundary::is_legacy_layout;
 pub(crate) use order::compare_case_inputs;
+pub use problem::{ProblemInfo, ProblemRef, canonical_problem_url};
 pub use scope::{Scope, ScopeKind, find_root, require_root, scope_here};
 
 /// `.ac/.gitignore` content: runtime state that must never be
@@ -50,69 +51,6 @@ pub struct InitOutcome {
     pub created: bool,
 }
 
-/// `<label>/problem.json`: the problem's portable official identity
-/// and constraints (design doc §5.1). Written by `ac join`, refreshed
-/// by `ac get`; never required to build or run the package.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProblemInfo {
-    /// Official `AtCoder` contest id.
-    pub contest: String,
-    /// Official task screen name (`abc350_a`).
-    pub task: String,
-    /// Canonical statement URL.
-    pub url: String,
-    /// Execution time limit text (e.g. `2000 ms`), when parsed.
-    #[serde(default)]
-    pub time_limit: Option<String>,
-    /// Memory limit text, when parsed.
-    #[serde(default)]
-    pub memory_limit: Option<String>,
-    /// Point score from the statement, when scored.
-    #[serde(default)]
-    pub score: Option<i64>,
-    /// Number of materialized sample cases.
-    #[serde(default)]
-    pub samples: usize,
-}
-
-impl ProblemInfo {
-    /// Validates the persisted official identity: `contest`/`task`
-    /// must be safe single path components and `url` must equal the
-    /// canonical URL derived from them. A `problem.json` that fails
-    /// validation never becomes a [`ProblemRef`], so result files,
-    /// manifests, and submit locks can never be steered outside the
-    /// workspace by tampered metadata.
-    ///
-    /// # Errors
-    ///
-    /// [`AppError::usage`] naming the offending field.
-    pub fn validate(&self) -> Result<()> {
-        for (name, value) in [("contest", &self.contest), ("task", &self.task)] {
-            if !is_safe_component(value) {
-                return Err(AppError::usage(format!(
-                    "problem.json {name} `{value}` is not a safe path component"
-                )));
-            }
-        }
-        let canonical = canonical_problem_url(&self.contest, &self.task);
-        if self.url != canonical {
-            return Err(AppError::usage(format!(
-                "problem.json url `{}` is not the canonical {canonical}",
-                self.url
-            )));
-        }
-        Ok(())
-    }
-}
-
-/// Canonical `AtCoder` statement URL for an official `(contest,
-/// task)` pair — the single derivation point for `problem.json`'s
-/// `url` field.
-#[must_use]
-pub fn canonical_problem_url(contest: &str, task: &str) -> String {
-    format!("https://atcoder.jp/contests/{contest}/tasks/{task}")
-}
-
 /// `true` when `value` is a single safe path component: non-empty,
 /// bounded, ASCII alphanumerics plus `_`/`-` only. Official `AtCoder`
 /// ids fit this shape (hyphens included); `/`, `\`, `.`, whitespace,
@@ -134,63 +72,6 @@ pub fn is_safe_component(value: &str) -> bool {
 #[must_use]
 pub(crate) fn is_symlink(path: &Path) -> bool {
     boundary::is_link(path)
-}
-
-/// A joined problem discovered on disk: `<contest>/<label>/`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProblemRef {
-    /// Problem directory (`<contest>/<label>`).
-    pub dir: PathBuf,
-    /// Directory label (normalized official identifier).
-    pub label: String,
-    /// Official identity and constraints from `problem.json`.
-    pub info: ProblemInfo,
-}
-
-impl ProblemRef {
-    /// Official contest id.
-    #[must_use]
-    pub fn contest(&self) -> &str {
-        &self.info.contest
-    }
-
-    /// Official task screen name.
-    #[must_use]
-    pub fn task(&self) -> &str {
-        &self.info.task
-    }
-
-    /// Canonical identity key `contest/task`: collision-free across
-    /// contests and the key `.ac/results/`, activities, and caches
-    /// use for this problem (design doc §5.4).
-    #[must_use]
-    pub fn key(&self) -> String {
-        format!("{}/{}", self.info.contest, self.info.task)
-    }
-
-    /// Canonical statement URL.
-    #[must_use]
-    pub fn url(&self) -> &str {
-        &self.info.url
-    }
-
-    /// `<contest>/<label>` display form, unambiguous across contests.
-    #[must_use]
-    pub fn display(&self) -> String {
-        format!("{}/{}", self.info.contest, self.label)
-    }
-
-    /// `main.rs` path of this problem.
-    #[must_use]
-    pub fn main_rs(&self) -> PathBuf {
-        self.dir.join("main.rs")
-    }
-
-    /// `cases/` directory of this problem.
-    #[must_use]
-    pub fn cases_dir(&self) -> PathBuf {
-        self.dir.join("cases")
-    }
 }
 
 /// A contest package directory: a standalone Rust package holding
@@ -238,30 +119,96 @@ impl ContestProject {
 }
 
 /// `true` when `dir` is a contest package: it has a `Cargo.toml` and
-/// at least one child directory carrying `problem.json` (design doc
-/// §5.3). A bare `Cargo.toml` (e.g. a fresh `ac init` root that also
-/// happens to be a Rust project) does not qualify.
+/// at least one joined problem — `cases/<label>/problem.json` in the
+/// current layout, or a top-level `<label>/problem.json` left by the
+/// replaced v2.0.0 layout (design doc §5.3). Counting the previous
+/// layout here keeps old packages visible to the index so
+/// [`list_problems`] can refuse them with migration guidance instead
+/// of silently hiding them. A bare `Cargo.toml` (e.g. a fresh
+/// `ac init` root that also happens to be a Rust project) does not
+/// qualify.
 #[must_use]
 pub fn is_contest_package(dir: &Path) -> bool {
-    dir.join("Cargo.toml").is_file() && problem_dirs(dir).next().is_some()
+    dir.join("Cargo.toml").is_file()
+        && (problem_dirs(dir).next().is_some() || !previous_layout_problem_dirs(dir).is_empty())
 }
 
-/// `true` when `dir` is a problem directory (`problem.json` present,
-/// not a symlink). Symlinked entries are never treated as workspace
-/// content — commands must not read or write through them.
+/// `true` when `dir` is a problem case directory: a direct child of
+/// a `cases/` directory carrying `problem.json`, not a symlink.
+/// Symlinked entries are never treated as workspace content —
+/// commands must not read or write through them.
 #[must_use]
 pub fn is_problem_dir(dir: &Path) -> bool {
-    dir.is_dir() && !is_symlink(dir) && dir.join("problem.json").is_file()
+    dir.is_dir()
+        && !is_symlink(dir)
+        && dir
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == "cases")
+        && dir.join("problem.json").is_file()
 }
 
-/// Immediate child directories of `dir` that are problem dirs.
+/// Immediate children of `<dir>/cases/` that are problem case
+/// directories. A linked `cases/` directory is skipped entirely —
+/// its entries would resolve outside the package.
 fn problem_dirs(dir: &Path) -> impl Iterator<Item = PathBuf> {
-    fs::read_dir(dir)
+    let cases = dir.join("cases");
+    if is_symlink(&cases) {
+        return Vec::new().into_iter();
+    }
+    fs::read_dir(cases)
         .into_iter()
         .flatten()
         .flatten()
         .map(|e| e.path())
         .filter(|p| is_problem_dir(p))
+        .collect::<Vec<_>>()
+        .into_iter()
+}
+
+/// Direct children of `dir` shaped like a problem in the replaced
+/// v2.0.0 layout — `<label>/` holding `problem.json` plus `main.rs`
+/// or `cases/` — i.e. problem directories at package top level
+/// instead of under `cases/`. These are *detected, never migrated*:
+/// commands refuse them with migration guidance (design doc §5.5).
+#[must_use]
+pub(crate) fn previous_layout_problem_dirs(dir: &Path) -> Vec<PathBuf> {
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_dir()
+                && !is_symlink(p)
+                && p.join("problem.json").is_file()
+                && (p.join("main.rs").is_file() || p.join("cases").is_dir())
+        })
+        .collect()
+}
+
+/// The first package-shaped directory under `root` (the root itself
+/// for a standalone project, else a child carrying `Cargo.toml`)
+/// that still holds [`previous_layout_problem_dirs`], if any.
+#[must_use]
+pub fn previous_layout_package(root: &WorkspaceRoot) -> Option<PathBuf> {
+    let stale = |dir: &Path| {
+        dir.join("Cargo.toml").is_file() && !previous_layout_problem_dirs(dir).is_empty()
+    };
+    if stale(&root.root) {
+        return Some(root.root.clone());
+    }
+    contest_dirs(&root.root).find(|dir| stale(dir))
+}
+
+/// Shared refusal for workspaces still carrying the replaced v2.0.0
+/// problem layout — before any side effect, with the concrete
+/// migration path (design doc §5.5).
+pub(crate) fn previous_layout_error(dir: &Path) -> AppError {
+    AppError::usage(format!(
+        "{} still uses the replaced v2.0.0 layout (`<label>/main.rs`, `<label>/cases/`, `<label>/problem.json` at package top level); back the package up first, then migrate each problem to `src/<label>.rs` + `cases/<label>/` and point `[[bin]]` paths at `src/<label>.rs` — deleting the package loses solutions and custom cases",
+        dir.display()
+    ))
 }
 
 /// Immediate child directories of `dir` that are contest packages.
@@ -274,8 +221,9 @@ fn contest_dirs(dir: &Path) -> impl Iterator<Item = PathBuf> {
         .filter(|p| p.is_dir() && !is_symlink(p) && is_contest_package(p))
 }
 
-/// Reads `<dir>/problem.json` into a validated [`ProblemRef`] whose
-/// `dir` and `label` come from the filesystem.
+/// Reads `cases/<label>/problem.json` into a validated [`ProblemRef`]
+/// whose `package` and `label` come from the filesystem: the package
+/// is the `cases/` directory's parent.
 ///
 /// # Errors
 ///
@@ -285,6 +233,14 @@ fn contest_dirs(dir: &Path) -> impl Iterator<Item = PathBuf> {
 /// while scope resolution surfaces the error instead of silently
 /// escalating to the parent contest.
 pub fn read_problem(dir: &Path) -> Result<ProblemRef> {
+    let package = dir
+        .parent()
+        .and_then(Path::parent)
+        .map_or_else(|| dir.to_path_buf(), Path::to_path_buf);
+    // `problem.json` and every directory component down to the
+    // package must be real entries — a linked metadata file would
+    // let outside content pose as official problem identity.
+    boundary::reject_linked_components(&package, &dir.join("problem.json"))?;
     let info: ProblemInfo = crate::json::from_str(
         &fs::read_to_string(dir.join("problem.json"))
             .map_err(|e| io(&dir.join("problem.json"), e))?,
@@ -302,15 +258,15 @@ pub fn read_problem(dir: &Path) -> Result<ProblemRef> {
             ))
         })?;
     Ok(ProblemRef {
-        dir: dir.to_path_buf(),
+        package,
         label: label.to_owned(),
         info,
     })
 }
 
-/// All problem directories directly under `contest_dir`, sorted by
-/// label. Entries with missing or invalid `problem.json` are
-/// skipped.
+/// All joined problems under `contest_dir` (`cases/<label>/`),
+/// sorted by label. Entries with missing or invalid `problem.json`
+/// are skipped.
 ///
 /// A contest package is single-contest and single-identity: every
 /// valid problem must claim the *same* official contest, and no two
@@ -319,10 +275,17 @@ pub fn read_problem(dir: &Path) -> Result<ProblemRef> {
 /// package "really" has, drops foreign entries silently, or rewrites
 /// metadata to force coherence.
 ///
+/// Top-level `<label>/` problem directories left by the replaced
+/// v2.0.0 layout are refused outright with migration guidance — ac
+/// never mixes the two layouts inside one package.
+///
 /// # Errors
 ///
-/// [`AppError::usage`] describing the collision.
+/// [`AppError::usage`] describing the collision or the stale layout.
 pub fn list_problems(contest_dir: &Path) -> Result<Vec<ProblemRef>> {
+    if !previous_layout_problem_dirs(contest_dir).is_empty() {
+        return Err(previous_layout_error(contest_dir));
+    }
     let mut problems: Vec<ProblemRef> = problem_dirs(contest_dir)
         .filter_map(|dir| read_problem(&dir).ok())
         .collect();
@@ -396,11 +359,11 @@ pub fn list_all_problems(root: &WorkspaceRoot) -> Result<Vec<ProblemRef>> {
     for contest in list_contests(root) {
         for problem in contest.problems()? {
             let key = problem.key();
-            if let Some(other) = claimed.insert(key.clone(), problem.dir.clone()) {
+            if let Some(other) = claimed.insert(key.clone(), problem.package.clone()) {
                 return Err(AppError::usage(format!(
                     "problems `{}` and `{}` both claim {key}; refusing to pick one",
                     other.display(),
-                    problem.dir.display()
+                    problem.package.display()
                 )));
             }
             all.push(problem);

@@ -100,7 +100,7 @@ pub(crate) fn render_submit(frame: &mut Frame, area: Rect, state: &AppState, the
         ]));
         lines.push(Line::from(vec![
             Span::styled(" file:    ", theme.secondary()),
-            Span::styled(format!("{}/main.rs", entry.display()), theme.secondary()),
+            Span::styled(entry.source_display(), theme.secondary()),
         ]));
         lines.push(Line::from(vec![
             Span::styled(" language:", theme.secondary()),

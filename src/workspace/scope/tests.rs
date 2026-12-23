@@ -31,7 +31,7 @@ fn package(root: &Path, name: &str, problems: &[(&str, &str)]) {
     )
     .expect("write manifest");
     for (label, task) in problems {
-        write_problem(&dir.join(label), name, task, label);
+        write_problem(&dir.join("cases").join(label), name, task, label);
     }
 }
 
@@ -51,7 +51,7 @@ fn root_with(contests: &[(&str, &[(&str, &str)])]) -> (tempfile::TempDir, Worksp
 #[test]
 fn find_root_walks_ancestors() {
     let (_dir, root) = root_with(&[]);
-    let deep = root.root.join("abc350/a/cases");
+    let deep = root.root.join("abc350/cases/a");
     fs::create_dir_all(&deep).expect("mkdir deep");
     assert_eq!(find_root(&deep).expect("root").root, root.root);
     assert!(find_root(Path::new("/nonexistent-ac-root")).is_none());
@@ -81,7 +81,7 @@ fn contest_and_problem_scopes() {
     let problems = select_problems(&scope, None).expect("contest all");
     assert_eq!(problems.len(), 2);
 
-    let problem_dir = contest_dir.join("a");
+    let problem_dir = contest_dir.join("cases").join("a");
     let scope = resolve_scope(&root, &problem_dir).expect("scope");
     match &scope.kind {
         ScopeKind::Problem { problem, .. } => assert_eq!(problem.label, "a"),
@@ -101,7 +101,7 @@ fn standalone_root_is_its_own_contest() {
         "[package]\nname=\"x\"\nversion=\"0.1.0\"\nedition=\"2021\"\n\n[workspace]\n",
     )
     .expect("write manifest");
-    write_problem(&dir.path().join("a"), "abc350", "abc350_a", "a");
+    write_problem(&dir.path().join("cases/a"), "abc350", "abc350_a", "a");
     init_project(dir.path()).expect("init");
     let root = WorkspaceRoot {
         root: dir.path().to_path_buf(),
@@ -109,7 +109,7 @@ fn standalone_root_is_its_own_contest() {
     };
     let scope = resolve_scope(&root, &root.root).expect("scope");
     assert!(matches!(scope.kind, ScopeKind::Contest(_)));
-    let scope = resolve_scope(&root, &dir.path().join("a")).expect("scope");
+    let scope = resolve_scope(&root, &dir.path().join("cases/a")).expect("scope");
     assert!(matches!(scope.kind, ScopeKind::Problem { .. }));
 }
 
@@ -164,7 +164,7 @@ fn key_selector_covers_renamed_standalone_package() {
     .expect("write manifest");
     // The directory name differs from the official contest id; the
     // `contest/task` key still resolves through problem.json.
-    write_problem(&dir.path().join("a"), "abc350", "abc350_a", "a");
+    write_problem(&dir.path().join("cases/a"), "abc350", "abc350_a", "a");
     init_project(dir.path()).expect("init");
     let root = WorkspaceRoot {
         root: dir.path().to_path_buf(),
@@ -192,7 +192,7 @@ fn select_problem_requires_single_target() {
         select_problem(&scope, Some("a")).expect("a").task(),
         "abc350_a"
     );
-    let problem_scope = resolve_scope(&root, &root.root.join("abc350/a")).expect("scope");
+    let problem_scope = resolve_scope(&root, &root.root.join("abc350/cases/a")).expect("scope");
     assert_eq!(
         select_problem(&problem_scope, None).expect("self").task(),
         "abc350_a"
@@ -210,7 +210,7 @@ fn claiming_package(root: &Path, dir_name: &str, contest: &str, task: &str) {
         "[package]\nname=\"x\"\nversion=\"0.1.0\"\nedition=\"2021\"\n\n[workspace]\n",
     )
     .expect("write manifest");
-    write_problem(&dir.join("a"), contest, task, "a");
+    write_problem(&dir.join("cases/a"), contest, task, "a");
 }
 
 #[test]
@@ -237,4 +237,112 @@ fn duplicate_identity_across_packages_fails_every_scope() {
     let err =
         select_problems(&scope, Some("abc350/abc350_a")).expect_err("compound selector must fail");
     assert!(err.to_string().contains("both claim"), "{err}");
+}
+
+#[test]
+fn source_path_selectors_resolve() {
+    let (_dir, root) = root_with(&[
+        ("abc350", &[("a", "abc350_a")]),
+        ("abc351", &[("a", "abc351_a")]),
+    ]);
+    let scope = resolve_scope(&root, &root.root).expect("scope");
+    // `src/<label>.rs` is ambiguous across contests, like the bare
+    // label — never a first-match guess.
+    let err = select_problems(&scope, Some("src/a.rs")).expect_err("ambiguous");
+    assert!(err.to_string().contains("ambiguous"), "{err}");
+    // `<contest>/src/<label>.rs` pins the package.
+    let p = select_problems(&scope, Some("abc350/src/a.rs")).expect("qualified");
+    assert_eq!(p[0].key(), "abc350/abc350_a");
+    // The filesystem spelling of the source may differ in case.
+    let p = select_problems(&scope, Some("abc351/src/A.rs")).expect("case-folded");
+    assert_eq!(p[0].key(), "abc351/abc351_a");
+    // Unknown source paths fail closed.
+    assert!(select_problems(&scope, Some("src/zzz.rs")).is_err());
+    assert!(select_problems(&scope, Some("abc350/src/zzz.rs")).is_err());
+}
+
+#[test]
+fn source_path_selector_inside_contest_scope() {
+    let (_dir, root) = root_with(&[("abc350", &[("a", "abc350_a"), ("b", "abc350_b")])]);
+    let scope = resolve_scope(&root, &root.root.join("abc350")).expect("scope");
+    let p = select_problems(&scope, Some("src/b.rs")).expect("src selector");
+    assert_eq!(p[0].task(), "abc350_b");
+}
+
+#[test]
+fn windows_backslash_source_selectors_resolve() {
+    let (_dir, root) = root_with(&[("abc350", &[("a", "abc350_a"), ("b", "abc350_b")])]);
+    let scope = resolve_scope(&root, &root.root.join("abc350")).expect("scope");
+    // `src\a.rs` is the Windows spelling of `src/a.rs`.
+    let p = select_problems(&scope, Some("src\\a.rs")).expect("backslash selector");
+    assert_eq!(p[0].task(), "abc350_a");
+    let p = select_problems(&scope, Some("abc350\\src\\b.rs")).expect("qualified");
+    assert_eq!(p[0].task(), "abc350_b");
+}
+
+#[test]
+fn invalid_problem_metadata_errors_instead_of_widening() {
+    let (_dir, root) = root_with(&[("abc350", &[("a", "abc350_a")])]);
+    let problem_dir = root.root.join("abc350/cases/a");
+    fs::write(problem_dir.join("problem.json"), "not json").expect("corrupt");
+    // cwd inside the broken problem dir must error — never fall
+    // back to contest scope and run the whole contest.
+    let err = resolve_scope(&root, &problem_dir).expect_err("invalid metadata");
+    assert!(
+        err.to_string().contains("invalid problem directory"),
+        "{err}"
+    );
+    // A `problem.json` that is itself a directory is just as invalid.
+    fs::remove_file(problem_dir.join("problem.json")).expect("rm");
+    fs::create_dir(problem_dir.join("problem.json")).expect("mkdir json");
+    assert!(resolve_scope(&root, &problem_dir).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_problem_dir_and_metadata_error_instead_of_widening() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    init_project(dir.path()).expect("init");
+    let root = WorkspaceRoot {
+        root: dir.path().to_path_buf(),
+        ac_dir: dir.path().join(".ac"),
+    };
+    package(dir.path(), "abc350", &[("a", "abc350_a")]);
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(&outside).expect("mkdir outside");
+
+    // A symlinked `cases/<label>` must error, not widen to contest.
+    let link = root.root.join("abc350/cases/b");
+    std::os::unix::fs::symlink(&outside, &link).expect("symlink dir");
+    let err = resolve_scope(&root, &link).expect_err("linked problem dir");
+    assert!(err.to_string().contains("symlink/junction"), "{err}");
+
+    // A linked `problem.json` inside a real dir must error too.
+    let real = root.root.join("abc350/cases/c");
+    fs::create_dir_all(&real).expect("mkdir c");
+    let target = outside.join("problem.json");
+    write_problem(&outside, "abc350", "abc350_c", "c");
+    std::os::unix::fs::symlink(&target, real.join("problem.json")).expect("symlink json");
+    let err = resolve_scope(&root, &real).expect_err("linked metadata");
+    assert!(err.to_string().contains("symlink/junction"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_contest_dir_errors_instead_of_collection_scope() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    init_project(dir.path()).expect("init");
+    let root = WorkspaceRoot {
+        root: dir.path().to_path_buf(),
+        ac_dir: dir.path().join(".ac"),
+    };
+    package(dir.path(), "abc350", &[("a", "abc350_a")]);
+    let outside = dir.path().join("outside-contest");
+    fs::create_dir_all(&outside).expect("mkdir outside");
+    let link = root.root.join("linked");
+    std::os::unix::fs::symlink(&outside, &link).expect("symlink");
+    let nested = link.join("deeper");
+    fs::create_dir_all(&nested).expect("mkdir nested");
+    let err = resolve_scope(&root, &nested).expect_err("linked contest dir");
+    assert!(err.to_string().contains("symlink/junction"), "{err}");
 }

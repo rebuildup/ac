@@ -85,6 +85,12 @@ pub(super) fn commit_joins(
     // also checks, but the write boundary is verified here once for
     // every item below it (design doc §5.6).
     crate::workspace::boundary::reject_symlinked_components(&root.root, &contest_dir)?;
+    // The replaced v2.0.0 layout (`<label>/` at package top level) is
+    // refused before adoption or any write — never mixed with the
+    // `src/` + `cases/` layout (design doc §5.5).
+    if !crate::workspace::previous_layout_problem_dirs(&contest_dir).is_empty() {
+        return Err(crate::workspace::previous_layout_error(&contest_dir));
+    }
     ensure_adoptable(&contest_dir)?;
 
     // Phase 1 — validate every item against on-disk state. No writes.
@@ -108,10 +114,15 @@ pub(super) fn commit_joins(
     for item in &items {
         let scaffold = !is_statement_only(&item.task);
         let materialized = materialize_problem(&project, &item.statement, &item.label, scaffold)?;
-        // A `[[bin]]` is registered only when a `main.rs` actually
-        // exists — statement-only problems and deleted solutions
-        // must never leave a broken target in the manifest.
-        if project.dir.join(&item.label).join("main.rs").is_file() {
+        // A `[[bin]]` is registered only when a `src/<label>.rs`
+        // actually exists — statement-only problems and deleted
+        // solutions must never leave a broken target in the manifest.
+        if project
+            .dir
+            .join("src")
+            .join(format!("{}.rs", item.label))
+            .is_file()
+        {
             bin_labels.push(item.label.as_str());
         }
         results.push(joined_row(
@@ -127,13 +138,13 @@ pub(super) fn commit_joins(
 }
 
 /// Phase-1 collision checks for [`commit_joins`]: label uniqueness
-/// (post-normalization, case-folded against existing directories)
-/// and problem-directory identity. Existing `problem.json` claiming
+/// (post-normalization, case-folded against existing entries)
+/// and case-directory identity. Existing `problem.json` claiming
 /// a *different* task — or one that cannot be read — is a hard
-/// error; the directory is left untouched.
+/// error; the entries are left untouched.
 ///
 /// Returns the labels that will need a `[[bin]]` target (scaffolded
-/// problems plus pre-existing `main.rs`), for [`check_bins`].
+/// problems plus pre-existing `src/<label>.rs`), for [`check_bins`].
 fn validate_items<'a>(
     contest_dir: &std::path::Path,
     contest: &str,
@@ -146,23 +157,16 @@ fn validate_items<'a>(
     for item in items {
         if !seen.insert(item.label.as_str()) {
             return Err(AppError::usage(format!(
-                "two tasks normalize to the same problem directory `{}`",
+                "two tasks normalize to the same problem label `{}`",
                 item.label
             )));
         }
     }
-    // Case-folded clash with an existing directory entry that is
-    // *not* this label: on case-insensitive filesystems `A/` and
-    // `a/` are the same directory, so joining `a` would silently
-    // adopt foreign content.
-    let existing: Vec<String> = fs::read_dir(contest_dir)
-        .map(|entries| {
-            entries
-                .flatten()
-                .filter_map(|e| e.file_name().to_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
+    // Case-folded clash with an existing `cases/` or `src/` entry
+    // that is *not* this label: on case-insensitive filesystems
+    // `A/` and `a/` are the same directory, so joining `a` would
+    // silently adopt foreign content.
+    let existing = existing_entry_names(contest_dir);
     // Existing problem identities inside *this* package, for the
     // single-contest coherence check. Collection-wide `(contest,
     // task)` claims are supplied by the caller's shared index.
@@ -189,77 +193,158 @@ fn validate_items<'a>(
     }
     let mut needed_bins = Vec::new();
     for item in items {
-        let problem_dir = contest_dir.join(&item.label);
-        if crate::workspace::is_symlink(&problem_dir) {
-            return Err(AppError::usage(format!(
-                "`{}` is a symlink; refusing to write through it",
-                problem_dir.display()
-            )));
-        }
-        // `cases/` (created by materialization) must not already be
-        // a link escaping the package.
-        crate::workspace::boundary::reject_symlinked_components(
-            contest_dir,
-            &problem_dir.join("cases"),
-        )?;
-        // A *different* directory already claiming this official
+        let case_dir = contest_dir.join("cases").join(&item.label);
+        let source = contest_dir.join("src").join(format!("{}.rs", item.label));
+        // Neither the case directory nor the `src/` tree may be a
+        // link escaping the package — checked before any write so a
+        // failure leaves every earlier item untouched too.
+        crate::workspace::boundary::reject_symlinked_components(contest_dir, &case_dir)?;
+        crate::workspace::boundary::reject_symlinked_components(contest_dir, &source)?;
+        // Slot types are part of the same Phase-1 plan: a `cases/`
+        // or `src/` parent that is a file, a case path that is a
+        // file, or a source path that is a directory would only
+        // fail mid-write in Phase 2.
+        check_dir_slot(&contest_dir.join("cases"))?;
+        check_dir_slot(&contest_dir.join("src"))?;
+        check_dir_slot(&case_dir)?;
+        check_file_slot(&source)?;
+        // A *different* entry already claiming this official
         // task — in this package (renamed label) or any other package
         // of the collection (copied package) — makes the re-join
         // ambiguous; never adopt or rename it by guess. Re-joining
-        // the same directory is the idempotent path.
+        // the same entry is the idempotent path.
         let claim_key = format!("{contest}/{}", item.task);
         if let Some(existing) = claims.get(&claim_key) {
-            if existing.dir != problem_dir {
+            if existing.cases_dir() != case_dir {
                 return Err(AppError::usage(format!(
-                    "problem directory `{}` already claims {claim_key}; refusing to also claim it from `{}`",
-                    existing.dir.display(),
+                    "problem entry `{}` already claims {claim_key}; refusing to also claim it from `{}`",
+                    existing.cases_dir().display(),
                     item.label
                 )));
             }
         }
-        if crate::workspace::is_problem_dir(&problem_dir) {
-            let existing_info = crate::workspace::read_problem(&problem_dir)
+        let mut recognized = false;
+        if crate::workspace::is_problem_dir(&case_dir) {
+            let existing_info = crate::workspace::read_problem(&case_dir)
                 .map_err(|e| {
                     AppError::usage(format!(
-                        "existing problem directory `{}` has unreadable metadata: {e}",
-                        problem_dir.display()
+                        "existing problem entry `{}` has unreadable metadata: {e}",
+                        case_dir.display()
                     ))
                 })?
                 .info;
             if existing_info.task != item.task || existing_info.contest != contest {
                 return Err(AppError::usage(format!(
-                    "problem directory `{}` already belongs to {}/{}; refusing to overwrite it with {}",
+                    "problem entry `{}` already belongs to {}/{}; refusing to overwrite it with {}",
                     item.label, existing_info.contest, existing_info.task, item.task
                 )));
             }
-        } else {
-            // Case-folded near-miss: an existing entry differing
-            // only by case would collide on case-insensitive
-            // filesystems.
-            if existing
-                .iter()
-                .any(|name| name.eq_ignore_ascii_case(&item.label) && name != &item.label)
+            recognized = true;
+        }
+        // Case-folded near-miss: an existing entry differing only by
+        // case would collide on case-insensitive filesystems. Runs
+        // for recognized problems too — existing metadata never
+        // exempts the check.
+        if existing
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(&item.label) && name != &item.label)
+        {
+            return Err(AppError::usage(format!(
+                "problem entry `{}` already exists with different casing",
+                item.label
+            )));
+        }
+        if !recognized {
+            // An unrecognized counterpart is never silently bound to
+            // the official task: a non-empty `cases/<label>/` without
+            // valid `problem.json`, or any `src/<label>.rs`, has no
+            // verified identity. Only an absent or *empty* slot may
+            // receive the join (a manually migrated problem is
+            // recognized above and keeps working).
+            if fs::symlink_metadata(&case_dir).is_ok()
+                && fs::read_dir(&case_dir).is_ok_and(|mut d| d.next().is_some())
             {
                 return Err(AppError::usage(format!(
-                    "problem directory `{}` already exists with different casing",
+                    "`{}` contains files but no valid problem.json; move them aside or restore the metadata before joining",
+                    case_dir.display()
+                )));
+            }
+            if fs::symlink_metadata(&source).is_ok() {
+                return Err(AppError::usage(format!(
+                    "`{}` exists without a recognized `cases/{}` problem; move it aside or restore `cases/{}/problem.json` before joining",
+                    source.display(),
+                    item.label,
                     item.label
                 )));
             }
         }
-        if !is_statement_only(&item.task) || problem_dir.join("main.rs").is_file() {
+        if !is_statement_only(&item.task) || source.is_file() {
             needed_bins.push(item.label.as_str());
         }
     }
     Ok(needed_bins)
 }
 
-/// Scans `contest_dir` for recognized problem directories and
+/// Phase-1 slot-type check: an existing path must be a directory.
+/// Absent paths are fine — Phase 2 creates them.
+fn check_dir_slot(path: &std::path::Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_dir() => Err(AppError::usage(format!(
+            "`{}` exists but is not a directory",
+            path.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(crate::error::io(path, e)),
+    }
+}
+
+/// Phase-1 slot-type check: an existing path must be a regular
+/// file. Absent paths are fine — Phase 2 creates them.
+fn check_file_slot(path: &std::path::Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() => Err(AppError::usage(format!(
+            "`{}` exists but is not a file",
+            path.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(crate::error::io(path, e)),
+    }
+}
+
+/// Entry names that compete with a problem label for the same
+/// filesystem slot: `cases/` children (the case directories) and
+/// `src/*.rs` stems (the solution sources). Used for the
+/// case-folded near-miss check in [`validate_items`].
+fn existing_entry_names(contest_dir: &std::path::Path) -> Vec<String> {
+    let mut names = Vec::new();
+    for sub in ["cases", "src"] {
+        let dir = contest_dir.join(sub);
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let name = if sub == "src" {
+                name.strip_suffix(".rs").unwrap_or(&name).to_owned()
+            } else {
+                name
+            };
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// Scans `contest_dir/cases/` for recognized problem directories and
 /// returns the set of contests they claim. Unreadable `problem.json`
 /// entries are not problems ac recognizes; they neither block nor
 /// satisfy a claim (a later `ac get`/manual fix repairs them).
 fn existing_contests(contest_dir: &std::path::Path) -> std::collections::BTreeSet<String> {
     let mut contests = std::collections::BTreeSet::new();
-    for entry in fs::read_dir(contest_dir).into_iter().flatten().flatten() {
+    let cases_dir = contest_dir.join("cases");
+    for entry in fs::read_dir(&cases_dir).into_iter().flatten().flatten() {
         let dir = entry.path();
         if !crate::workspace::is_problem_dir(&dir) {
             continue;

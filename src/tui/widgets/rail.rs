@@ -5,7 +5,7 @@
 //! hit-testing, so clicks always land on the row they show.
 //!
 //! Rows display the directory `label`; all state lookups (results,
-//! live activities, `main.rs` mtimes) key on the canonical
+//! live activities, `src/<label>.rs` mtimes) key on the canonical
 //! `contest/task` problem key.
 
 use ratatui::Frame;
@@ -302,7 +302,7 @@ fn submit_summary(state: &AppState, key: &str) -> Option<Summary> {
     })
 }
 
-/// `main.rs` save age.
+/// `src/<label>.rs` save age.
 fn src_age(state: &AppState, key: &str) -> String {
     state.src_mtime(key).map_or_else(
         || "--".to_owned(),

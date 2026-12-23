@@ -2,7 +2,7 @@
 
 AtCoder の Rust 向け CLI・TUI です。問題文はブラウザで読み、解答はいつものエディタで書きます。ターミナルではサンプルの実行、出力の比較、提出、判定の確認ができます。
 
-**1 コンテストが 1 つの Cargo プロジェクトです。** A 問題の解答は `abc350/a/main.rs` に、B 問題は `abc350/b/main.rs` に置きます。コンテストのフォルダだけを取り出しても、Cargo でビルド・実行できます。
+**1 コンテストが 1 つの Cargo プロジェクトです。** A 問題の解答は `abc350/src/a.rs` に、B 問題は `abc350/src/b.rs` に置き、ケースと問題情報は `abc350/cases/a/` にまとめます。コンテストのフォルダだけを取り出しても、Cargo でビルド・実行できます。
 
 [配布ファイル](https://github.com/rebuildup/ac/releases) · [crates.io](https://crates.io/crates/atcoder-cli) · [TUI のキー操作](#tui) · [旧版からの移行](#migration)
 
@@ -19,12 +19,11 @@ mkdir atcoder
 cd atcoder
 ```
 
-[Releases](https://github.com/rebuildup/ac/releases) で利用する版を選び、次の **どちらか一方** を実行します。正式版の公開前に v2 を試す場合は [RC.3](https://github.com/rebuildup/ac/releases/tag/v2.0.0-rc.3) を使ってください。
+[Releases](https://github.com/rebuildup/ac/releases) で利用する版を選び、次を実行します。
 
 | 利用する版 | 作業ディレクトリで実行 |
 | --- | --- |
-| v2.0.0（正式版の公開後） | `mise use github:rebuildup/ac@2.0.0` |
-| v2.0.0-rc.3 | `mise use github:rebuildup/ac@2.0.0-rc.3` |
+| v2.1.0 | `mise use github:rebuildup/ac@2.1.0` |
 
 `mise` を有効にしたシェルで `ac --version` を実行し、選んだ版を確認します。別のコマンドが起動する場合は `mise exec -- ac --version` で確認できます。
 
@@ -32,10 +31,10 @@ cd atcoder
 
 ### Cargo で導入する場合
 
-パッケージ名は [`atcoder-cli`](https://crates.io/crates/atcoder-cli)、実行ファイル名は `ac` です。crates.io の同名パッケージ `ac` は別のプロジェクトです。2.0.0 の公開後は以下でバージョンを指定できます。
+パッケージ名は [`atcoder-cli`](https://crates.io/crates/atcoder-cli)、実行ファイル名は `ac` です。crates.io の同名パッケージ `ac` は別のプロジェクトです。以下でバージョンを指定できます。
 
 ```sh
-cargo install atcoder-cli --version 2.0.0 --locked
+cargo install atcoder-cli --version 2.1.0 --locked
 ```
 
 ## 過去問を解く
@@ -46,7 +45,7 @@ cargo install atcoder-cli --version 2.0.0 --locked
 ac init
 ac doctor
 ac join abc350_a
-nvim abc350/a/main.rs
+nvim abc350/src/a.rs
 ```
 
 `nvim` は好きなエディタに置き換えられます。解答を書いて保存したら、同じディレクトリから実行します。
@@ -63,32 +62,35 @@ atcoder/
 ├── .ac/                  設定、セッション、実行結果
 ├── abc350/
 │   ├── Cargo.toml
-│   ├── a/
-│   │   ├── main.rs
-│   │   ├── cases/
-│   │   │   ├── sample_1.in
-│   │   │   └── sample_1.out
-│   │   └── problem.json
-│   └── b/
+│   ├── src/
+│   │   ├── a.rs
+│   │   └── b.rs
+│   └── cases/
+│       └── a/
+│           ├── sample_1.in
+│           ├── sample_1.out
+│           └── problem.json
 └── abc351/
     ├── Cargo.toml
-    └── a/
+    └── src/a.rs
 ```
 
-`abc350/a/` に移動すると、引数なしの `ac test` でその問題を実行できます。作業ディレクトリに複数の A 問題がある場合は、`abc350_a` のように問題を指定してください。
+`abc350/cases/a/` に移動すると、引数なしの `ac test` でその問題を実行できます。作業ディレクトリに複数の A 問題がある場合は、`abc350_a` のように問題を指定してください。
+
+> **レイアウトについて**:v2.1.0 で問題レイアウトが `src/<label>.rs` + `cases/<label>/` に変わりました。公開済みの v2.0.0 で `ac join` すると `<label>/main.rs` + `<label>/cases/` 形式で生成され、v2.0.0 の package は v2.1.0 では拒否されます。[移行手順](#migration) を参照してください。
 
 ### Cargo だけで実行する
 
 `abc350/` に移動し、入力を渡して標準出力を確認します。親の `.ac/` や `ac` コマンドは不要です。
 
 ```sh
-cargo run --quiet --bin a < a/cases/sample_1.in
+cargo run --quiet --bin a < cases/a/sample_1.in
 ```
 
 PowerShell では次のように入力を渡せます。
 
 ```powershell
-Get-Content -Raw a/cases/sample_1.in | cargo run --quiet --bin a
+Get-Content -Raw cases/a/sample_1.in | cargo run --quiet --bin a
 ```
 
 <a id="tui"></a>
@@ -133,14 +135,35 @@ ac submit abc350_a
 
 <a id="migration"></a>
 
-## v0.5 系からの移行
+## v0.5 系・v2.0.0 からの移行
 
-旧版の作業ディレクトリはそのまま保存してください。v2 は旧レイアウトを自動変換しません。新しいディレクトリで `ac init` と `ac join` を実行し、必要な解答を対応する問題の `main.rs` に移してください。
+旧版の作業ディレクトリはそのまま保存してください。ac は旧レイアウトを自動変換しません。新しいディレクトリで `ac init` と `ac join` を実行し、必要な解答を対応する問題の `src/<label>.rs` に移してください。
+
+v2.0.0 の `<label>/main.rs` + `<label>/cases/` + `<label>/problem.json` 形式の contest package も拒否されます。**package を削除すると解答と自作ケースを失うため、先にコピーをバックアップしてください。** そのうえで次のどちらかで移行できます。
+
+**手動で移行する場合** — package 内で各問題 `<label>` について。各移動の前に、宛先(`src/`・`cases/<label>/`)が既存ファイルやシンボリックリンク/junction で上書きされないこと、パスが package の外を指さないことを確認してください。
+
+1. `<label>/main.rs` を `src/<label>.rs` へ移動する
+2. `<label>/cases/` の中身を `cases/<label>/` へ移動する
+3. `<label>/problem.json` を `cases/<label>/problem.json` へ移動する
+4. `Cargo.toml` の `[[bin]]` の `path` を `src/<label>.rs` に更新する
+5. `cargo build` と `ac test <label>` で動作を確認する
+
+package 内の移動だけなので、`Cargo.toml` の依存や手動で追加した `[[bin]]`、`cases/<label>/` の自作ケース、ac root の `.ac/` 状態(結果・ロック)はそのまま保全されます。
+
+**作り直す場合** — 旧 package が collection 内に残っている限り `ac join` は旧レイアウトとして拒否し続けるため、package ディレクトリ全体を **コピーではなく ac root(`.ac/` のあるディレクトリ)の外へ移動**してください。collection 内で別名に変えて残しても検出され続けます。移動の前に、移動先に同名ディレクトリがないこと、移動先パスの途中にシンボリックリンクや junction がないことを確認してください。
+
+1. package ディレクトリ全体(`Cargo.toml`・`src/`・`cases/`・`.gitignore` と問題ディレクトリの中身すべて)を ac root の外へ移動する
+2. `ac join <contest>` で新しい package を生成する
+3. 解答ファイルを `src/<label>.rs` に戻す
+4. 自作ケースは `cases/<label>/` に `sample_N.in` / `sample_N.out` 以外の名前で置き直す
+5. 手動で追加した `[[bin]]` があれば、新しい `Cargo.toml` に同じ `name`/`path` で登録し直す
+6. `cargo build` と `ac test <label>` で動作を確認する。退避した旧 package はバックアップとして残るので、不要と自分で判断したときだけ削除する
 
 旧版の `ac-*` ライブラリ18件は保守を終了し、v2 では使用していません。新しいプロジェクトの依存先には追加しないでください。[旧版のソース](https://github.com/rebuildup/ac/tree/legacy-v0-5) と [対象パッケージ一覧](https://github.com/rebuildup/ac-legacy-retirement/blob/main/RETIREMENT.md) を参照できます。
 
 ## 開発
 
-リポジトリのルートで `cargo build --release --locked` を実行すると、`target/release/` に実行ファイルが生成されます。[設計仕様](https://github.com/rebuildup/ac/blob/v2/docs/v2-design.md) と [開発手順](https://github.com/rebuildup/ac/blob/v2/AGENTS.md) も参照してください。
+リポジトリのルートで `cargo build --release --locked` を実行すると、`target/release/` に実行ファイルが生成されます。[設計仕様](docs/v2-design.md) と [開発手順](AGENTS.md) も参照してください。
 
 ライセンスは MIT または Apache-2.0 です。

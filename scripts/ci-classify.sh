@@ -138,7 +138,7 @@ case "$EVENT" in
         # PRs are the only legitimate main-bound PRs).
         lane="release"
         ;;
-      v2)
+      v2 | release-*)
         lane="fast" # provisional; refined by diff classification below
         ;;
       *)
@@ -162,7 +162,7 @@ case "$EVENT" in
     ;;
 esac
 
-# Diff classification for ordinary v2 PRs.
+# Diff classification for ordinary ticket PRs (v2 / release-* bases).
 if [ "$lane" = "fast" ] && [ "$EVENT" = "pull_request" ]; then
   if [ -n "${CI_CLASSIFY_FILES:-}" ]; then
     files="$CI_CLASSIFY_FILES"

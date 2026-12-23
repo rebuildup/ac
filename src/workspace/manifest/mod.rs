@@ -1,35 +1,46 @@
 //! Contest-package `Cargo.toml` management (design doc §5.1).
 //!
 //! ac owns only the `[[bin]]` entries that map problem labels to
-//! `<label>/main.rs`. Manifest edits go through `toml_edit`, so
+//! `src/<label>.rs`. Manifest edits go through `toml_edit`, so
 //! comments, inline comments, quoting styles, and every unrelated
 //! table survive byte-for-byte; unparseable TOML fails closed
 //! instead of being scanned by guesswork. Targets are resolved
-//! *back* from `path = "<label>/main.rs"`, so a user-renamed bin
+//! *back* from `path = "src/<label>.rs"`, so a user-renamed bin
 //! keeps working, and duplicate path targets are an ambiguity
 //! error — never a first-match guess.
+//!
+//! Cargo's own autodiscovery is respected: `src/main.rs`,
+//! `src/lib.rs`, and `src/bin/<name>.rs` are targets cargo builds
+//! without a `[[bin]]` entry, so labels that would collide with
+//! them (`main`, `lib`, or a `src/bin/<label>.rs` already present)
+//! are refused rather than renamed.
 //!
 //! Writes are atomic (sibling tmp + rename via
 //! [`crate::state::atomic_write`]) and every mutation is planned
 //! against the whole label set before anything is appended, so a
 //! collision leaves the manifest untouched.
 
+use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
 
 use crate::error::{AppError, Result, io};
 use crate::state::atomic_write;
 
-use super::{CONTEST_GITIGNORE, ContestProject, is_contest_package, is_problem_dir, is_symlink};
+use super::{CONTEST_GITIGNORE, ContestProject, is_symlink};
 
-/// One `[[bin]]` table's `name`/`path` pair.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct BinEntry {
-    name: String,
-    path: String,
-}
+mod adoptable;
+mod targets;
+
+use targets::{
+    BinPathClass, bin_entries, check_bin_name, check_unique_target_names, classify_bin_path,
+    parse_manifest, target_components,
+};
+
+pub use adoptable::ensure_adoptable;
+pub use targets::resolve_bin;
 
 /// A bin registration planned for one problem label.
 #[derive(Clone, Debug)]
@@ -76,79 +87,6 @@ pub fn ensure_package(dir: &Path, contest: &str) -> Result<ContestProject> {
     })
 }
 
-/// Directory entries ac itself creates inside a contest package.
-/// Anything else means the directory is a foreign project that must
-/// not be adopted or modified.
-fn is_ac_entry(path: &Path, file_type: fs::FileType) -> bool {
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    match name {
-        // ac-managed files (a partial package may lack the manifest
-        // or lockfile; both are fine to adopt).
-        "Cargo.toml" | "Cargo.lock" | ".gitignore" => file_type.is_file(),
-        // Cargo output and VCS metadata (worktrees use a `.git`
-        // *file*, not a directory).
-        "target" | ".git" => file_type.is_dir() || file_type.is_file(),
-        _ => is_problem_dir(path),
-    }
-}
-
-/// Refuses to let `ac join` adopt `dir` when it exists, is non-empty,
-/// and is not recognizably an ac contest package or ac skeleton.
-///
-/// Adoptable shapes:
-///
-/// - an existing contest package ([`is_contest_package`]);
-/// - an empty directory;
-/// - an ac skeleton: only `Cargo.toml`, `Cargo.lock`, `.gitignore`,
-///   `target/`, `.git/`, and problem directories — and when a
-///   `Cargo.toml` is present it must be valid TOML containing a
-///   `[workspace]` table (the marker of an ac-generated package, so
-///   an unrelated minimal Rust project is never absorbed).
-///
-/// # Errors
-///
-/// [`AppError::usage`] describing the foreign directory.
-pub fn ensure_adoptable(dir: &Path) -> Result<()> {
-    if !dir.exists() {
-        return Ok(());
-    }
-    if is_contest_package(dir) {
-        return Ok(());
-    }
-    let entries = fs::read_dir(dir)
-        .map_err(|e| io(dir, e))?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|e| io(dir, e))?;
-    if entries.is_empty() {
-        return Ok(());
-    }
-    for entry in &entries {
-        let path = entry.path();
-        // Never adopt or write through symlinked entries.
-        if is_symlink(&path) || !is_ac_entry(&path, entry.file_type().map_err(|e| io(&path, e))?) {
-            return Err(foreign_package(dir));
-        }
-    }
-    let manifest = dir.join("Cargo.toml");
-    if manifest.is_file() {
-        let text = fs::read_to_string(&manifest).map_err(|e| io(&manifest, e))?;
-        let doc = parse_manifest(&text).map_err(|_| foreign_package(dir))?;
-        if doc.get("workspace").is_none() {
-            return Err(foreign_package(dir));
-        }
-    }
-    Ok(())
-}
-
-fn foreign_package(dir: &Path) -> AppError {
-    AppError::usage(format!(
-        "`{}` exists and is not an ac contest package; move it aside or join from a different workspace root",
-        dir.display()
-    ))
-}
-
 /// Cargo package name for a contest id: `[a-z0-9_-]` kept, anything
 /// else folded to `-`, leading non-letter prefixed with `contest-`.
 fn package_name(contest: &str) -> String {
@@ -174,84 +112,120 @@ fn package_name(contest: &str) -> String {
 
 /// The `path` ac assigns to a problem label's solution target.
 fn target_path(label: &str) -> String {
-    format!("{label}/main.rs")
+    format!("src/{label}.rs")
 }
 
-/// Normalizes a manifest `path` value for comparison: backslashes to
-/// `/`, leading `./` stripped.
-fn normalize_path(path: &str) -> String {
-    let path = path.trim().replace('\\', "/");
-    path.trim_start_matches("./").to_owned()
+/// Labels cargo reserves through autodiscovery or target semantics:
+/// `src/main.rs` is the package's default bin and `src/lib.rs` its
+/// library root, so an explicit `[[bin]]` for either name/path pair
+/// collides. ac refuses these labels instead of renaming.
+fn check_reserved_label(label: &str) -> Result<()> {
+    if matches!(label, "main" | "lib") {
+        return Err(AppError::usage(format!(
+            "problem label `{label}` collides with Cargo's `src/{label}.rs` convention; choose a different official label"
+        )));
+    }
+    Ok(())
 }
 
-/// Parses manifest text as TOML. Invalid TOML is an error — ac
-/// never edits a manifest it cannot fully understand.
-fn parse_manifest(text: &str) -> Result<DocumentMut> {
-    text.parse::<DocumentMut>()
-        .map_err(|e| AppError::usage(format!("contest manifest is not valid TOML: {e}")))
-}
-
-/// `[[bin]]` entries with both `name` and `path` string values.
-fn bin_entries(doc: &DocumentMut) -> Vec<BinEntry> {
-    doc.get("bin")
-        .and_then(Item::as_array_of_tables)
-        .map(|aot| {
-            aot.iter()
-                .filter_map(|table| {
-                    let name = table.get("name")?.as_str()?.to_owned();
-                    let path = table.get("path")?.as_str()?.to_owned();
-                    Some(BinEntry { name, path })
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+/// Filesystem autodiscovery collisions: `src/bin/<label>.rs` is a
+/// bin cargo builds without any `[[bin]]` entry, so registering one
+/// named `label` would produce a duplicate-target error at build
+/// time. Checked against the real tree, not just the manifest.
+fn check_autobin_collision(dir: &Path, label: &str) -> Result<()> {
+    for autobin in [
+        dir.join("src/bin").join(format!("{label}.rs")),
+        dir.join("src/bin").join(label).join("main.rs"),
+    ] {
+        if autobin.is_file() {
+            return Err(AppError::usage(format!(
+                "`{}` is an autodiscovered Cargo bin; move or rename it before joining problem `{label}`",
+                autobin.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Plans bin registration for every `label`: existing path mappings
 /// are reused (user-renamed bins keep working), missing ones are
-/// planned as `name = label, path = "<label>/main.rs"`.
+/// planned as `name = label, path = "src/<label>.rs"`.
 ///
-/// Fails before any write on: a *different* target already named
-/// `label`, duplicate labels in `labels`, or duplicate existing path
-/// targets for the same `<label>/main.rs`.
+/// Fails before any write on: duplicate labels, a *different* target
+/// already named `label` (case-insensitively — artifact names
+/// collide on case-insensitive filesystems), duplicate existing
+/// path targets for the same `src/<label>.rs`, a case-variant of
+/// that path, or a label Cargo reserves (`main`/`lib`).
 fn plan_bins(doc: &DocumentMut, labels: &[&str]) -> Result<Vec<BinPlan>> {
-    let bins = bin_entries(doc);
+    let bins = bin_entries(doc)?;
+    let mut seen = HashSet::with_capacity(labels.len());
     let mut plans = Vec::with_capacity(labels.len());
     for label in labels {
-        let want = target_path(label);
-        let path_matches: Vec<&BinEntry> = bins
-            .iter()
-            .filter(|b| normalize_path(&b.path) == want)
-            .collect();
-        match path_matches.as_slice() {
-            [existing] => {
-                plans.push(BinPlan {
-                    label: (*label).to_owned(),
-                    name: existing.name.clone(),
-                    registered: true,
-                });
-                continue;
-            }
-            [] => {}
-            _ => {
-                return Err(AppError::usage(format!(
-                    "contest manifest has {} [[bin]] targets for `{want}`; keep exactly one",
-                    path_matches.len()
-                )));
+        check_reserved_label(label)?;
+        check_bin_name(label)?;
+        if !seen.insert(*label) {
+            return Err(AppError::usage(format!(
+                "problem label `{label}` is registered twice"
+            )));
+        }
+        let want = target_components(label);
+        let mut adopted: Option<usize> = None;
+        let mut targets = 0usize;
+        let mut case_variant = false;
+        for (i, b) in bins.iter().enumerate() {
+            match classify_bin_path(&b.path, &want) {
+                BinPathClass::Target => {
+                    targets += 1;
+                    adopted = Some(i);
+                }
+                BinPathClass::CaseVariant => case_variant = true,
+                BinPathClass::Foreign => {}
             }
         }
-        if plans.iter().any(|p: &BinPlan| p.name == *label) || bins.iter().any(|b| b.name == *label)
+        if targets > 1 {
+            return Err(AppError::usage(format!(
+                "contest manifest has {targets} [[bin]] targets for `src/{label}.rs`; keep exactly one"
+            )));
+        }
+        if case_variant {
+            return Err(AppError::usage(format!(
+                "contest manifest has a [[bin]] path differing from `src/{label}.rs` only by case; resolve the collision first"
+            )));
+        }
+        // A *different* target already named `label` collides with
+        // the adopted entry's artifact name — checked even when a
+        // path match exists so the early adopt branch cannot miss it.
+        if bins
+            .iter()
+            .enumerate()
+            .any(|(i, b)| Some(i) != adopted && b.name.eq_ignore_ascii_case(label))
         {
             return Err(AppError::usage(format!(
                 "contest manifest already has [[bin]] `{label}` for a different path; rename it or the problem label `{label}`"
             )));
         }
-        plans.push(BinPlan {
-            label: (*label).to_owned(),
-            name: (*label).to_owned(),
-            registered: false,
-        });
+        match adopted {
+            Some(i) => plans.push(BinPlan {
+                label: (*label).to_owned(),
+                name: bins[i].name.clone(),
+                registered: true,
+            }),
+            None => plans.push(BinPlan {
+                label: (*label).to_owned(),
+                name: (*label).to_owned(),
+                registered: false,
+            }),
+        }
     }
+    // Names already in the manifest — above all adopted targets'
+    // real names — must not collide with each other or with the
+    // names about to be registered.
+    let planned: Vec<&str> = plans
+        .iter()
+        .filter(|p| !p.registered)
+        .map(|p| p.name.as_str())
+        .collect();
+    check_unique_target_names(&bins, &planned)?;
     Ok(plans)
 }
 
@@ -276,56 +250,60 @@ fn append_bins(doc: &mut DocumentMut, plans: &[BinPlan]) -> Result<()> {
     Ok(())
 }
 
-/// Fail-closed bin resolution for execution: exactly one `[[bin]]`
-/// target must map `<label>/main.rs`.
-///
-/// # Errors
-///
-/// Missing/unreadable/invalid manifest, no matching target
-/// (re-run `ac join` to register), or ambiguous duplicate targets.
-pub fn resolve_bin(dir: &Path, label: &str) -> Result<String> {
+/// Loads `dir/Cargo.toml`, distinguishing *absent* (`Ok(None)`)
+/// from every failure (`Err`): unreadable, a non-file, a
+/// symlink/junction, or invalid TOML. Phase-1 preflight must never
+/// mistake a read error for a missing manifest.
+fn load_manifest(dir: &Path) -> Result<Option<(PathBuf, DocumentMut)>> {
     let manifest = dir.join("Cargo.toml");
-    let text = fs::read_to_string(&manifest).map_err(|e| {
-        io(
-            &manifest,
-            std::io::Error::new(e.kind(), format!("cannot read contest manifest: {e}")),
-        )
-    })?;
-    let doc = parse_manifest(&text)?;
-    let want = target_path(label);
-    let matches: Vec<String> = bin_entries(&doc)
-        .into_iter()
-        .filter(|b| normalize_path(&b.path) == want)
-        .map(|b| b.name)
-        .collect();
-    match matches.as_slice() {
-        [name] => Ok(name.clone()),
-        [] => Err(AppError::usage(format!(
-            "no [[bin]] target for `{want}` in {}; run `ac join` for this problem to register it",
+    let meta = match fs::symlink_metadata(&manifest) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io(&manifest, e)),
+    };
+    if is_symlink(&manifest) {
+        return Err(AppError::usage(format!(
+            "`{}` is a symlink/junction; refusing to read through it",
             manifest.display()
-        ))),
-        _ => Err(AppError::usage(format!(
-            "contest manifest has {} [[bin]] targets for `{want}`; keep exactly one",
-            matches.len()
-        ))),
+        )));
     }
+    if !meta.is_file() {
+        return Err(AppError::usage(format!(
+            "`{}` is not a regular manifest file",
+            manifest.display()
+        )));
+    }
+    let text = fs::read_to_string(&manifest).map_err(|e| io(&manifest, e))?;
+    Ok(Some((manifest, parse_manifest(&text)?)))
 }
 
 /// Read-only counterpart of [`ensure_bins`] for pre-write
 /// validation: plans registration for every `label` against the
-/// current manifest. A missing manifest is fine (a fresh package
-/// has nothing to collide with); invalid TOML or any collision is
-/// an error.
+/// current manifest. Label checks (reserved names, autodiscovery
+/// collisions, target-name validity) run even when the manifest is
+/// absent — a fresh package must not defer a known conflict to
+/// Phase 2. A missing manifest is fine (a fresh package has nothing
+/// to collide with); unreadable, linked, non-file, unparseable, or
+/// unwritable manifests and any collision are errors.
 ///
 /// # Errors
 ///
-/// Unparseable manifest, name/path collisions.
+/// Unreadable/invalid/unwritable manifest, name/path collisions.
 pub fn check_bins(dir: &Path, labels: &[&str]) -> Result<()> {
-    let manifest = dir.join("Cargo.toml");
-    let Ok(text) = fs::read_to_string(&manifest) else {
+    for label in labels {
+        check_reserved_label(label)?;
+        check_bin_name(label)?;
+        check_autobin_collision(dir, label)?;
+    }
+    let Some((manifest, doc)) = load_manifest(dir)? else {
         return Ok(());
     };
-    let doc = parse_manifest(&text)?;
+    if fs::metadata(&manifest).map_or(true, |m| m.permissions().readonly()) {
+        return Err(AppError::usage(format!(
+            "contest manifest `{}` is not writable",
+            manifest.display()
+        )));
+    }
     plan_bins(&doc, labels)?;
     Ok(())
 }
@@ -336,16 +314,18 @@ pub fn check_bins(dir: &Path, labels: &[&str]) -> Result<()> {
 ///
 /// # Errors
 ///
-/// I/O failures, missing/unparseable manifest, name/path collisions.
+/// I/O failures, missing/unreadable/linked/unparseable manifest,
+/// name/path collisions.
 pub fn ensure_bins(dir: &Path, labels: &[&str]) -> Result<Vec<String>> {
-    let manifest = dir.join("Cargo.toml");
-    let text = fs::read_to_string(&manifest).map_err(|e| {
-        io(
-            &manifest,
-            std::io::Error::new(e.kind(), format!("cannot read contest manifest: {e}")),
-        )
-    })?;
-    let mut doc = parse_manifest(&text)?;
+    for label in labels {
+        check_autobin_collision(dir, label)?;
+    }
+    let Some((manifest, mut doc)) = load_manifest(dir)? else {
+        return Err(AppError::usage(format!(
+            "contest manifest `{}` is missing; re-run `ac join`",
+            dir.join("Cargo.toml").display()
+        )));
+    };
     let plans = plan_bins(&doc, labels)?;
     let names: Vec<String> = plans.iter().map(|p| p.name.clone()).collect();
     append_bins(&mut doc, &plans)?;

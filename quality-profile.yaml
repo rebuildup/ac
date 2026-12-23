@@ -38,7 +38,8 @@ lanes:
 #                 denied file token under rules/structure/
 #                 abstract-classification)
 #   release     → ubuntu + macos + windows, worker gate + locked release build
-#   skip        → no check job (non-main pushes; v2 lands via PR gate)
+#   skip        → no check job (non-main pushes; ticket branches land
+#                 via the PR gate on their release-line base)
 
 paths:
   docs_only:
