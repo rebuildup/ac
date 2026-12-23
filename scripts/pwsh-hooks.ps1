@@ -16,7 +16,9 @@ param(
 $ErrorActionPreference = 'Stop'
 $failures = 0
 function Check($name, $cond) {
-    if ($cond) { Write-Output "PASS $name" } else { Write-Output "FAIL $name"; $script:failures++ }
+    # Write-Host keeps the success stream clean so functions like
+    # New-Project can return values without capturing check output.
+    if ($cond) { Write-Host "PASS $name" } else { Write-Host "FAIL $name"; $script:failures++ }
 }
 function Invoke-NativeQuiet([string]$Exe, [string[]]$ArgList) {
     $eap = $ErrorActionPreference
