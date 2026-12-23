@@ -35,7 +35,7 @@ mod adoptable;
 mod targets;
 
 use targets::{
-    BinPathClass, bin_entries, check_bin_name, check_unique_target_names, classify_bin_path,
+    BinPathClass, bin_targets, check_bin_name, check_unique_target_names, classify_bin_path,
     parse_manifest, target_components,
 };
 
@@ -151,13 +151,20 @@ fn check_autobin_collision(dir: &Path, label: &str) -> Result<()> {
 /// are reused (user-renamed bins keep working), missing ones are
 /// planned as `name = label, path = "src/<label>.rs"`.
 ///
+/// `dir` resolves name-only `[[bin]]` targets through Cargo's own
+/// inference (`bin_targets`) before classification, so a valid
+/// user helper like `name = "helper"` + `src/bin/helper.rs` is
+/// preserved untouched while uninferable or ambiguous entries fail
+/// closed.
+///
 /// Fails before any write on: duplicate labels, a *different* target
 /// already named `label` (case-insensitively — artifact names
 /// collide on case-insensitive filesystems), duplicate existing
 /// path targets for the same `src/<label>.rs`, a case-variant of
-/// that path, or a label Cargo reserves (`main`/`lib`).
-fn plan_bins(doc: &DocumentMut, labels: &[&str]) -> Result<Vec<BinPlan>> {
-    let bins = bin_entries(doc)?;
+/// that path, an unresolvable name-only bin, or a label Cargo
+/// reserves (`main`/`lib`).
+fn plan_bins(dir: &Path, doc: &DocumentMut, labels: &[&str]) -> Result<Vec<BinPlan>> {
+    let bins = bin_targets(dir, doc)?;
     let mut seen = HashSet::with_capacity(labels.len());
     let mut plans = Vec::with_capacity(labels.len());
     for label in labels {
@@ -304,7 +311,7 @@ pub fn check_bins(dir: &Path, labels: &[&str]) -> Result<()> {
             manifest.display()
         )));
     }
-    plan_bins(&doc, labels)?;
+    plan_bins(dir, &doc, labels)?;
     Ok(())
 }
 
@@ -326,7 +333,7 @@ pub fn ensure_bins(dir: &Path, labels: &[&str]) -> Result<Vec<String>> {
             dir.join("Cargo.toml").display()
         )));
     };
-    let plans = plan_bins(&doc, labels)?;
+    let plans = plan_bins(dir, &doc, labels)?;
     let names: Vec<String> = plans.iter().map(|p| p.name.clone()).collect();
     append_bins(&mut doc, &plans)?;
     if plans.iter().any(|p| !p.registered) {
