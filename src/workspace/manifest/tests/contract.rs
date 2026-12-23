@@ -145,6 +145,89 @@ fn ambiguous_name_only_bin_fails_closed() {
 }
 
 #[test]
+fn name_only_bin_with_dotted_name_uses_cargo_inference() {
+    // Cargo accepts target names the *label* rules reject —
+    // `helper.dot` + `src/bin/helper.dot.rs` is a valid inferred
+    // bin. The inferable-name guard must stay looser than
+    // `check_bin_name` or valid user targets break every command.
+    let dir = tempfile::tempdir().expect("tempdir");
+    ensure_package(dir.path(), "abc350").expect("package");
+    fs::create_dir_all(dir.path().join("src/bin")).expect("mkdir src/bin");
+    fs::write(dir.path().join("src/a.rs"), "fn main() {}\n").expect("src/a.rs");
+    fs::write(dir.path().join("src/bin/helper.dot.rs"), "fn main() {}\n").expect("helper.dot.rs");
+    fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"abc350\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n\n[[bin]]\nname = \"a\"\npath = \"src/a.rs\"\n\n[[bin]]\nname = \"helper.dot\"\n",
+    )
+    .expect("manifest");
+    check_bins(dir.path(), &["a"]).expect("check_bins");
+    assert_eq!(ensure_bins(dir.path(), &["a"]).expect("ensure_bins"), ["a"]);
+    assert_eq!(resolve_bin(dir.path(), "a").expect("resolve"), "a");
+}
+
+#[test]
+fn name_only_bin_with_unsafe_name_fails_closed() {
+    // `/`, `\\`, `.`, `..`, or an empty name could escape `src/bin/`
+    // or alias another slot — Cargo rejects these, and so does ac,
+    // on every entry point.
+    for name in ["../a", "a/b", "a\\b", ".", ".."] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        ensure_package(dir.path(), "abc350").expect("package");
+        fs::create_dir_all(dir.path().join("src")).expect("mkdir src");
+        fs::write(dir.path().join("src/a.rs"), "fn main() {}\n").expect("src/a.rs");
+        // Put a candidate where a naive join would find it, so the
+        // guard — not mere absence — is what fails closed.
+        if name == "../a" {
+            fs::create_dir_all(dir.path().join("src/bin")).expect("mkdir src/bin");
+        }
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"abc350\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n\n[[bin]]\nname = \"a\"\npath = \"src/a.rs\"\n\n[[bin]]\nname = '{}'\n",
+                name.replace('\\', "\\\\")
+            ),
+        )
+        .expect("manifest");
+        for err in [
+            check_bins(dir.path(), &["a"]).expect_err("check_bins must fail closed"),
+            ensure_bins(dir.path(), &["a"]).expect_err("ensure_bins must fail closed"),
+            resolve_bin(dir.path(), "a").expect_err("resolve_bin must fail closed"),
+        ] {
+            assert!(
+                err.to_string().contains("cannot name an inferred"),
+                "name {name:?}: {err}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_src_bin_name_dir_is_not_an_inference_candidate() {
+    // `src/bin/<name>` as a symlink to a real directory is not a
+    // Cargo inference candidate — Cargo reports "can't find" —
+    // so ac must not accept it either.
+    let dir = tempfile::tempdir().expect("tempdir");
+    ensure_package(dir.path(), "abc350").expect("package");
+    fs::create_dir_all(dir.path().join("src/bin")).expect("mkdir src/bin");
+    fs::create_dir_all(dir.path().join("realhelper")).expect("mkdir realhelper");
+    fs::write(dir.path().join("realhelper/main.rs"), "fn main() {}\n").expect("main.rs");
+    std::os::unix::fs::symlink(
+        dir.path().join("realhelper"),
+        dir.path().join("src/bin/helper"),
+    )
+    .expect("symlink");
+    fs::write(dir.path().join("src/a.rs"), "fn main() {}\n").expect("src/a.rs");
+    fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"abc350\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n\n[[bin]]\nname = \"a\"\npath = \"src/a.rs\"\n\n[[bin]]\nname = \"helper\"\n",
+    )
+    .expect("manifest");
+    let err = check_bins(dir.path(), &["a"]).expect_err("linked dir must fail closed");
+    assert!(err.to_string().contains("cannot infer"), "{err}");
+}
+
+#[test]
 fn name_only_bin_colliding_with_problem_label_fails_closed() {
     // A name-only `[[bin]]` named `a` whose inference lands on
     // `src/main.rs` (package named `a`) is a *different* target

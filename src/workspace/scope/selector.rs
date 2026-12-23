@@ -158,6 +158,22 @@ fn resolve_slash_selector(
     selector: &str,
 ) -> Result<Vec<ProblemRef>> {
     let (contest, label) = selector.split_once('/').unwrap_or((selector, ""));
+    // Package names match case-insensitively, but only a
+    // case-*variant* package (no exact-case `contest` directory)
+    // must not preempt the official `contest/task` key: before the
+    // fold, the path form failed outright and the key form decided.
+    // Preserve that priority — an exact-case package still resolves
+    // path-first.
+    if !contests.iter().any(|(c, _)| c.name == contest) {
+        let key_matches: Vec<ProblemRef> = contests
+            .iter()
+            .flat_map(|(_, problems)| problems.iter().cloned())
+            .filter(|p| p.key() == selector)
+            .collect();
+        if let [only] = key_matches.as_slice() {
+            return Ok(vec![only.clone()]);
+        }
+    }
     match resolve_path_selector(contests, contest, label, selector) {
         Ok(problems) => Ok(problems),
         Err(path_err) => {
