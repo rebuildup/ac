@@ -8,7 +8,7 @@
 param(
     [string]$MiseVersion = '2026.12.15',
     [string]$WorkRoot = "$env:RUNNER_TEMP\ac-hook-verify",
-    [string]$AcExe = '',
+    [string]$AcBin = '',
     [string]$AcVersion = '2.1.1',
     [string]$OtherVersion = '2.1.0',
     [string]$MissingVersion = '9.9.9'
@@ -27,12 +27,12 @@ function Invoke-NativeQuiet([string]$Exe, [string[]]$ArgList) {
 }
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-if (-not $AcExe) { $AcExe = Join-Path $repoRoot 'target\debug\ac.exe' }
-if (-not (Test-Path $AcExe)) {
+if (-not $AcBin) { $AcBin = Join-Path $repoRoot 'target\debug\ac.exe' }
+if (-not (Test-Path $AcBin)) {
     Push-Location $repoRoot
     try { cargo build --quiet } finally { Pop-Location }
 }
-$binVersion = ((Invoke-NativeQuiet $AcExe @('--version')) | Out-String).Trim() -replace '^ac ', ''
+$binVersion = ((Invoke-NativeQuiet $AcBin @('--version')) | Out-String).Trim() -replace '^ac ', ''
 Check "candidate ac reports version ($binVersion)" ($binVersion -match '^\d+\.\d+\.\d+')
 
 # --- bootstrap mise (pinned release binary, isolated data dir) ---
@@ -70,7 +70,7 @@ function Ac-AliasDef { (Get-Alias -Name ac -Scope Global -ErrorAction SilentlyCo
 function New-Project($name, $pinVersion) {
     $dir = Join-Path $WorkRoot $name
     New-Item -ItemType Directory -Force $dir | Out-Null
-    Invoke-NativeQuiet $AcExe (@('init', '--mise', $dir)) | Out-Null
+    Invoke-NativeQuiet $AcBin (@('init', '--mise', $dir)) | Out-Null
     $tomlPath = Join-Path $dir 'mise.toml'
     Check "$name : mise.toml generated" (Test-Path $tomlPath)
     $toml = Get-Content -LiteralPath $tomlPath -Raw
@@ -106,19 +106,14 @@ Invoke-MiseQuiet @('install') | Out-Null
 Pop-Location
 
 Set-Location $projA
+# Regression guard: hook locals must not collide with session
+# variables (a typed `$acExe` used to get overwritten and coerced,
+# silently disabling the swap).
+$acExe = 'sentinel'
+$acItem = 'sentinel'
 . $UpdateMiseEnv
-Write-Host "DEBUG mise.toml content:"
-Write-Host (Get-Content -LiteralPath (Join-Path $projA 'mise.toml') -Raw)
-$trustShow = (Invoke-MiseQuiet @('trust', '--show') | Out-String).Trim()
-Write-Host "DEBUG trust --show: $trustShow"
-$hookEnvOut = ''
-$eapDbg = $ErrorActionPreference
-$ErrorActionPreference = 'Continue'
-try { $hookEnvOut = (& $MiseExe hook-env -s pwsh 2>$null | Out-String) } finally { $ErrorActionPreference = $eapDbg }
-Write-Host "DEBUG hook-env has enter hook: $($hookEnvOut -match 'AC_HOOK')"
-Write-Host "DEBUG ac.exe command: $((Get-Command ac.exe -ErrorAction SilentlyContinue).Source)"
-Write-Host "DEBUG mise which ac: $(Invoke-MiseQuiet @('which', 'ac'))"
 Check 'enter swaps alias to ac.exe' ((Ac-AliasDef) -eq 'ac.exe')
+Check 'hook leaves colliding session vars untouched' ($acExe -eq 'sentinel' -and $acItem -eq 'sentinel')
 $ver = (Invoke-NativeQuiet 'ac' @('--version') | Out-String).Trim()
 Check "bare ac resolves project pin ($ver)" ($ver -eq "ac $AcVersion")
 $doc = (Invoke-NativeQuiet 'ac' @('doctor') | Out-String)
@@ -127,7 +122,7 @@ $doc = (Invoke-NativeQuiet 'ac' @('doctor') | Out-String)
 Check 'ac doctor emits ps-alias row' ($doc -match 'ps-alias')
 # the published pin still ships the old ps-alias warning; this branch's
 # doctor must report the project hooks instead
-$docNew = (Invoke-NativeQuiet $AcExe @('doctor') | Out-String)
+$docNew = (Invoke-NativeQuiet $AcBin @('doctor') | Out-String)
 Check 'new doctor ps-alias reports project hooks' ($docNew -match 'ps-alias' -and $docNew -match 'hooks are configured')
 
 # --- leave restores ---
