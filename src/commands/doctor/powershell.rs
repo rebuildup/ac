@@ -49,12 +49,23 @@ pub(super) fn check() -> Check {
 
 /// True when `dir` or an ancestor holds a `mise.toml` defining the
 /// README `ac` enter/leave hooks. Heuristic: the documented snippet
-/// always mentions `hooks.enter` and `ac.exe`.
+/// always mentions `hooks.enter` and `ac.exe` on non-comment lines.
 #[cfg(any(windows, test))]
 pub(super) fn ac_hooks_in_project(dir: &Path) -> bool {
     dir.ancestors().any(|ancestor| {
-        std::fs::read_to_string(ancestor.join("mise.toml"))
-            .is_ok_and(|content| content.contains("hooks.enter") && content.contains("ac.exe"))
+        std::fs::read_to_string(ancestor.join("mise.toml")).is_ok_and(|content| {
+            let mut enter = false;
+            let mut ac_exe = false;
+            for line in content.lines() {
+                let line = line.trim_start();
+                if line.starts_with('#') {
+                    continue;
+                }
+                enter |= line.contains("hooks.enter");
+                ac_exe |= line.contains("ac.exe");
+            }
+            enter && ac_exe
+        })
     })
 }
 
@@ -119,5 +130,12 @@ mod tests {
         )
         .expect("write hook toml");
         assert!(ac_hooks_in_project(&nested));
+        // Commented-out hooks must not count as configured.
+        std::fs::write(
+            dir.path().join("mise.toml"),
+            "# [[hooks.enter]]\n# script = 'Set-Alias ac ac.exe'\n",
+        )
+        .expect("write commented toml");
+        assert!(!ac_hooks_in_project(&nested));
     }
 }

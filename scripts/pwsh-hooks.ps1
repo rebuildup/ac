@@ -118,7 +118,7 @@ Check 'enter swaps alias to ac.exe' ((Ac-AliasDef) -eq 'ac.exe')
 $ver = (Invoke-NativeQuiet 'ac' @('--version') | Out-String).Trim()
 Check "bare ac resolves project pin ($ver)" ($ver -eq "ac $AcVersion")
 $doc = (Invoke-NativeQuiet 'ac' @('doctor') | Out-String)
-Check 'ac doctor runs' ($LASTEXITCODE -eq 0 -or $doc.Length -gt 0)
+Check 'ac doctor runs' ($LASTEXITCODE -eq 0)
 # the published pin still ships the old ps-alias warning; this branch's
 # doctor must report the project hooks instead
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
