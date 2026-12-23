@@ -148,7 +148,7 @@ impl AppState {
     fn apply_workspace(&mut self, problems: Vec<ProblemRef>) {
         let keep = self.selected_entry().map(ProblemRef::key);
         self.problems = problems;
-        if let Some(index) = keep.and_then(|key| self.index_of(&key)) {
+        if let Some(index) = keep.as_ref().and_then(|key| self.index_of(key)) {
             self.selected = index;
         } else {
             self.selected = self.selected.min(self.problems.len().saturating_sub(1));
@@ -163,7 +163,14 @@ impl AppState {
             .retain(|key, _| self.problems.iter().any(|e| e.key() == *key));
         self.detail = None;
         self.detail_sig = None;
-        self.expanded_cases.clear();
+        // Case expansion is per-problem UI state: a rescan that keeps
+        // the same problem selected — every `src/` save bumps the
+        // workspace signature — must not collapse open case cards.
+        // Only a selection that actually moved resets it, matching
+        // `jump_to`.
+        if self.selected_entry().map(ProblemRef::key) != keep {
+            self.expanded_cases.clear();
+        }
     }
 
     fn sync_session(&mut self, project: &WorkspaceRoot) {

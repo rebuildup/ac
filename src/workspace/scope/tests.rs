@@ -346,3 +346,52 @@ fn symlinked_contest_dir_errors_instead_of_collection_scope() {
     let err = resolve_scope(&root, &nested).expect_err("linked contest dir");
     assert!(err.to_string().contains("symlink/junction"), "{err}");
 }
+
+#[test]
+fn source_path_selectors_fold_src_and_package_name() {
+    let (_dir, root) = root_with(&[
+        ("abc350", &[("a", "abc350_a")]),
+        ("abc351", &[("a", "abc351_a")]),
+    ]);
+    let scope = resolve_scope(&root, &root.root).expect("scope");
+    // The `src` path element folds case like the label and `.rs`.
+    let p = select_problems(&scope, Some("Src/a.rs")).expect_err("still ambiguous");
+    assert!(p.to_string().contains("ambiguous"), "{p}");
+    // The qualified form pins the package; both the package name
+    // and the `src` element fold case.
+    for selector in ["ABC350/src/a.rs", "abc350/SRC/a.rs", "ABC350/Src/A.rs"] {
+        let p = select_problems(&scope, Some(selector)).expect(selector);
+        assert_eq!(p[0].key(), "abc350/abc350_a", "{selector}");
+    }
+    // The `contest/label` directory form folds the package name too.
+    let p = select_problems(&scope, Some("ABC350/a")).expect("contest/label");
+    assert_eq!(p[0].key(), "abc350/abc350_a");
+}
+
+#[test]
+fn case_folded_label_twins_are_ambiguous_not_first_match() {
+    let (_dir, root) = root_with(&[]);
+    package(
+        &root.root,
+        "abc350",
+        &[("A", "abc350_A"), ("a", "abc350_a")],
+    );
+    // `cases/A` and `cases/a` coexist only on case-sensitive
+    // volumes; elsewhere they are the same directory.
+    let upper = root.root.join("abc350/cases/A");
+    let lower = root.root.join("abc350/cases/a");
+    if fs::canonicalize(&upper).ok() == fs::canonicalize(&lower).ok() {
+        return;
+    }
+    for scope_dir in [root.root.clone(), root.root.join("abc350")] {
+        let scope = resolve_scope(&root, &scope_dir).expect("scope");
+        for selector in ["abc350/a", "abc350/A", "abc350/src/a.rs"] {
+            let err = select_problems(&scope, Some(selector))
+                .expect_err(&format!("{selector} must be ambiguous"));
+            assert!(err.to_string().contains("ambiguous"), "{selector}: {err}");
+        }
+        // The exact official identity still resolves unambiguously.
+        let p = select_problems(&scope, Some("abc350/abc350_A")).expect("task key");
+        assert_eq!(p[0].label, "A");
+    }
+}

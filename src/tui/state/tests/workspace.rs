@@ -163,3 +163,35 @@ fn corrupt_problem_json_drops_and_recovers() {
     assert_eq!(s.problems.len(), 1);
     assert_eq!(s.problems[0].key(), "abc351/abc351_a");
 }
+
+/// A `src/` save bumps the workspace signature and triggers a
+/// rescan, but the selection — and its expanded case cards — must
+/// survive: expansion is per-problem UI state, cleared only when
+/// the selection actually moves.
+#[test]
+fn workspace_rescan_preserves_expanded_cases() {
+    let (_dir, project) = temp_project();
+    seed_problem(&project, "abc351", "a");
+    let mut s = fixture_state(&[]);
+    s.sync(&project);
+    assert_eq!(s.problems.len(), 1);
+    s.expanded_cases.insert(1);
+    s.expanded_cases.insert(2);
+
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    fs::write(
+        project.root.join("abc351/src/a.rs"),
+        "fn main() { /* saved */ }\n",
+    )
+    .expect("save");
+    s.sync(&project);
+    assert_eq!(s.selected_entry().expect("p").key(), "abc351/abc351_a");
+    assert!(s.expanded_cases.contains(&1));
+    assert!(s.expanded_cases.contains(&2));
+
+    // Removing the problem moves the selection — expansion resets.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    fs::remove_dir_all(project.root.join("abc351/cases/a")).expect("remove problem");
+    s.sync(&project);
+    assert!(s.expanded_cases.is_empty());
+}

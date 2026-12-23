@@ -192,7 +192,11 @@ atcoder/                    # user-owned collection root
   (`main`/`lib`)・`src/bin/<label>.rs` 等の autodiscovery 衝突は
   明確に失敗し、改名や推測で回避しない。ユーザーが bin を改名
   しても、`path = "src/<label>.rs"` からターゲットを逆引きして
-  `ac test`/`ac submit` は動く。
+  `ac test`/`ac submit` は動く。各 `[[bin]]` は明示的な文字列
+  `path` を必須とする: Cargo が許容する `path` 省略(name のみで
+  `src/bin/<name>.rs`/`src/main.rs` を推論する形式)は ac が
+  再現しないため fail-closed とし、`path` の復元を求める
+  (ac が生成する `[[bin]]` は常に `path` を持つ)。
 - 問題ディレクトリ名(label)はコンテスト公式の問題識別子
   (tasks 表の問題列、例: `A`→`a`)を正規化したもの。task ID の
   末尾を機械的に切るのではなく、取得した公式識別子を使う。
