@@ -261,13 +261,18 @@ fn validate_items<'a>(
             // verified identity. Only an absent or *empty* slot may
             // receive the join (a manually migrated problem is
             // recognized above and keeps working).
-            if fs::symlink_metadata(&case_dir).is_ok()
-                && fs::read_dir(&case_dir).is_ok_and(|mut d| d.next().is_some())
-            {
-                return Err(AppError::usage(format!(
-                    "`{}` contains files but no valid problem.json; move them aside or restore the metadata before joining",
-                    case_dir.display()
-                )));
+            if fs::symlink_metadata(&case_dir).is_ok() {
+                // An enumeration failure is not an empty slot:
+                // propagate it so Phase 1 fails before any write
+                // instead of discovering the problem mid-materialize.
+                let mut entries =
+                    fs::read_dir(&case_dir).map_err(|e| crate::error::io(&case_dir, e))?;
+                if entries.next().is_some() {
+                    return Err(AppError::usage(format!(
+                        "`{}` contains files but no valid problem.json; move them aside or restore the metadata before joining",
+                        case_dir.display()
+                    )));
+                }
             }
             if fs::symlink_metadata(&source).is_ok() {
                 return Err(AppError::usage(format!(
@@ -326,12 +331,22 @@ fn existing_entry_names(contest_dir: &std::path::Path) -> Vec<String> {
         };
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let name = if sub == "src" {
-                name.strip_suffix(".rs").unwrap_or(&name).to_owned()
+            if sub == "src" {
+                // Only `*.rs` entries compete for the
+                // `src/<label>.rs` slot. Other entries — a `src/A/`
+                // directory tree, `src/bin/`, non-source files —
+                // occupy different names and must not case-fold
+                // collide with a label.
+                let Some(stem) = name.strip_suffix(".rs") else {
+                    continue;
+                };
+                if stem.is_empty() {
+                    continue;
+                }
+                names.push(stem.to_owned());
             } else {
-                name
-            };
-            names.push(name);
+                names.push(name);
+            }
         }
     }
     names

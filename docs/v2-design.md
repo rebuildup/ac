@@ -192,7 +192,13 @@ atcoder/                    # user-owned collection root
   (`main`/`lib`)・`src/bin/<label>.rs` 等の autodiscovery 衝突は
   明確に失敗し、改名や推測で回避しない。ユーザーが bin を改名
   しても、`path = "src/<label>.rs"` からターゲットを逆引きして
-  `ac test`/`ac submit` は動く。
+  `ac test`/`ac submit` は動く。`path` を省略した name-only の
+  `[[bin]]` も Cargo と同じ推論(`src/bin/<name>.rs`、
+  `src/bin/<name>/main.rs`、package 名一致時の `src/main.rs` の
+  うち一意に存在するもの)で実ソースを解決し、有効なユーザー
+  ターゲットはそのまま保持する。推論不能・曖昧な場合は
+  fail-closed とする(ac が生成する `[[bin]]` は常に `path` を
+  持つ)。
 - 問題ディレクトリ名(label)はコンテスト公式の問題識別子
   (tasks 表の問題列、例: `A`→`a`)を正規化したもの。task ID の
   末尾を機械的に切るのではなく、取得した公式識別子を使う。
@@ -700,21 +706,28 @@ quality-gate スキルの worker / integration / release の責務分離に
 ### 10.3 完了状態の独立性
 
 以下は互いに独立した状態として記録し、前段の未達を後段の
-着手・統合のブロッカーにしない。ただし**安定版昇格には下記すべて**
-を要求する。
+着手・統合のブロッカーにしない。**安定版昇格の前提は release
+gate の成功と明示承認**であり、人間実機受入の扱い(実施済み
+か例外承認か)は承認記録で明示する。
 
 | 状態 | 意味 | ブロックするもの |
 | --- | --- | --- |
 | 実装完了 | acceptance criteria のコードが land 候補に存在 | なし(次状態へ進める) |
 | ticket 統合 | ticket PR が active `release-*` ブランチへ merge commit で land | なし(他トラック並行可) |
-| 公開バイナリ検証 | GitHub Release 資産が期待 version/SHA で再取得できる | 安定版昇格のみ |
-| 人間実機受入 | 人間が実 AtCoder アカウントで実機フローを完走した記録 | 安定版昇格のみ |
+| 人間実機受入 | 人間が実 AtCoder アカウントで実機フローを完走した記録 | 安定版昇格(未実施のまま昇格する場合は承認記録で例外を明示) |
 | 安定版昇格 | §11 の昇格契約に基づく `main` への統合 | — |
+| 公開バイナリ検証 | 昇格後の tag/GitHub Release/crates.io/mise 導入が期待 version/SHA で再取得できる | なし(公開工程の受入。§11 の順序上、昇格より後にしか存在しない) |
 
 - 人間実機受入は重要な受入条件だが、他トラックの着手や ticket
   統合を直列ブロックしない(M0 時代の「人間 5 分実機ゲート合格
   まで次フェーズ禁止」は廃止)。
-- 人間実機未実施を合格・完了として記録してはならない。
+- 人間実機未実施を合格・完了として記録してはならない。未実施の
+  まま昇格・公開する場合は、承認の記録にその事実と例外判断を
+  明示する(v2.1.0 の §10.3 例外承認と同じ扱い)。
+- 公開バイナリ検証は昇格の**後**に行う: 実際の release train
+  は §11 の merge → tag push → GitHub Release → crates.io
+  publish の順で進み、公開物は昇格前には存在しない。したがって
+  昇格のゲートにせず、公開工程の完了条件として独立に記録する。
 - 実機受入の対象フロー: 空ディレクトリ → `mise install` →
   `ac init` → `ac doctor` → `ac login` → `ac join` → `ac test` →
   `ac submit`(実 AtCoder で AC 確認)を人間が無解説で完走。

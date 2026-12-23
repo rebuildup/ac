@@ -18,9 +18,21 @@ use crate::error::{AppError, Result, io};
 
 use super::super::is_symlink;
 
-/// One `[[bin]]` table's `name`/`path` pair.
+/// One `[[bin]]` table's `name` and optional explicit `path`.
+/// `path: None` is a name-only target whose source Cargo infers
+/// from the file tree — [`bin_targets`] resolves that inference
+/// before any classification happens.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct BinEntry {
+    pub name: String,
+    pub path: Option<String>,
+}
+
+/// A `[[bin]]` resolved to the manifest-relative source path Cargo
+/// will actually build — the explicit `path`, or the single file
+/// Cargo's name-only inference selects.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct BinTarget {
     pub name: String,
     pub path: String,
 }
@@ -92,10 +104,15 @@ pub(super) fn parse_manifest(text: &str) -> Result<DocumentMut> {
         .map_err(|e| AppError::usage(format!("contest manifest is not valid TOML: {e}")))
 }
 
-/// `[[bin]]` entries with both `name` and `path` string values.
-/// A `bin` key of any other shape — a plain table, a string, or a
-/// `[[bin]]` missing either field — is malformed: silently dropping
-/// it would hide a target collision, so it fails closed.
+/// `[[bin]]` entries with a string `name` and an optional string
+/// `path`.
+///
+/// Contract: `name` must be a string, and `path` — when present —
+/// must be a string too. A name-only `[[bin]]` is valid TOML and
+/// valid Cargo (the source is inferred from the file tree), so it
+/// parses fine here; [`bin_targets`] resolves the inference against
+/// the real package directory before classification. A `bin` key
+/// of any other shape — a plain table, a string — is malformed.
 pub(super) fn bin_entries(doc: &DocumentMut) -> Result<Vec<BinEntry>> {
     let Some(item) = doc.get("bin") else {
         return Ok(Vec::new());
@@ -109,13 +126,17 @@ pub(super) fn bin_entries(doc: &DocumentMut) -> Result<Vec<BinEntry>> {
                 .get("name")
                 .and_then(Item::as_str)
                 .ok_or_else(|| malformed_bin(table))?;
-            let path = table
-                .get("path")
-                .and_then(Item::as_str)
-                .ok_or_else(|| malformed_bin(table))?;
+            let path = match table.get("path") {
+                None => None,
+                Some(item) => Some(
+                    item.as_str()
+                        .ok_or_else(|| malformed_bin(table))?
+                        .to_owned(),
+                ),
+            };
             Ok(BinEntry {
                 name: name.to_owned(),
-                path: path.to_owned(),
+                path,
             })
         })
         .collect()
@@ -123,12 +144,104 @@ pub(super) fn bin_entries(doc: &DocumentMut) -> Result<Vec<BinEntry>> {
 
 fn malformed_bin(table: &Table) -> AppError {
     AppError::usage(format!(
-        "`[[bin]]` target `{}` in contest manifest lacks a string `name` or `path`",
+        "`[[bin]]` target `{}` in contest manifest lacks a string `name`, or has a non-string `path`",
         table
             .get("name")
             .and_then(Item::as_str)
             .unwrap_or("<unnamed>")
     ))
+}
+
+/// Resolves every `[[bin]]` to the manifest-relative source path
+/// Cargo builds.
+///
+/// Explicit `path` values pass through unchanged. Name-only bins
+/// follow Cargo's inference exactly: the candidates are
+/// `src/bin/<name>.rs` and `src/bin/<name>/main.rs`, plus
+/// `src/main.rs` when `name` equals the package name verbatim
+/// (dashes are *not* folded to underscores). Cargo requires exactly
+/// one existing candidate — zero means the manifest cannot build
+/// and several is ambiguous — and ac fails closed on both rather
+/// than guessing which file a target compiles. Inferred paths can
+/// never spell `src/<label>.rs` (`main`/`lib` labels are reserved
+/// and `src/bin/…` has the wrong shape), so a name-only bin can
+/// never be mistaken for a problem's solution target; its *name*
+/// still participates in every collision check.
+pub(super) fn bin_targets(dir: &Path, doc: &DocumentMut) -> Result<Vec<BinTarget>> {
+    let package = doc
+        .get("package")
+        .and_then(Item::as_table_like)
+        .and_then(|t| t.get("name"))
+        .and_then(Item::as_str);
+    bin_entries(doc)?
+        .into_iter()
+        .map(|b| {
+            let path = match b.path {
+                Some(path) => path,
+                None => infer_bin_path(dir, package, &b.name)?,
+            };
+            Ok(BinTarget { name: b.name, path })
+        })
+        .collect()
+}
+
+/// Cargo's implicit source path for a name-only `[[bin]]`: exactly
+/// one of the candidate files must exist.
+fn infer_bin_path(dir: &Path, package: Option<&str>, name: &str) -> Result<String> {
+    check_inferable_name(name)?;
+    let mut found: Vec<String> = Vec::new();
+    let flat = format!("src/bin/{name}.rs");
+    if dir.join(&flat).is_file() {
+        found.push(flat);
+    }
+    // Cargo does not infer through a *linked* `src/bin/<name>`
+    // directory — `symlink_metadata` reports the link itself, not
+    // the target, so only a real directory counts here.
+    let nested_dir = dir.join("src/bin").join(name);
+    let nested_dir_real = fs::symlink_metadata(&nested_dir).is_ok_and(|m| m.is_dir());
+    if nested_dir_real {
+        let nested = format!("src/bin/{name}/main.rs");
+        if dir.join(&nested).is_file() {
+            found.push(nested);
+        }
+    }
+    if package == Some(name) && dir.join("src/main.rs").is_file() {
+        found.push("src/main.rs".to_owned());
+    }
+    match found.as_slice() {
+        [one] => Ok(one.clone()),
+        [] => Err(AppError::usage(format!(
+            "`[[bin]]` `{name}` has no `path` and Cargo cannot infer one (no `src/bin/{name}.rs` or `src/bin/{name}/main.rs`{}); add an explicit `path`",
+            if package == Some(name) {
+                ", `src/main.rs`"
+            } else {
+                ""
+            }
+        ))),
+        _ => Err(AppError::usage(format!(
+            "`[[bin]]` `{name}` has no `path` and Cargo cannot infer one unambiguously ({}); add an explicit `path`",
+            found
+                .iter()
+                .map(|c| format!("`{c}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))),
+    }
+}
+
+/// A name-only `[[bin]]` name must stay a single safe path
+/// component. Cargo accepts names the *label* rules reject (e.g.
+/// `helper.dot`), so this is deliberately looser than
+/// [`check_bin_name`] — but `/`, `\\`, `.`, `..`, or an empty name
+/// could escape `src/bin/` or alias another slot, which Cargo
+/// itself would reject; fail closed instead of guessing.
+fn check_inferable_name(name: &str) -> Result<()> {
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
+        return Err(AppError::usage(format!(
+            "`[[bin]]` target name `{name}` cannot name an inferred Cargo source path; add an explicit `path`"
+        )));
+    }
+    Ok(())
 }
 
 /// Cargo target names accept ASCII alphanumerics plus `-`/`_`.
@@ -153,7 +266,7 @@ pub(super) fn check_bin_name(name: &str) -> Result<()> {
 /// already in `bins` — including user-renamed adopted targets — are
 /// checked as-is, so a collision the per-label checks cannot see
 /// (two entries sharing one real name) still fails closed.
-pub(super) fn check_unique_target_names(bins: &[BinEntry], planned: &[&str]) -> Result<()> {
+pub(super) fn check_unique_target_names(bins: &[BinTarget], planned: &[&str]) -> Result<()> {
     let mut seen = HashSet::with_capacity(bins.len() + planned.len());
     for name in bins
         .iter()
@@ -195,7 +308,7 @@ pub fn resolve_bin(dir: &Path, label: &str) -> Result<String> {
     })?;
     let doc = parse_manifest(&text)?;
     let want = target_components(label);
-    let entries = bin_entries(&doc)?;
+    let entries = bin_targets(dir, &doc)?;
     let matches: Vec<usize> = entries
         .iter()
         .enumerate()

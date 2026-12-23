@@ -235,3 +235,48 @@ fn join_rechecks_case_fold_with_existing_metadata() {
         .expect_err("case-folded sibling must be refused");
     assert!(err.to_string().contains("different casing"), "{err}");
 }
+
+#[test]
+fn join_ignores_non_rs_src_entries_in_case_fold_check() {
+    let (_dir, project) = temp_root();
+    let contest_dir = recognized_package(&project);
+    // `src/A/mod.rs` is a directory tree, not the `src/a.rs` slot —
+    // it must not case-fold-collide with label `a`.
+    fs::create_dir_all(contest_dir.join("src/A")).expect("mkdir src/A");
+    fs::write(contest_dir.join("src/A/mod.rs"), "pub fn f() {}\n").expect("mod.rs");
+    commit_joins(&project, pending_problem("abc351", "abc351_a", "a"))
+        .expect("directory tree must not block join");
+    assert!(contest_dir.join("src/a.rs").is_file());
+    assert!(contest_dir.join("src/A/mod.rs").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn join_surfaces_case_dir_read_failure_in_preflight() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_dir, project) = temp_root();
+    let contest_dir = recognized_package(&project);
+    // An existing `cases/<label>/` whose enumeration fails is not
+    // an empty slot: the error must surface in Phase 1, before
+    // `ensure_package`/materialize can write anything.
+    let case_dir = contest_dir.join("cases/a");
+    fs::create_dir_all(&case_dir).expect("mkdir a");
+    fs::set_permissions(&case_dir, fs::Permissions::from_mode(0o000)).expect("chmod");
+    // Privileged runtimes (root, some containers) read mode-000
+    // directories anyway — the failure cannot be injected there.
+    if fs::read_dir(&case_dir).is_ok() {
+        fs::set_permissions(&case_dir, fs::Permissions::from_mode(0o755)).expect("chmod back");
+        return;
+    }
+    let result = commit_joins(&project, pending_problem("abc351", "abc351_a", "a"));
+    fs::set_permissions(&case_dir, fs::Permissions::from_mode(0o755)).expect("chmod back");
+    let err = result.expect_err("unreadable case dir must fail preflight");
+    // Phase 1 must stop before Phase 2 writes anything:
+    // `ensure_package` creates `.gitignore`, so its absence proves
+    // the join never reached the write stage — and the error names
+    // the unreadable `cases/a` slot, not a later write failure.
+    assert!(err.to_string().contains("cases"), "{err}");
+    assert!(!contest_dir.join(".gitignore").exists());
+    assert!(!contest_dir.join("src/a.rs").exists());
+    assert!(!case_dir.join("problem.json").exists());
+}

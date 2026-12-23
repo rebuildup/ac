@@ -1,7 +1,8 @@
-use super::targets::BinEntry;
+use super::targets::{BinEntry, bin_entries};
 use super::*;
 
 mod adopted_names;
+mod contract;
 
 #[test]
 fn package_name_sanitizes_contest_ids() {
@@ -20,11 +21,11 @@ fn parse_bins_reads_only_bin_tables() {
         vec![
             BinEntry {
                 name: "a".to_owned(),
-                path: "src/a.rs".to_owned()
+                path: Some("src/a.rs".to_owned())
             },
             BinEntry {
                 name: "custom".to_owned(),
-                path: "src/custom.rs".to_owned()
+                path: Some("src/custom.rs".to_owned())
             },
         ]
     );
@@ -41,7 +42,7 @@ fn parse_bins_handles_comments_and_quoting() {
         bin_entries(&doc).expect("bins"),
         vec![BinEntry {
             name: "a".to_owned(),
-            path: "src/a.rs".to_owned()
+            path: Some("src/a.rs".to_owned())
         }]
     );
     // A `[bin]` *table* (not `[[bin]]`) is not a bin array — cargo
@@ -53,18 +54,30 @@ fn parse_bins_handles_comments_and_quoting() {
 
 #[test]
 fn malformed_bin_targets_fail_closed() {
-    // A `[[bin]]` missing `name` or `path` used to be silently
-    // dropped, hiding a possible collision — it must error instead.
+    // A `[[bin]]` missing `name`, or with a non-string `name`/`path`,
+    // is malformed — it must error instead of being silently dropped
+    // or misread. A missing `path` alone is *not* malformed: Cargo
+    // accepts name-only bins and `bin_targets` resolves the
+    // inference against the file tree.
     for text in [
-        "[[bin]]\nname = \"a\"\n",
         "[[bin]]\npath = \"src/a.rs\"\n",
         "[[bin]]\nname = 1\npath = \"src/a.rs\"\n",
+        "[[bin]]\nname = \"a\"\npath = 1\n",
         "bin = \"src/a.rs\"\n",
     ] {
         let doc = parse_manifest(text).expect("toml");
         assert!(bin_entries(&doc).is_err(), "{text}");
     }
-    // Extra cargo keys (`test`, `doc`, …) are fine.
+    // Name-only parses with `path: None`; extra cargo keys
+    // (`test`, `doc`, …) are fine.
+    let doc = parse_manifest("[[bin]]\nname = \"helper\"\n").expect("toml");
+    assert_eq!(
+        bin_entries(&doc).expect("bins"),
+        vec![BinEntry {
+            name: "helper".to_owned(),
+            path: None
+        }]
+    );
     let doc = parse_manifest(
         "[[bin]]\nname = \"a\"\npath = \"src/a.rs\"\ntest = false\nrequired-features = [\"x\"]\n",
     )

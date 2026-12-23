@@ -346,3 +346,87 @@ fn symlinked_contest_dir_errors_instead_of_collection_scope() {
     let err = resolve_scope(&root, &nested).expect_err("linked contest dir");
     assert!(err.to_string().contains("symlink/junction"), "{err}");
 }
+
+#[test]
+fn source_path_selectors_fold_src_and_package_name() {
+    let (_dir, root) = root_with(&[
+        ("abc350", &[("a", "abc350_a")]),
+        ("abc351", &[("a", "abc351_a")]),
+    ]);
+    let scope = resolve_scope(&root, &root.root).expect("scope");
+    // The `src` path element folds case like the label and `.rs`.
+    let p = select_problems(&scope, Some("Src/a.rs")).expect_err("still ambiguous");
+    assert!(p.to_string().contains("ambiguous"), "{p}");
+    // The qualified form pins the package; both the package name
+    // and the `src` element fold case.
+    for selector in ["ABC350/src/a.rs", "abc350/SRC/a.rs", "ABC350/Src/A.rs"] {
+        let p = select_problems(&scope, Some(selector)).expect(selector);
+        assert_eq!(p[0].key(), "abc350/abc350_a", "{selector}");
+    }
+    // The `contest/label` directory form folds the package name too.
+    let p = select_problems(&scope, Some("ABC350/a")).expect("contest/label");
+    assert_eq!(p[0].key(), "abc350/abc350_a");
+}
+
+#[test]
+fn key_selector_keeps_priority_over_case_variant_package() {
+    let (_dir, root) = root_with(&[]);
+    // Package dir `ABC350` folds to contest `abc350`, but no
+    // exact-case `abc350` package exists. The official `contest/task`
+    // key must keep the priority it had before case-folding: the
+    // `contest/label` path form must not preempt it.
+    let dir = root.root.join("ABC350");
+    fs::create_dir_all(&dir).expect("mkdir package");
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname=\"x\"\nversion=\"0.1.0\"\nedition=\"2021\"\n\n[workspace]\n",
+    )
+    .expect("write manifest");
+    write_problem(&dir.join("cases/a"), "abc350", "abc350_a", "a");
+    // A second problem whose *label* equals the would-be key's
+    // task part: path-form matching would wrongly select it.
+    write_problem(
+        &dir.join("cases/abc350_a"),
+        "abc350",
+        "abc350_b",
+        "abc350_a",
+    );
+    let scope = resolve_scope(&root, &root.root).expect("scope");
+    let p = select_problems(&scope, Some("abc350/abc350_a")).expect("key");
+    assert_eq!(p[0].task(), "abc350_a");
+    assert_eq!(p[0].label, "a");
+    // Selectors that are not official keys still resolve through
+    // the case-folded path form.
+    let p = select_problems(&scope, Some("abc350/a")).expect("path");
+    assert_eq!(p[0].task(), "abc350_a");
+    let p = select_problems(&scope, Some("ABC350/abc350_a")).expect("exact dir");
+    assert_eq!(p[0].task(), "abc350_b");
+}
+
+#[test]
+fn case_folded_label_twins_are_ambiguous_not_first_match() {
+    let (_dir, root) = root_with(&[]);
+    package(
+        &root.root,
+        "abc350",
+        &[("A", "abc350_A"), ("a", "abc350_a")],
+    );
+    // `cases/A` and `cases/a` coexist only on case-sensitive
+    // volumes; elsewhere they are the same directory.
+    let upper = root.root.join("abc350/cases/A");
+    let lower = root.root.join("abc350/cases/a");
+    if fs::canonicalize(&upper).ok() == fs::canonicalize(&lower).ok() {
+        return;
+    }
+    for scope_dir in [root.root.clone(), root.root.join("abc350")] {
+        let scope = resolve_scope(&root, &scope_dir).expect("scope");
+        for selector in ["abc350/a", "abc350/A", "abc350/src/a.rs"] {
+            let err = select_problems(&scope, Some(selector))
+                .expect_err(&format!("{selector} must be ambiguous"));
+            assert!(err.to_string().contains("ambiguous"), "{selector}: {err}");
+        }
+        // The exact official identity still resolves unambiguously.
+        let p = select_problems(&scope, Some("abc350/abc350_A")).expect("task key");
+        assert_eq!(p[0].label, "A");
+    }
+}

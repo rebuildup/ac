@@ -101,12 +101,42 @@ fn cases_tree_is_ac_owned(package: &Path) -> bool {
     })
 }
 
+/// Manifest shape every adoptable package must carry: valid TOML
+/// with a `[package]` table and a memberless `[workspace]` table —
+/// the marker of an ac-generated package, so an unrelated project
+/// or workspace is never absorbed. A recognized contest package is
+/// checked too: a `[workspace]`-only virtual manifest plus a stray
+/// `problem.json` satisfies `is_contest_package` but cannot host
+/// the `[[bin]]` targets ac registers — Cargo rejects bins in a
+/// virtual manifest.
+fn check_ac_manifest(dir: &Path) -> Result<()> {
+    let manifest = dir.join("Cargo.toml");
+    let text = fs::read_to_string(&manifest).map_err(|e| io(&manifest, e))?;
+    let doc = parse_manifest(&text).map_err(|_| foreign_package(dir))?;
+    if doc.get("package").and_then(Item::as_table_like).is_none() {
+        return Err(foreign_package(dir));
+    }
+    let Some(workspace) = doc.get("workspace").and_then(Item::as_table_like) else {
+        return Err(foreign_package(dir));
+    };
+    for key in ["members", "default-members"] {
+        let occupied = workspace
+            .get(key)
+            .is_some_and(|item| item.as_array().is_none_or(|a| !a.is_empty()));
+        if occupied {
+            return Err(foreign_package(dir));
+        }
+    }
+    Ok(())
+}
+
 /// Refuses to let `ac join` adopt `dir` when it exists, is non-empty,
 /// and is not recognizably an ac contest package or ac skeleton.
 ///
 /// Adoptable shapes:
 ///
-/// - an existing contest package ([`is_contest_package`]);
+/// - an existing contest package ([`is_contest_package`]) whose
+///   manifest still carries the ac shape;
 /// - an empty directory;
 /// - an ac skeleton: only `Cargo.toml`, `Cargo.lock`, `.gitignore`,
 ///   `target/`, `.git/`, verified `src/`/`cases/` trees, and
@@ -124,7 +154,7 @@ pub fn ensure_adoptable(dir: &Path) -> Result<()> {
         return Ok(());
     }
     if is_contest_package(dir) {
-        return Ok(());
+        return check_ac_manifest(dir);
     }
     let entries = fs::read_dir(dir)
         .map_err(|e| io(dir, e))?
@@ -147,27 +177,8 @@ pub fn ensure_adoptable(dir: &Path) -> Result<()> {
             return Err(foreign_package(dir));
         }
     }
-    let manifest = dir.join("Cargo.toml");
-    if manifest.is_file() {
-        let text = fs::read_to_string(&manifest).map_err(|e| io(&manifest, e))?;
-        let doc = parse_manifest(&text).map_err(|_| foreign_package(dir))?;
-        // ac skeletons always carry `[package]`; `[workspace]` must
-        // not bind members — a real project or workspace has content
-        // ac must never absorb as a contest package.
-        if doc.get("package").is_none() {
-            return Err(foreign_package(dir));
-        }
-        let Some(workspace) = doc.get("workspace").and_then(Item::as_table_like) else {
-            return Err(foreign_package(dir));
-        };
-        for key in ["members", "default-members"] {
-            let occupied = workspace
-                .get(key)
-                .is_some_and(|item| item.as_array().is_none_or(|a| !a.is_empty()));
-            if occupied {
-                return Err(foreign_package(dir));
-            }
-        }
+    if dir.join("Cargo.toml").is_file() {
+        check_ac_manifest(dir)?;
     }
     Ok(())
 }

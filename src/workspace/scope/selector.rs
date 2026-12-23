@@ -58,10 +58,26 @@ pub(super) fn resolve(
         _ => {}
     }
 
-    // Contest package name → all of its problems. Names are unique
-    // directory entries, so at most one package can match.
-    if let Some((_, problems)) = contests.iter().find(|(c, _)| c.name == selector) {
-        return Ok(problems.clone());
+    // Contest package name → all of its problems. Package names are
+    // unique directory entries on case-sensitive volumes, but may
+    // differ only by case across packages on case-insensitive
+    // spelling — collect every case-fold match and refuse
+    // ambiguity rather than silently picking the first.
+    let contest_matches: Vec<&Vec<ProblemRef>> = contests
+        .iter()
+        .filter(|(c, _)| c.name.eq_ignore_ascii_case(selector))
+        .map(|(_, problems)| problems)
+        .collect();
+    match contest_matches.as_slice() {
+        [] => {}
+        [problems] => return Ok((*problems).clone()),
+        _ => {
+            let all: Vec<ProblemRef> = contest_matches
+                .iter()
+                .flat_map(|problems| problems.iter().cloned())
+                .collect();
+            return Err(ambiguous(selector, &all));
+        }
     }
 
     // Bare label.
@@ -100,8 +116,10 @@ fn resolve_source_selector(
     }
     let path = &trimmed[..trimmed.len() - 3];
     let parts: Vec<&str> = path.split('/').collect();
+    // The `src` path element folds case like the label and the
+    // `.rs` suffix — `Src/a.rs` names the same slot as `src/a.rs`.
     match parts.as_slice() {
-        ["src", label] => {
+        [head, label] if head.eq_ignore_ascii_case("src") => {
             let matches = label_matches(contests, label);
             match matches.as_slice() {
                 [] => Err(AppError::usage(format!(
@@ -112,7 +130,7 @@ fn resolve_source_selector(
                 _ => Err(ambiguous(selector, &matches)),
             }
         }
-        [contest, "src", label] => {
+        [contest, middle, label] if middle.eq_ignore_ascii_case("src") => {
             resolve_path_selector(contests, contest, label, selector).map(Some)
         }
         _ => Ok(None),
@@ -140,6 +158,22 @@ fn resolve_slash_selector(
     selector: &str,
 ) -> Result<Vec<ProblemRef>> {
     let (contest, label) = selector.split_once('/').unwrap_or((selector, ""));
+    // Package names match case-insensitively, but only a
+    // case-*variant* package (no exact-case `contest` directory)
+    // must not preempt the official `contest/task` key: before the
+    // fold, the path form failed outright and the key form decided.
+    // Preserve that priority — an exact-case package still resolves
+    // path-first.
+    if !contests.iter().any(|(c, _)| c.name == contest) {
+        let key_matches: Vec<ProblemRef> = contests
+            .iter()
+            .flat_map(|(_, problems)| problems.iter().cloned())
+            .filter(|p| p.key() == selector)
+            .collect();
+        if let [only] = key_matches.as_slice() {
+            return Ok(vec![only.clone()]);
+        }
+    }
     match resolve_path_selector(contests, contest, label, selector) {
         Ok(problems) => Ok(problems),
         Err(path_err) => {
@@ -157,8 +191,12 @@ fn resolve_slash_selector(
     }
 }
 
-/// `contest/label` resolution: the contest part must name a package
-/// inside the scope's universe.
+/// `contest/label` resolution: the contest part names a package
+/// inside the scope's universe, matched case-insensitively like
+/// the rest of the path. The label likewise folds case — and every
+/// case-fold match is collected: `cases/A` and `cases/a` coexisting
+/// in one package (possible on case-sensitive volumes) makes the
+/// selector ambiguous, never a first-match guess.
 fn resolve_path_selector(
     contests: &[(ContestProject, Vec<ProblemRef>)],
     contest: &str,
@@ -170,19 +208,35 @@ fn resolve_path_selector(
             "malformed problem selector `{selector}`; use `<contest>/<label>` or a task id"
         )));
     }
-    let Some((_, problems)) = contests.iter().find(|(c, _)| c.name == contest) else {
-        return Err(AppError::usage(format!(
-            "no contest package `{contest}` in this workspace"
-        )));
-    };
-    match problems
+    let packages: Vec<&Vec<ProblemRef>> = contests
         .iter()
-        .find(|p| p.label.eq_ignore_ascii_case(label))
-    {
-        Some(problem) => Ok(vec![problem.clone()]),
-        None => Err(AppError::usage(format!(
+        .filter(|(c, _)| c.name.eq_ignore_ascii_case(contest))
+        .map(|(_, problems)| problems)
+        .collect();
+    let [problems] = packages.as_slice() else {
+        return if packages.is_empty() {
+            Err(AppError::usage(format!(
+                "no contest package `{contest}` in this workspace"
+            )))
+        } else {
+            let all: Vec<ProblemRef> = packages
+                .iter()
+                .flat_map(|problems| problems.iter().cloned())
+                .collect();
+            Err(ambiguous(selector, &all))
+        };
+    };
+    let matches: Vec<ProblemRef> = problems
+        .iter()
+        .filter(|p| p.label.eq_ignore_ascii_case(label))
+        .cloned()
+        .collect();
+    match matches.as_slice() {
+        [] => Err(AppError::usage(format!(
             "no problem `{label}` in contest `{contest}`"
         ))),
+        [only] => Ok(vec![only.clone()]),
+        _ => Err(ambiguous(selector, &matches)),
     }
 }
 
