@@ -23,6 +23,7 @@ cd atcoder
 
 | 利用する版 | 作業ディレクトリで実行 |
 | --- | --- |
+| v2.1.1 | `mise use github:rebuildup/ac@2.1.1` |
 | v2.1.0 | `mise use github:rebuildup/ac@2.1.0` |
 
 `mise` を有効にしたシェルで `ac --version` を実行し、選んだ版を確認します。別のコマンドが起動する場合は `mise exec -- ac --version` で確認できます。
@@ -34,7 +35,7 @@ cd atcoder
 パッケージ名は [`atcoder-cli`](https://crates.io/crates/atcoder-cli)、実行ファイル名は `ac` です。crates.io の同名パッケージ `ac` は別のプロジェクトです。以下でバージョンを指定できます。
 
 ```sh
-cargo install atcoder-cli --version 2.1.0 --locked
+cargo install atcoder-cli --version 2.1.1 --locked
 ```
 
 ## 過去問を解く
@@ -129,6 +130,7 @@ ac submit abc350_a
 
 - **別の `ac` が起動する**　macOS では `/usr/sbin/ac`、Windows では PowerShell の別名と競合することがあります。`mise exec -- ac doctor` で実行ファイルの場所を確認してください。
 - **Cargo が見つからない**　`ac test` と同じシェルで `cargo --version` と `rustc --version` を確認します。mise 経由のときだけ失敗する場合は `mise exec -- cargo --version` と比較し、`RUSTUP_HOME` と `CARGO_HOME` の設定を確認してください。
+- **`mise exec` 経由で `ac test` が Cargo を起動できない**　ac を mise の project pin で入れ、Rust を rustup 等で別管理している場合、mise の `cargo` shim にバージョンが未設定で `cargo build failed` になることがあります（`ac doctor` が `cargo present but --version failed` を警告します）。プロジェクト内だけで直すには、そのディレクトリで `mise use rust@<version>` を実行して `mise.toml` に rust を追加するか、`~/.cargo/bin` を PATH の先頭に置いて ac のバイナリを直接実行してください。グローバルの mise/rustup 設定は変更不要です。
 - **サンプルを取得し直したい**　`ac get abc350_a` で問題データと公式サンプルを更新します。自作ケースには `sample_N.in` / `sample_N.out` 以外の名前を使ってください。
 
 各コマンドの引数は `ac --help` や `ac test --help` で確認できます。機械処理向けの出力には `--json` を付けます。
