@@ -281,8 +281,8 @@ fn alias_check_from_definition(definition: Option<&str>) -> Check {
         Some(def) => Check::warn(
             "ps-alias",
             format!(
-                "PowerShell alias `ac` = {def} shadows `ac`; fix: \
-                 `Remove-Item Alias:ac -Force` or invoke `ac.exe`"
+                "PowerShell alias `ac` = {def} shadows `ac.exe`; fix: \
+                 invoke `ac.exe`, or add the project-local mise hooks in README"
             ),
         ),
     }
@@ -423,8 +423,8 @@ mod tests {
         assert!(alias_check_from_definition(None).ok);
         let warn = alias_check_from_definition(Some("Add-Content"));
         assert!(!warn.ok && warn.warn);
-        assert!(warn.detail.contains("Remove-Item Alias:ac -Force"));
         assert!(warn.detail.contains("ac.exe"));
+        assert!(warn.detail.contains("mise hooks"));
     }
 
     #[cfg(unix)]
