@@ -23,6 +23,7 @@ cd atcoder
 
 | 利用する版 | 作業ディレクトリで実行 |
 | --- | --- |
+| v2.1.2 | `mise use github:rebuildup/ac@2.1.2` |
 | v2.1.1 | `mise use github:rebuildup/ac@2.1.1` |
 | v2.1.0 | `mise use github:rebuildup/ac@2.1.0` |
 
@@ -30,66 +31,29 @@ cd atcoder
 
 #### Windows PowerShell で裸の `ac` を使う
 
-Windows PowerShell 5.1 / PowerShell 7 では、`ac` が `Add-Content` の組み込み別名として存在し、エイリアスは実行ファイルより先に解決されます。そのため PATH に `ac.exe` があっても、裸の `ac` は `Add-Content` を起動して入力待ちになります。プロジェクトで mise を使う場合は、`mise.toml` に次の hooks を追加してください。プロジェクト内で `ac.exe` がプロジェクトの pin 版に解決される場合に限り、プロジェクト内にいる間だけ `ac` が `ac.exe` を指し、外に出ると自動で元の別名に戻ります。pin が未インストールの場合や、`ac.exe` が pin 版以外に解決される場合は何も変更しません。
+Windows PowerShell 5.1 / PowerShell 7 では、`ac` が `Add-Content` の組み込み別名として存在し、エイリアスは実行ファイルより先に解決されます。そのため PATH に `ac.exe` があっても、裸の `ac` は `Add-Content` を起動して入力待ちになります。プロジェクトで mise を使う場合は、`ac init --mise` 一つで `mise.toml` の pin と PowerShell hooks をまとめて用意できます。
 
-```toml
-[[hooks.enter]]
-shell = "pwsh"
-script = '''
-$acItem = Get-Alias -Name ac -Scope Global -ErrorAction SilentlyContinue
-$owner = Get-Variable -Name __AC_HOOK_OWNER -Scope Global -ValueOnly -ErrorAction SilentlyContinue
-if ($null -ne $acItem -and $acItem.Definition -eq 'Add-Content' -and
-    ($acItem.Options -band [System.Management.Automation.ScopedItemOptions]::Constant) -eq 0 -and
-    $null -eq $owner) {
-    $acExe = Get-Command ac.exe -ErrorAction SilentlyContinue
-    $dataDir = $env:MISE_DATA_DIR
-    if (-not $dataDir -and $env:LOCALAPPDATA) { $dataDir = Join-Path $env:LOCALAPPDATA 'mise' }
-    $shimPath = if ($dataDir) { Join-Path $dataDir 'shims\ac.exe' }
-    $__acEap = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try { $resolved = & mise which ac 2>$null | Select-Object -Last 1 } catch { $resolved = $null }
-    $ErrorActionPreference = $__acEap
-    if ($null -ne $acExe -and $null -ne $resolved -and "$resolved" -match 'ac\.exe$' -and
-        ($acExe.Source -eq $resolved -or $acExe.Source -eq $shimPath)) {
-        $prevDef = $acItem.Definition
-        $prevOpts = $acItem.Options
-        Set-Alias -Name ac -Value 'ac.exe' -Option $prevOpts -Force -Scope Global -ErrorAction SilentlyContinue
-        if ((Get-Alias -Name ac -Scope Global -ErrorAction SilentlyContinue).Definition -eq 'ac.exe') {
-            $global:__AC_HOOK_PREV_DEF = $prevDef
-            $global:__AC_HOOK_PREV_OPTS = $prevOpts
-            $global:__AC_HOOK_OWNER = $env:MISE_PROJECT_ROOT
-        }
-    }
-}
-'''
+ac がまだ入っていない場合は、次の一コマンドで mise 経由のインストールとプロジェクト設定を同時に行えます。
 
-[[hooks.leave]]
-shell = "pwsh"
-script = '''
-$owner = Get-Variable -Name __AC_HOOK_OWNER -Scope Global -ValueOnly -ErrorAction SilentlyContinue
-if ($owner -eq $env:MISE_PROJECT_ROOT) {
-    $cur = Get-Alias -Name ac -Scope Global -ErrorAction SilentlyContinue
-    $prevDef = Get-Variable -Name __AC_HOOK_PREV_DEF -Scope Global -ValueOnly -ErrorAction SilentlyContinue
-    $prevOpts = Get-Variable -Name __AC_HOOK_PREV_OPTS -Scope Global -ValueOnly -ErrorAction SilentlyContinue
-    if ($null -ne $cur -and $null -ne $prevDef -and
-        $cur.Definition -eq 'ac.exe' -and $cur.Options -eq $prevOpts) {
-        Set-Alias -Name ac -Value $prevDef -Option $prevOpts -Force -Scope Global
-    }
-    Remove-Variable -Name __AC_HOOK_OWNER, __AC_HOOK_PREV_DEF, __AC_HOOK_PREV_OPTS -Scope Global -Force -ErrorAction SilentlyContinue
-}
-'''
+```powershell
+mise exec github:rebuildup/ac@2.1.2 -- ac init --mise
 ```
 
-セットアップは次の順で行ってください。hooks は trust 済みの config で `cd` 後の最初のプロンプトでのみ動作し、pin が未インストールの間は enter が何もしないため、順序を誤ると `cd` し直すまで適用されません。
+すでに ac をインストール済みの場合は、プロジェクトディレクトリで次を実行します。
 
-1. プロジェクトで `mise use github:rebuildup/ac@2.1.1` を実行し、pin と `mise.toml` を作ります(ツールもインストールされます)。
-2. 上の hooks を `mise.toml` に追加します。
-3. `mise trust` と `mise install` を一度実行します。
-4. すでにプロジェクト内にいる場合は、一度外に出て `cd` で入り直してください。pin をあとからインストールした場合も同様に入り直します。
+```powershell
+mise exec -- ac init --mise
+```
+
+`ac init --mise` はそのディレクトリを ac ワークスペースとして初期化し(既にあればそのまま)、`mise.toml` に実行中の版の pin と PowerShell hooks を書き込みます。mise が PATH にあれば `mise trust` と pin 版の `mise install` まで自動で行います。成功すれば次のプロンプトから裸の `ac` が使えます。実行時にすでにプロジェクト内にいる場合は、一度外に出て `cd` で入り直してください。mise がない、または trust/install に失敗した場合は `mise trust` と `mise install` を手動で実行してから入り直してください。
+
+プロジェクト内で `ac.exe` がプロジェクトの pin 版に解決される場合に限り、プロジェクト内にいる間だけ `ac` が `ac.exe` を指し、外に出ると自動で元の別名に戻ります。pin が未インストールの場合や、`ac.exe` が pin 版以外に解決される場合は何も変更しません。`ac` の別名が `Add-Content` 以外の場合や、独自の別名を設定している場合も何も変更せず、プロジェクト内で自分で別名を変更した場合は退出時に上書きしません。
+
+`ac init --mise` は既存の `mise.toml` を壊しません。`[tools]` の pin を実行版に更新し、管理領域マーカー(`# >>> ac mise hooks` 〜 `# <<< ac mise hooks`)で囲まれた hooks を再生成します。マーカー外に ac 用の hooks が手書きされている場合は競合として中断するので、先に取り除いてください。pin を変えたい場合は `mise use github:rebuildup/ac@<版>` を使ってください。hooks はそのまま残ります。
+
+hooks の中身を確認したい場合は、生成された `mise.toml` の管理領域を見てください。ac を介さず hooks だけを診断する場合も、`ac doctor` の `ps-alias` 項目がプロジェクトの hooks 設定を検出して報告します。
 
 mise の有効化は profile への追加なしで始められます。現在のセッションで使うだけなら `(& mise activate pwsh) | Out-String | Invoke-Expression` を実行してください(Windows PowerShell 5.1 でも使えます。`mise activate powershell` ではこの hooks は動きません)。毎回有効にする場合は profile に同じ行を追加します。
-
-`ac` の別名が `Add-Content` 以外の場合や、独自の別名を設定している場合は何も変更しません。プロジェクト内で自分で別名を変更した場合も、退出時にそれを上書きしません。hooks を使わない場合は `ac.exe` または `mise exec -- ac` で実行できます。
 
 ### Cargo で導入する場合
 
@@ -189,7 +153,7 @@ ac submit abc350_a
 
 ## 困ったとき
 
-- **別の `ac` が起動する**　macOS では `/usr/sbin/ac`、Windows では PowerShell の `Add-Content` 別名と競合することがあります。Windows でプロジェクトに mise を使っている場合は、上記の hooks を `mise.toml` に追加するとプロジェクト内で裸の `ac` が使えます。`mise exec -- ac doctor` で実行ファイルの場所を確認することもできます。
+- **別の `ac` が起動する**　macOS では `/usr/sbin/ac`、Windows では PowerShell の `Add-Content` 別名と競合することがあります。Windows でプロジェクトに mise を使っている場合は、`ac init --mise` で pin と hooks を用意するとプロジェクト内で裸の `ac` が使えます。`mise exec -- ac doctor` で実行ファイルの場所を確認することもできます。
 - **Cargo が見つからない**　`ac test` と同じシェルで `cargo --version` と `rustc --version` を確認します。mise 経由のときだけ失敗する場合は `mise exec -- cargo --version` と比較し、`RUSTUP_HOME` と `CARGO_HOME` の設定を確認してください。
 - **`mise exec` 経由で `ac test` が Cargo を起動できない**　ac を mise の project pin で入れ、Rust を rustup 等で別管理している場合、mise の `cargo` shim にバージョンが未設定で `cargo build failed` になることがあります（`ac doctor` が `cargo present but --version failed` を警告します）。プロジェクト内だけで直すには、そのディレクトリで `mise use rust@<version>` を実行して `mise.toml` に rust を追加するか、`~/.cargo/bin` を PATH の先頭に置いて ac のバイナリを直接実行してください。グローバルの mise/rustup 設定は変更不要です。
 - **サンプルを取得し直したい**　`ac get abc350_a` で問題データと公式サンプルを更新します。自作ケースには `sample_N.in` / `sample_N.out` 以外の名前を使ってください。

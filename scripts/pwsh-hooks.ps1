@@ -1,12 +1,14 @@
 #requires -Version 7.0
-# Mechanical verification for the README "Windows PowerShell で裸の ac を使う"
-# mise enter/leave hooks. Runs on windows-latest under pwsh (PowerShell 7):
-# bootstraps an isolated mise, pins github:rebuildup/ac, then drives
+# Mechanical verification for `ac init --mise`: the mise.toml it
+# generates must pin ac and carry working PowerShell enter/leave
+# hooks. Runs on windows-latest under pwsh (PowerShell 7): builds the
+# candidate ac, bootstraps an isolated mise, then drives
 # `mise hook-env -s pwsh` exactly like an activated prompt would and
 # asserts alias swap/restore plus pin-resolution guards.
 param(
     [string]$MiseVersion = '2026.12.15',
     [string]$WorkRoot = "$env:RUNNER_TEMP\ac-hook-verify",
+    [string]$AcExe = '',
     [string]$AcVersion = '2.1.1',
     [string]$OtherVersion = '2.1.0',
     [string]$MissingVersion = '9.9.9'
@@ -21,6 +23,15 @@ function Invoke-NativeQuiet([string]$Exe, [string[]]$ArgList) {
     $ErrorActionPreference = 'Continue'
     try { & $Exe @ArgList 2>$null } finally { $ErrorActionPreference = $eap }
 }
+
+$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+if (-not $AcExe) { $AcExe = Join-Path $repoRoot 'target\debug\ac.exe' }
+if (-not (Test-Path $AcExe)) {
+    Push-Location $repoRoot
+    try { cargo build --quiet } finally { Pop-Location }
+}
+$binVersion = ((Invoke-NativeQuiet $AcExe @('--version')) | Out-String).Trim() -replace '^ac ', ''
+Check "candidate ac reports version ($binVersion)" ($binVersion -match '^\d+\.\d+\.\d+')
 
 # --- bootstrap mise (pinned release binary, isolated data dir) ---
 $miseBin = Join-Path $WorkRoot 'mise-bin'
@@ -48,65 +59,45 @@ $UpdateMiseEnv = {
 }
 function Ac-AliasDef { (Get-Alias -Name ac -Scope Global -ErrorAction SilentlyContinue).Definition }
 
-# keep in sync with the README snippet in README.md
-$hookToml = @'
-[[hooks.enter]]
-shell = "pwsh"
-script = '''
-$acItem = Get-Alias -Name ac -Scope Global -ErrorAction SilentlyContinue
-$owner = Get-Variable -Name __AC_HOOK_OWNER -Scope Global -ValueOnly -ErrorAction SilentlyContinue
-if ($null -ne $acItem -and $acItem.Definition -eq 'Add-Content' -and
-    ($acItem.Options -band [System.Management.Automation.ScopedItemOptions]::Constant) -eq 0 -and
-    $null -eq $owner) {
-    $acExe = Get-Command ac.exe -ErrorAction SilentlyContinue
-    $dataDir = $env:MISE_DATA_DIR
-    if (-not $dataDir -and $env:LOCALAPPDATA) { $dataDir = Join-Path $env:LOCALAPPDATA 'mise' }
-    $shimPath = if ($dataDir) { Join-Path $dataDir 'shims\ac.exe' }
-    $__acEap = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try { $resolved = & mise which ac 2>$null | Select-Object -Last 1 } catch { $resolved = $null }
-    $ErrorActionPreference = $__acEap
-    if ($null -ne $acExe -and $null -ne $resolved -and "$resolved" -match 'ac\.exe$' -and
-        ($acExe.Source -eq $resolved -or $acExe.Source -eq $shimPath)) {
-        $prevDef = $acItem.Definition
-        $prevOpts = $acItem.Options
-        Set-Alias -Name ac -Value 'ac.exe' -Option $prevOpts -Force -Scope Global -ErrorAction SilentlyContinue
-        if ((Get-Alias -Name ac -Scope Global -ErrorAction SilentlyContinue).Definition -eq 'ac.exe') {
-            $global:__AC_HOOK_PREV_DEF = $prevDef
-            $global:__AC_HOOK_PREV_OPTS = $prevOpts
-            $global:__AC_HOOK_OWNER = $env:MISE_PROJECT_ROOT
-        }
-    }
-}
-'''
-
-[[hooks.leave]]
-shell = "pwsh"
-script = '''
-$owner = Get-Variable -Name __AC_HOOK_OWNER -Scope Global -ValueOnly -ErrorAction SilentlyContinue
-if ($owner -eq $env:MISE_PROJECT_ROOT) {
-    $cur = Get-Alias -Name ac -Scope Global -ErrorAction SilentlyContinue
-    $prevDef = Get-Variable -Name __AC_HOOK_PREV_DEF -Scope Global -ValueOnly -ErrorAction SilentlyContinue
-    $prevOpts = Get-Variable -Name __AC_HOOK_PREV_OPTS -Scope Global -ValueOnly -ErrorAction SilentlyContinue
-    if ($null -ne $cur -and $null -ne $prevDef -and
-        $cur.Definition -eq 'ac.exe' -and $cur.Options -eq $prevOpts) {
-        Set-Alias -Name ac -Value $prevDef -Option $prevOpts -Force -Scope Global
-    }
-    Remove-Variable -Name __AC_HOOK_OWNER, __AC_HOOK_PREV_DEF, __AC_HOOK_PREV_OPTS -Scope Global -Force -ErrorAction SilentlyContinue
-}
-'''
-'@
-
-function New-Project($name, $version) {
+# New-Project runs the real `ac init --mise` to produce mise.toml,
+# asserts the generated contract, then re-pins to a published (or
+# deliberately missing) version by editing the pin line — the same
+# byte-level result `mise use` produces — so hook behavior is
+# verified against released ac builds regardless of the candidate's
+# own version.
+function New-Project($name, $pinVersion) {
     $dir = Join-Path $WorkRoot $name
     New-Item -ItemType Directory -Force $dir | Out-Null
-    $toml = "[tools]`n`"github:rebuildup/ac`" = `"$version`"`n`n" + $hookToml
-    Set-Content -LiteralPath (Join-Path $dir 'mise.toml') -Value $toml -Encoding utf8
+    Invoke-NativeQuiet $AcExe (@('init', '--mise', $dir)) | Out-Null
+    $tomlPath = Join-Path $dir 'mise.toml'
+    Check "$name : mise.toml generated" (Test-Path $tomlPath)
+    $toml = Get-Content -LiteralPath $tomlPath -Raw
+    Check "$name : generated pin is candidate version" ($toml -match [regex]::Escape("`"github:rebuildup/ac`" = `"$binVersion`""))
+    Check "$name : generated managed hook region" ($toml -match '>>> ac mise hooks' -and $toml -match '\[\[hooks\.enter\]\]' -and $toml -match '\[\[hooks\.leave\]\]')
+    $genPin = "`"github:rebuildup/ac`" = `"$binVersion`""
+    $newPin = "`"github:rebuildup/ac`" = `"$pinVersion`""
+    $toml = $toml.Replace($genPin, $newPin)
+    Set-Content -LiteralPath $tomlPath -Value $toml -Encoding utf8 -NoNewline
+    $toml = Get-Content -LiteralPath $tomlPath -Raw
+    Check "$name : requested pin written" ($toml -match [regex]::Escape($newPin))
+    Check "$name : managed hooks survive re-pin" ($toml -match '>>> ac mise hooks' -and $toml -match '\[\[hooks\.enter\]\]')
     return $dir
 }
 
 # --- positive: pinned + installed project ---
 $projA = New-Project 'proj-a' $AcVersion
+# `mise use` must preserve the managed hook region when it rewrites
+# the pin through its own TOML editor
+Push-Location $projA
+Invoke-MiseQuiet @('use', "github:rebuildup/ac@$OtherVersion") | Out-Null
+$tomlA = Get-Content -LiteralPath (Join-Path $projA 'mise.toml') -Raw
+Check 'proj-a : mise use rewrote pin' ($tomlA -match [regex]::Escape("`"github:rebuildup/ac`" = `"$OtherVersion`""))
+Check 'proj-a : mise use preserved managed hooks' ($tomlA -match '>>> ac mise hooks' -and $tomlA -match '\[\[hooks\.enter\]\]')
+Invoke-MiseQuiet @('use', "github:rebuildup/ac@$AcVersion") | Out-Null
+Pop-Location
+$tomlA = Get-Content -LiteralPath (Join-Path $projA 'mise.toml') -Raw
+Check 'proj-a : pin restored after mise use' ($tomlA -match [regex]::Escape("`"github:rebuildup/ac`" = `"$AcVersion`""))
+Check 'proj-a : hooks still present after restore' ($tomlA -match '>>> ac mise hooks')
 Push-Location $projA
 Invoke-MiseQuiet @('trust', 'mise.toml') | Out-Null
 Invoke-MiseQuiet @('install') | Out-Null
@@ -123,10 +114,7 @@ $doc = (Invoke-NativeQuiet 'ac' @('doctor') | Out-String)
 Check 'ac doctor emits ps-alias row' ($doc -match 'ps-alias')
 # the published pin still ships the old ps-alias warning; this branch's
 # doctor must report the project hooks instead
-$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$docNew = (Invoke-NativeQuiet 'cargo' @(
-    'run', '--quiet', '--manifest-path', (Join-Path $repoRoot 'Cargo.toml'), '--', 'doctor'
-) | Out-String)
+$docNew = (Invoke-NativeQuiet $AcExe @('doctor') | Out-String)
 Check 'new doctor ps-alias reports project hooks' ($docNew -match 'ps-alias' -and $docNew -match 'hooks are configured')
 
 # --- leave restores ---
