@@ -37,31 +37,36 @@ Windows PowerShell 5.1 / PowerShell 7 では、`ac` が `Add-Content` の組み�
 shell = "pwsh"
 script = '''
 $acItem = Get-Item -LiteralPath 'Alias:\ac' -ErrorAction SilentlyContinue
+$owner = Get-Variable -Name __AC_HOOK_OWNER -Scope Global -ValueOnly -ErrorAction SilentlyContinue
 if ($null -ne $acItem -and $acItem.Definition -eq 'Add-Content' -and
     ($acItem.Options -band [System.Management.Automation.ScopedItemOptions]::Constant) -eq 0 -and
     $null -ne (Get-Command ac.exe -ErrorAction SilentlyContinue) -and
-    $null -eq $global:__AC_HOOK_OWNER) {
+    $null -eq $owner) {
     $global:__AC_HOOK_PREV_DEF = $acItem.Definition
     $global:__AC_HOOK_PREV_OPTS = $acItem.Options
     $global:__AC_HOOK_OWNER = $env:MISE_PROJECT_ROOT
-    Set-Alias -Name ac -Value 'ac.exe' -Option ReadOnly,AllScope -Force -Scope Global
+    Set-Alias -Name ac -Value 'ac.exe' -Option $acItem.Options -Force -Scope Global
 }
 '''
 
 [[hooks.leave]]
 shell = "pwsh"
 script = '''
-if ($global:__AC_HOOK_OWNER -eq $env:MISE_PROJECT_ROOT) {
+$owner = Get-Variable -Name __AC_HOOK_OWNER -Scope Global -ValueOnly -ErrorAction SilentlyContinue
+if ($owner -eq $env:MISE_PROJECT_ROOT) {
     $cur = Get-Item -LiteralPath 'Alias:\ac' -ErrorAction SilentlyContinue
-    if ($null -ne $cur -and $cur.Definition -eq 'ac.exe') {
-        Set-Alias -Name ac -Value $global:__AC_HOOK_PREV_DEF -Option $global:__AC_HOOK_PREV_OPTS -Force -Scope Global
+    $prevDef = Get-Variable -Name __AC_HOOK_PREV_DEF -Scope Global -ValueOnly -ErrorAction SilentlyContinue
+    $prevOpts = Get-Variable -Name __AC_HOOK_PREV_OPTS -Scope Global -ValueOnly -ErrorAction SilentlyContinue
+    if ($null -ne $cur -and $null -ne $prevDef -and
+        $cur.Definition -eq 'ac.exe' -and $cur.Options -eq $prevOpts) {
+        Set-Alias -Name ac -Value $prevDef -Option $prevOpts -Force -Scope Global
     }
     Remove-Variable -Name __AC_HOOK_OWNER, __AC_HOOK_PREV_DEF, __AC_HOOK_PREV_OPTS -Scope Global -Force -ErrorAction SilentlyContinue
 }
 '''
 ```
 
-PowerShell では profile に `(& mise activate pwsh) | Out-String | Invoke-Expression` を追加して mise を有効にし（Windows PowerShell 5.1 でも使えます。`mise activate powershell` ではこの hooks は動きません）、`mise trust` と `mise install` を一度実行してください。hooks は trust 済みの config でのみ動作し、`cd` 後の最初のプロンプトで切り替わります。`ac` の別名が `Add-Content` 以外の場合や、独自の別名を設定している場合は何も変更しません。hooks を使わない場合は `ac.exe` または `mise exec -- ac` で実行できます。
+PowerShell では profile に `(& mise activate pwsh) | Out-String | Invoke-Expression` を追加して mise を有効にし（Windows PowerShell 5.1 でも使えます。`mise activate powershell` ではこの hooks は動きません）、`mise trust` と `mise install` を一度実行してください。hooks は trust 済みの config でのみ動作し、`cd` 後の最初のプロンプトで切り替わります。`ac` の別名が `Add-Content` 以外の場合や、独自の別名を設定している場合は何も変更しません。プロジェクト内で自分で別名を変更した場合も、退出時にそれを上書きしません。hooks を使わない場合は `ac.exe` または `mise exec -- ac` で実行できます。
 
 ### Cargo で導入する場合
 
