@@ -118,7 +118,9 @@ Check 'enter swaps alias to ac.exe' ((Ac-AliasDef) -eq 'ac.exe')
 $ver = (Invoke-NativeQuiet 'ac' @('--version') | Out-String).Trim()
 Check "bare ac resolves project pin ($ver)" ($ver -eq "ac $AcVersion")
 $doc = (Invoke-NativeQuiet 'ac' @('doctor') | Out-String)
-Check 'ac doctor runs' ($LASTEXITCODE -eq 0)
+# proj-a is not an ac workspace, so doctor may exit non-zero; what
+# matters is that it emits the ps-alias row at all
+Check 'ac doctor emits ps-alias row' ($doc -match 'ps-alias')
 # the published pin still ships the old ps-alias warning; this branch's
 # doctor must report the project hooks instead
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
