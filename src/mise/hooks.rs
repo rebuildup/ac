@@ -2,7 +2,7 @@
 //!
 //! These are the single machine-verified source of truth for the
 //! project-local bare-`ac` integration; README and CI consume the
-//! generated `mise.toml`, never a hand-copied variant.
+//! generated `mise.local.toml`, never a hand-copied variant.
 //!
 //! Locals are `__acHook*`-prefixed: hooks run in the user's session
 //! scope, so generic names like `$acExe` could collide with (and be

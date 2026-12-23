@@ -1,10 +1,12 @@
 #requires -Version 7.0
-# Mechanical verification for `ac init --mise`: the mise.toml it
-# generates must pin ac and carry working PowerShell enter/leave
-# hooks. Runs on windows-latest under pwsh (PowerShell 7): builds the
-# candidate ac, bootstraps an isolated mise, then drives
-# `mise hook-env -s pwsh` exactly like an activated prompt would and
-# asserts alias swap/restore plus pin-resolution guards.
+# Mechanical verification for `ac init --mise`: it must write the
+# ac pin into mise.toml and the managed PowerShell enter/leave hooks
+# into mise.local.toml, and a standard `mise trust` + `mise install`
+# must then deliver a working bare `ac`. Runs on windows-latest under
+# pwsh (PowerShell 7): builds the candidate ac, bootstraps an isolated
+# mise, then drives `mise hook-env -s pwsh` exactly like an activated
+# prompt would and asserts alias swap/restore plus pin-resolution
+# guards.
 param(
     [string]$MiseVersion = '2026.12.15',
     [string]$WorkRoot = "$env:RUNNER_TEMP\ac-hook-verify",
@@ -61,47 +63,54 @@ $UpdateMiseEnv = {
 }
 function Ac-AliasDef { (Get-Alias -Name ac -Scope Global -ErrorAction SilentlyContinue).Definition }
 
-# New-Project runs the real `ac init --mise` to produce mise.toml,
-# asserts the generated contract, then re-pins to a published (or
-# deliberately missing) version by editing the pin line — the same
-# byte-level result `mise use` produces — so hook behavior is
-# verified against released ac builds regardless of the candidate's
-# own version.
+# New-Project runs the real `ac init --mise` to produce mise.toml +
+# mise.local.toml, asserts the generated contract, then re-pins to a
+# published (or deliberately missing) version by editing the pin line
+# in mise.toml — the same byte-level result `mise use` produces — so
+# hook behavior is verified against released ac builds regardless of
+# the candidate's own version.
 function New-Project($name, $pinVersion) {
     $dir = Join-Path $WorkRoot $name
     New-Item -ItemType Directory -Force $dir | Out-Null
     Invoke-NativeQuiet $AcBin (@('init', '--mise', $dir)) | Out-Null
     $tomlPath = Join-Path $dir 'mise.toml'
+    $localPath = Join-Path $dir 'mise.local.toml'
     Check "$name : mise.toml generated" (Test-Path $tomlPath)
+    Check "$name : mise.local.toml generated" (Test-Path $localPath)
     $toml = Get-Content -LiteralPath $tomlPath -Raw
     Check "$name : generated pin is candidate version" ($toml -match [regex]::Escape("`"github:rebuildup/ac`" = `"$binVersion`""))
-    Check "$name : generated managed hook region" ($toml -match '>>> ac mise hooks' -and $toml -match '\[\[hooks\.enter\]\]' -and $toml -match '\[\[hooks\.leave\]\]')
+    Check "$name : mise.toml carries no hook region" ($toml -notmatch '>>> ac mise hooks' -and $toml -notmatch '\[\[hooks\.enter\]\]')
+    $local = Get-Content -LiteralPath $localPath -Raw
+    Check "$name : generated managed hook region" ($local -match '>>> ac mise hooks' -and $local -match '\[\[hooks\.enter\]\]' -and $local -match '\[\[hooks\.leave\]\]')
     $genPin = "`"github:rebuildup/ac`" = `"$binVersion`""
     $newPin = "`"github:rebuildup/ac`" = `"$pinVersion`""
     $toml = $toml.Replace($genPin, $newPin)
     Set-Content -LiteralPath $tomlPath -Value $toml -Encoding utf8 -NoNewline
     $toml = Get-Content -LiteralPath $tomlPath -Raw
     Check "$name : requested pin written" ($toml -match [regex]::Escape($newPin))
-    Check "$name : managed hooks survive re-pin" ($toml -match '>>> ac mise hooks' -and $toml -match '\[\[hooks\.enter\]\]')
+    $local = Get-Content -LiteralPath $localPath -Raw
+    Check "$name : managed hooks survive re-pin" ($local -match '>>> ac mise hooks' -and $local -match '\[\[hooks\.enter\]\]')
     return $dir
 }
 
 # --- positive: pinned + installed project ---
 $projA = New-Project 'proj-a' $AcVersion
-# `mise use` must preserve the managed hook region when it rewrites
-# the pin through its own TOML editor
+# `mise use` must keep working on the pin in mise.toml while the
+# managed hooks stay untouched in mise.local.toml
 Push-Location $projA
 Invoke-MiseQuiet @('use', "github:rebuildup/ac@$OtherVersion") | Out-Null
 $tomlA = Get-Content -LiteralPath (Join-Path $projA 'mise.toml') -Raw
 Check 'proj-a : mise use rewrote pin' ($tomlA -match [regex]::Escape("`"github:rebuildup/ac`" = `"$OtherVersion`""))
-Check 'proj-a : mise use preserved managed hooks' ($tomlA -match '>>> ac mise hooks' -and $tomlA -match '\[\[hooks\.enter\]\]')
+$localA = Get-Content -LiteralPath (Join-Path $projA 'mise.local.toml') -Raw
+Check 'proj-a : mise use left local hooks alone' ($localA -match '>>> ac mise hooks' -and $localA -match '\[\[hooks\.enter\]\]')
 Invoke-MiseQuiet @('use', "github:rebuildup/ac@$AcVersion") | Out-Null
 Pop-Location
 $tomlA = Get-Content -LiteralPath (Join-Path $projA 'mise.toml') -Raw
 Check 'proj-a : pin restored after mise use' ($tomlA -match [regex]::Escape("`"github:rebuildup/ac`" = `"$AcVersion`""))
-Check 'proj-a : hooks still present after restore' ($tomlA -match '>>> ac mise hooks')
+$localA = Get-Content -LiteralPath (Join-Path $projA 'mise.local.toml') -Raw
+Check 'proj-a : hooks still present after restore' ($localA -match '>>> ac mise hooks')
 Push-Location $projA
-Invoke-MiseQuiet @('trust', 'mise.toml') | Out-Null
+Invoke-MiseQuiet @('trust') | Out-Null
 Invoke-MiseQuiet @('install') | Out-Null
 Pop-Location
 
@@ -148,7 +157,7 @@ if (-not $realAc) { Push-Location $projA; $realAc = (Invoke-MiseQuiet @('which',
 Copy-Item -LiteralPath $realAc (Join-Path $fakeBin 'ac.exe') -Force
 $env:PATH = "$fakeBin;$env:PATH"
 Set-Location $projB
-Invoke-MiseQuiet @('trust', 'mise.toml') | Out-Null
+Invoke-MiseQuiet @('trust') | Out-Null
 . $UpdateMiseEnv
 Check 'uninstalled pin + foreign ac.exe: alias untouched' ((Ac-AliasDef) -eq 'Add-Content')
 $owner = Get-Variable -Name __AC_HOOK_OWNER -Scope Global -ValueOnly -ErrorAction SilentlyContinue
@@ -160,7 +169,7 @@ $env:PATH = ($env:PATH -split ';' | Where-Object { $_ -ne $fakeBin }) -join ';'
 # --- pin precedence: project pin wins over foreign ac.exe on PATH ---
 $projC = New-Project 'proj-c' $OtherVersion
 Push-Location $projC
-Invoke-MiseQuiet @('trust', 'mise.toml') | Out-Null
+Invoke-MiseQuiet @('trust') | Out-Null
 Invoke-MiseQuiet @('install') | Out-Null
 Pop-Location
 $env:PATH = "$fakeBin;$env:PATH"
