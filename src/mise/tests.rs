@@ -131,11 +131,7 @@ fn ensure_refuses_symlink() {
 #[test]
 fn utf8_bom_is_preserved_and_does_not_hide_content() {
     let dir = tmpdir();
-    fs::write(
-        dir.join("mise.toml"),
-        "\u{feff}[tools]\nnode = \"22\"\n",
-    )
-    .unwrap();
+    fs::write(dir.join("mise.toml"), "\u{feff}[tools]\nnode = \"22\"\n").unwrap();
     ensure_file(&dir).unwrap();
     let content = fs::read_to_string(dir.join("mise.toml")).unwrap();
     assert!(content.starts_with('\u{feff}'));
