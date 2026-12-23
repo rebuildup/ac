@@ -30,22 +30,36 @@ cd atcoder
 
 #### Windows PowerShell で裸の `ac` を使う
 
-Windows PowerShell 5.1 / PowerShell 7 では、`ac` が `Add-Content` の組み込み別名として存在し、エイリアスは実行ファイルより先に解決されます。そのため PATH に `ac.exe` があっても、裸の `ac` は `Add-Content` を起動して入力待ちになります。プロジェクトで mise を使う場合は、`mise use` が作った `mise.toml` に次の hooks を追加してください。プロジェクト内にいる間だけ `ac` が `ac.exe` を指し、外に出ると自動で元の別名に戻ります。
+Windows PowerShell 5.1 / PowerShell 7 では、`ac` が `Add-Content` の組み込み別名として存在し、エイリアスは実行ファイルより先に解決されます。そのため PATH に `ac.exe` があっても、裸の `ac` は `Add-Content` を起動して入力待ちになります。プロジェクトで mise を使う場合は、`mise.toml` に次の hooks を追加してください。プロジェクト内で `ac.exe` がプロジェクトの pin 版に解決される場合に限り、プロジェクト内にいる間だけ `ac` が `ac.exe` を指し、外に出ると自動で元の別名に戻ります。pin が未インストールの場合や、`ac.exe` が pin 版以外に解決される場合は何も変更しません。
 
 ```toml
 [[hooks.enter]]
 shell = "pwsh"
 script = '''
-$acItem = Get-Item -LiteralPath 'Alias:\ac' -ErrorAction SilentlyContinue
+$acItem = Get-Alias -Name ac -Scope Global -ErrorAction SilentlyContinue
 $owner = Get-Variable -Name __AC_HOOK_OWNER -Scope Global -ValueOnly -ErrorAction SilentlyContinue
 if ($null -ne $acItem -and $acItem.Definition -eq 'Add-Content' -and
     ($acItem.Options -band [System.Management.Automation.ScopedItemOptions]::Constant) -eq 0 -and
-    $null -ne (Get-Command ac.exe -ErrorAction SilentlyContinue) -and
     $null -eq $owner) {
-    $global:__AC_HOOK_PREV_DEF = $acItem.Definition
-    $global:__AC_HOOK_PREV_OPTS = $acItem.Options
-    $global:__AC_HOOK_OWNER = $env:MISE_PROJECT_ROOT
-    Set-Alias -Name ac -Value 'ac.exe' -Option $acItem.Options -Force -Scope Global
+    $acExe = Get-Command ac.exe -ErrorAction SilentlyContinue
+    $dataDir = $env:MISE_DATA_DIR
+    if (-not $dataDir -and $env:LOCALAPPDATA) { $dataDir = Join-Path $env:LOCALAPPDATA 'mise' }
+    $shimPath = if ($dataDir) { Join-Path $dataDir 'shims\ac.exe' }
+    $__acEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { $resolved = & mise which ac 2>$null | Select-Object -Last 1 } catch { $resolved = $null }
+    $ErrorActionPreference = $__acEap
+    if ($null -ne $acExe -and $null -ne $resolved -and "$resolved" -match 'ac\.exe$' -and
+        ($acExe.Source -eq $resolved -or $acExe.Source -eq $shimPath)) {
+        $prevDef = $acItem.Definition
+        $prevOpts = $acItem.Options
+        Set-Alias -Name ac -Value 'ac.exe' -Option $prevOpts -Force -Scope Global -ErrorAction SilentlyContinue
+        if ((Get-Alias -Name ac -Scope Global -ErrorAction SilentlyContinue).Definition -eq 'ac.exe') {
+            $global:__AC_HOOK_PREV_DEF = $prevDef
+            $global:__AC_HOOK_PREV_OPTS = $prevOpts
+            $global:__AC_HOOK_OWNER = $env:MISE_PROJECT_ROOT
+        }
+    }
 }
 '''
 
@@ -54,7 +68,7 @@ shell = "pwsh"
 script = '''
 $owner = Get-Variable -Name __AC_HOOK_OWNER -Scope Global -ValueOnly -ErrorAction SilentlyContinue
 if ($owner -eq $env:MISE_PROJECT_ROOT) {
-    $cur = Get-Item -LiteralPath 'Alias:\ac' -ErrorAction SilentlyContinue
+    $cur = Get-Alias -Name ac -Scope Global -ErrorAction SilentlyContinue
     $prevDef = Get-Variable -Name __AC_HOOK_PREV_DEF -Scope Global -ValueOnly -ErrorAction SilentlyContinue
     $prevOpts = Get-Variable -Name __AC_HOOK_PREV_OPTS -Scope Global -ValueOnly -ErrorAction SilentlyContinue
     if ($null -ne $cur -and $null -ne $prevDef -and
@@ -66,7 +80,16 @@ if ($owner -eq $env:MISE_PROJECT_ROOT) {
 '''
 ```
 
-PowerShell では profile に `(& mise activate pwsh) | Out-String | Invoke-Expression` を追加して mise を有効にし（Windows PowerShell 5.1 でも使えます。`mise activate powershell` ではこの hooks は動きません）、`mise trust` と `mise install` を一度実行してください。hooks は trust 済みの config でのみ動作し、`cd` 後の最初のプロンプトで切り替わります。`ac` の別名が `Add-Content` 以外の場合や、独自の別名を設定している場合は何も変更しません。プロジェクト内で自分で別名を変更した場合も、退出時にそれを上書きしません。hooks を使わない場合は `ac.exe` または `mise exec -- ac` で実行できます。
+セットアップは次の順で行ってください。hooks は trust 済みの config で `cd` 後の最初のプロンプトでのみ動作し、pin が未インストールの間は enter が何もしないため、順序を誤ると `cd` し直すまで適用されません。
+
+1. プロジェクトで `mise use github:rebuildup/ac@2.1.1` を実行し、pin と `mise.toml` を作ります(ツールもインストールされます)。
+2. 上の hooks を `mise.toml` に追加します。
+3. `mise trust` と `mise install` を一度実行します。
+4. すでにプロジェクト内にいる場合は、一度外に出て `cd` で入り直してください。pin をあとからインストールした場合も同様に入り直します。
+
+mise の有効化は profile への追加なしで始められます。現在のセッションで使うだけなら `(& mise activate pwsh) | Out-String | Invoke-Expression` を実行してください(Windows PowerShell 5.1 でも使えます。`mise activate powershell` ではこの hooks は動きません)。毎回有効にする場合は profile に同じ行を追加します。
+
+`ac` の別名が `Add-Content` 以外の場合や、独自の別名を設定している場合は何も変更しません。プロジェクト内で自分で別名を変更した場合も、退出時にそれを上書きしません。hooks を使わない場合は `ac.exe` または `mise exec -- ac` で実行できます。
 
 ### Cargo で導入する場合
 

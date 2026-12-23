@@ -491,10 +491,12 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
   profile を改変せず、利用者が取れる安全な解消案を具体的に案内する。
   プロジェクト内での裸 `ac` の正規経路は、利用者が project-local
   `mise.toml` に追加する mise enter/leave hook(`shell = "pwsh"` +
-  `script`)であり、プロジェクト内でのみ `ac` を `ac.exe` に切替え、
-  退出時に元の alias を復元する(README「Windows PowerShell で裸の
-  `ac` を使う」)。`ac.exe` 明示・`mise exec -- ac` は hook を
-  使わない場合の代替経路である。
+  `script`)であり、`ac.exe` が `mise which ac` の解決先(プロジェクト
+  pin)を指す場合に限りプロジェクト内でのみ `ac` を `ac.exe` に
+  切替え、退出時に元の alias を復元する(README「Windows PowerShell
+  で裸の `ac` を使う」)。pin 未インストール時は enter が no-op と
+  なり、利用者は `mise install` 後に `cd` し直す。`ac.exe` 明示・
+  `mise exec -- ac` は hook を使わない場合の代替経路である。
 - ブラウザ起動は OS 標準機構(`open` / `cmd start` / PowerShell
   `Start-Process`)の薄いラッパに限定し、失敗時は URL 表示に留める。
   `#`・`&` を含む fragment/query が Windows で壊れないことを
