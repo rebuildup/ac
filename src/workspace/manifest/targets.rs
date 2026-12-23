@@ -93,9 +93,16 @@ pub(super) fn parse_manifest(text: &str) -> Result<DocumentMut> {
 }
 
 /// `[[bin]]` entries with both `name` and `path` string values.
-/// A `bin` key of any other shape — a plain table, a string, or a
-/// `[[bin]]` missing either field — is malformed: silently dropping
-/// it would hide a target collision, so it fails closed.
+///
+/// Contract: every `[[bin]]` in a contest manifest must carry an
+/// explicit string `path`. Cargo accepts a name-only `[[bin]]` and
+/// infers the source path (`src/bin/<name>.rs`, `src/main.rs`), but
+/// ac does not reproduce that inference — silently skipping the
+/// entry could hide a target collision, and guessing the inferred
+/// path could misclassify it. Such manifests fail closed; restore
+/// an explicit `path` (ac always writes one). A `bin` key of any
+/// other shape — a plain table, a string — is malformed for the
+/// same reason.
 pub(super) fn bin_entries(doc: &DocumentMut) -> Result<Vec<BinEntry>> {
     let Some(item) = doc.get("bin") else {
         return Ok(Vec::new());
@@ -123,7 +130,7 @@ pub(super) fn bin_entries(doc: &DocumentMut) -> Result<Vec<BinEntry>> {
 
 fn malformed_bin(table: &Table) -> AppError {
     AppError::usage(format!(
-        "`[[bin]]` target `{}` in contest manifest lacks a string `name` or `path`",
+        "`[[bin]]` target `{}` in contest manifest lacks a string `name` or `path`; every bin target needs an explicit `path`",
         table
             .get("name")
             .and_then(Item::as_str)

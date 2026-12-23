@@ -2,6 +2,7 @@ use super::targets::BinEntry;
 use super::*;
 
 mod adopted_names;
+mod contract;
 
 #[test]
 fn package_name_sanitizes_contest_ids() {
