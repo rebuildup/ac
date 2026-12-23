@@ -107,6 +107,15 @@ Pop-Location
 
 Set-Location $projA
 . $UpdateMiseEnv
+$trustShow = (Invoke-MiseQuiet @('trust', '--show') | Out-String).Trim()
+Write-Host "DEBUG trust --show: $trustShow"
+$hookEnvOut = ''
+$eapDbg = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+try { $hookEnvOut = (& $MiseExe hook-env -s pwsh 2>$null | Out-String) } finally { $ErrorActionPreference = $eapDbg }
+Write-Host "DEBUG hook-env has enter hook: $($hookEnvOut -match 'AC_HOOK')"
+Write-Host "DEBUG ac.exe command: $((Get-Command ac.exe -ErrorAction SilentlyContinue).Source)"
+Write-Host "DEBUG mise which ac: $(Invoke-MiseQuiet @('which', 'ac'))"
 Check 'enter swaps alias to ac.exe' ((Ac-AliasDef) -eq 'ac.exe')
 $ver = (Invoke-NativeQuiet 'ac' @('--version') | Out-String).Trim()
 Check "bare ac resolves project pin ($ver)" ($ver -eq "ac $AcVersion")
