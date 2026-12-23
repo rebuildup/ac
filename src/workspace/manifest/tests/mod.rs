@@ -1,4 +1,7 @@
+use super::targets::BinEntry;
 use super::*;
+
+mod adopted_names;
 
 #[test]
 fn package_name_sanitizes_contest_ids() {

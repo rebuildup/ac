@@ -141,7 +141,7 @@ ac submit abc350_a
 
 v2.0.0 の `<label>/main.rs` + `<label>/cases/` + `<label>/problem.json` 形式の contest package も拒否されます。**package を削除すると解答と自作ケースを失うため、先にコピーをバックアップしてください。** そのうえで次のどちらかで移行できます。
 
-**手動で移行する場合** — package 内で各問題 `<label>` について:
+**手動で移行する場合** — package 内で各問題 `<label>` について。各移動の前に、宛先(`src/`・`cases/<label>/`)が既存ファイルやシンボリックリンク/junction で上書きされないこと、パスが package の外を指さないことを確認してください。
 
 1. `<label>/main.rs` を `src/<label>.rs` へ移動する
 2. `<label>/cases/` の中身を `cases/<label>/` へ移動する
@@ -151,14 +151,14 @@ v2.0.0 の `<label>/main.rs` + `<label>/cases/` + `<label>/problem.json` 形式�
 
 package 内の移動だけなので、`Cargo.toml` の依存や手動で追加した `[[bin]]`、`cases/<label>/` の自作ケース、ac root の `.ac/` 状態(結果・ロック)はそのまま保全されます。
 
-**作り直す場合** — 退避先は **ac root(`.ac/` のあるディレクトリ)の外** にしてください。collection 内で別名に変えて残すと旧レイアウトとして検出され続け、`ac join` が拒否されます。退避の前に、移動先に同名ディレクトリがないこと、`src/`・`cases/` の宛先がシンボリックリンクや junction でないことを確認してください。
+**作り直す場合** — 旧 package が collection 内に残っている限り `ac join` は旧レイアウトとして拒否し続けるため、package ディレクトリ全体を **コピーではなく ac root(`.ac/` のあるディレクトリ)の外へ移動**してください。collection 内で別名に変えて残しても検出され続けます。移動の前に、移動先に同名ディレクトリがないこと、移動先パスの途中にシンボリックリンクや junction がないことを確認してください。
 
-1. package 全体(`Cargo.toml`・`src/`・`cases/`・`.gitignore`)を ac root の外へコピーする
+1. package ディレクトリ全体(`Cargo.toml`・`src/`・`cases/`・`.gitignore` と問題ディレクトリの中身すべて)を ac root の外へ移動する
 2. `ac join <contest>` で新しい package を生成する
 3. 解答ファイルを `src/<label>.rs` に戻す
 4. 自作ケースは `cases/<label>/` に `sample_N.in` / `sample_N.out` 以外の名前で置き直す
 5. 手動で追加した `[[bin]]` があれば、新しい `Cargo.toml` に同じ `name`/`path` で登録し直す
-6. `cargo build` と `ac test <label>` で動作を確認してから、退避した旧 package を削除する
+6. `cargo build` と `ac test <label>` で動作を確認する。退避した旧 package はバックアップとして残るので、不要と自分で判断したときだけ削除する
 
 旧版の `ac-*` ライブラリ18件は保守を終了し、v2 では使用していません。新しいプロジェクトの依存先には追加しないでください。[旧版のソース](https://github.com/rebuildup/ac/tree/legacy-v0-5) と [対象パッケージ一覧](https://github.com/rebuildup/ac-legacy-retirement/blob/main/RETIREMENT.md) を参照できます。
 

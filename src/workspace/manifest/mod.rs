@@ -32,14 +32,15 @@ use crate::state::atomic_write;
 use super::{CONTEST_GITIGNORE, ContestProject, is_symlink};
 
 mod adoptable;
-pub use adoptable::ensure_adoptable;
+mod targets;
 
-/// One `[[bin]]` table's `name`/`path` pair.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct BinEntry {
-    name: String,
-    path: String,
-}
+use targets::{
+    BinPathClass, bin_entries, check_bin_name, check_unique_target_names, classify_bin_path,
+    parse_manifest, target_components,
+};
+
+pub use adoptable::ensure_adoptable;
+pub use targets::resolve_bin;
 
 /// A bin registration planned for one problem label.
 #[derive(Clone, Debug)]
@@ -146,126 +147,6 @@ fn check_autobin_collision(dir: &Path, label: &str) -> Result<()> {
     Ok(())
 }
 
-/// How a manifest `path` relates to the canonical target
-/// `src/<label>.rs`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BinPathClass {
-    /// Exactly `src/<label>.rs` under the platform's own `Path`
-    /// semantics — the file Cargo will actually build.
-    Target,
-    /// Differs from the target only by ASCII case: the same file on
-    /// case-insensitive filesystems, a collision worth refusing.
-    CaseVariant,
-    /// Anything else: absolute/root/prefix paths, `..` components,
-    /// trailing whitespace, or a genuinely different file. Never
-    /// folded into the target — `src\a.rs` is a different file on
-    /// Unix and the same file on Windows, exactly as Cargo resolves
-    /// it.
-    Foreign,
-}
-
-/// The component list a `[[bin]]` `path` must equal to name the
-/// problem's source file.
-fn target_components(label: &str) -> [String; 2] {
-    ["src".to_owned(), format!("{label}.rs")]
-}
-
-/// Classifies `path` against `want` using `std::path::Components` —
-/// the same interpretation Cargo applies. `.` components are the
-/// same file everywhere and fold away; absolute paths, prefixes,
-/// roots, and `..` never match; every other spelling must equal the
-/// target component-for-component.
-fn classify_bin_path(path: &str, want: &[String]) -> BinPathClass {
-    let p = Path::new(path);
-    if p.is_absolute() {
-        return BinPathClass::Foreign;
-    }
-    let mut comps = Vec::with_capacity(want.len());
-    for component in p.components() {
-        match component {
-            std::path::Component::Normal(part) => {
-                comps.push(part.to_string_lossy().into_owned());
-            }
-            std::path::Component::CurDir => {}
-            _ => return BinPathClass::Foreign,
-        }
-    }
-    if comps.len() != want.len() {
-        return BinPathClass::Foreign;
-    }
-    if comps.iter().zip(want).all(|(a, b)| a == b) {
-        BinPathClass::Target
-    } else if comps
-        .iter()
-        .zip(want)
-        .all(|(a, b)| a.eq_ignore_ascii_case(b))
-    {
-        BinPathClass::CaseVariant
-    } else {
-        BinPathClass::Foreign
-    }
-}
-
-/// Parses manifest text as TOML. Invalid TOML is an error — ac
-/// never edits a manifest it cannot fully understand.
-pub(super) fn parse_manifest(text: &str) -> Result<DocumentMut> {
-    text.parse::<DocumentMut>()
-        .map_err(|e| AppError::usage(format!("contest manifest is not valid TOML: {e}")))
-}
-
-/// `[[bin]]` entries with both `name` and `path` string values.
-/// A `bin` key of any other shape — a plain table, a string, or a
-/// `[[bin]]` missing either field — is malformed: silently dropping
-/// it would hide a target collision, so it fails closed.
-fn bin_entries(doc: &DocumentMut) -> Result<Vec<BinEntry>> {
-    let Some(item) = doc.get("bin") else {
-        return Ok(Vec::new());
-    };
-    let aot = item.as_array_of_tables().ok_or_else(|| {
-        AppError::usage("`bin` in contest manifest is not a [[bin]] array".to_owned())
-    })?;
-    aot.iter()
-        .map(|table| {
-            let name = table
-                .get("name")
-                .and_then(Item::as_str)
-                .ok_or_else(|| malformed_bin(table))?;
-            let path = table
-                .get("path")
-                .and_then(Item::as_str)
-                .ok_or_else(|| malformed_bin(table))?;
-            Ok(BinEntry {
-                name: name.to_owned(),
-                path: path.to_owned(),
-            })
-        })
-        .collect()
-}
-
-fn malformed_bin(table: &Table) -> AppError {
-    AppError::usage(format!(
-        "`[[bin]]` target `{}` in contest manifest lacks a string `name` or `path`",
-        table
-            .get("name")
-            .and_then(Item::as_str)
-            .unwrap_or("<unnamed>")
-    ))
-}
-
-/// Cargo target names accept ASCII alphanumerics plus `-`/`_`.
-fn check_bin_name(name: &str) -> Result<()> {
-    if name.is_empty()
-        || !name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    {
-        return Err(AppError::usage(format!(
-            "`{name}` is not a valid Cargo target name"
-        )));
-    }
-    Ok(())
-}
-
 /// Plans bin registration for every `label`: existing path mappings
 /// are reused (user-renamed bins keep working), missing ones are
 /// planned as `name = label, path = "src/<label>.rs"`.
@@ -336,6 +217,15 @@ fn plan_bins(doc: &DocumentMut, labels: &[&str]) -> Result<Vec<BinPlan>> {
             }),
         }
     }
+    // Names already in the manifest — above all adopted targets'
+    // real names — must not collide with each other or with the
+    // names about to be registered.
+    let planned: Vec<&str> = plans
+        .iter()
+        .filter(|p| !p.registered)
+        .map(|p| p.name.as_str())
+        .collect();
+    check_unique_target_names(&bins, &planned)?;
     Ok(plans)
 }
 
@@ -358,47 +248,6 @@ fn append_bins(doc: &mut DocumentMut, plans: &[BinPlan]) -> Result<()> {
         aot.push(table);
     }
     Ok(())
-}
-
-/// Fail-closed bin resolution for execution: exactly one `[[bin]]`
-/// target must map `src/<label>.rs`.
-///
-/// # Errors
-///
-/// Missing/unreadable/invalid manifest, no matching target
-/// (re-run `ac join` to register), or ambiguous duplicate targets.
-pub fn resolve_bin(dir: &Path, label: &str) -> Result<String> {
-    let manifest = dir.join("Cargo.toml");
-    if is_symlink(&manifest) {
-        return Err(AppError::usage(format!(
-            "`{}` is a symlink/junction; refusing to read through it",
-            manifest.display()
-        )));
-    }
-    let text = fs::read_to_string(&manifest).map_err(|e| {
-        io(
-            &manifest,
-            std::io::Error::new(e.kind(), format!("cannot read contest manifest: {e}")),
-        )
-    })?;
-    let doc = parse_manifest(&text)?;
-    let want = target_components(label);
-    let matches: Vec<String> = bin_entries(&doc)?
-        .into_iter()
-        .filter(|b| classify_bin_path(&b.path, &want) == BinPathClass::Target)
-        .map(|b| b.name)
-        .collect();
-    match matches.as_slice() {
-        [name] => Ok(name.clone()),
-        [] => Err(AppError::usage(format!(
-            "no [[bin]] target for `src/{label}.rs` in {}; run `ac join` for this problem to register it",
-            manifest.display()
-        ))),
-        _ => Err(AppError::usage(format!(
-            "contest manifest has {} [[bin]] targets for `src/{label}.rs`; keep exactly one",
-            matches.len()
-        ))),
-    }
 }
 
 /// Loads `dir/Cargo.toml`, distinguishing *absent* (`Ok(None)`)
