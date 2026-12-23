@@ -52,10 +52,16 @@ pub fn ensure(dir: &Path) -> Result<MiseOutcome> {
 fn ensure_file(dir: &Path) -> Result<MiseOutcome> {
     let path = dir.join("mise.toml");
     let created = !path.exists();
-    let content = match fs::read_to_string(&path) {
+    let raw = match fs::read_to_string(&path) {
         Ok(content) => content,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(err) => return Err(error::io(&path, err)),
+    };
+    // UTF-8 BOM (common from Windows editors) is not `char::is_whitespace`,
+    // so it would hide the first line's table header from every check below.
+    let (content, bom) = match raw.strip_prefix('\u{feff}') {
+        Some(stripped) => (stripped, true),
+        None => (raw.as_str(), false),
     };
     if path
         .symlink_metadata()
@@ -66,12 +72,17 @@ fn ensure_file(dir: &Path) -> Result<MiseOutcome> {
             path.display()
         )));
     }
-    let merged = merge(&content)?;
-    if merged != content {
+    let merged = merge(content)?;
+    let out = if bom {
+        format!("\u{feff}{merged}")
+    } else {
+        merged
+    };
+    if out != raw {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| error::io(parent, e))?;
         }
-        fs::write(&path, merged).map_err(|e| error::io(&path, e))?;
+        fs::write(&path, out).map_err(|e| error::io(&path, e))?;
     }
     Ok(MiseOutcome {
         path,

@@ -129,6 +129,39 @@ fn ensure_refuses_symlink() {
 }
 
 #[test]
+fn utf8_bom_is_preserved_and_does_not_hide_content() {
+    let dir = tmpdir();
+    fs::write(
+        dir.join("mise.toml"),
+        "\u{feff}[tools]\nnode = \"22\"\n",
+    )
+    .unwrap();
+    ensure_file(&dir).unwrap();
+    let content = fs::read_to_string(dir.join("mise.toml")).unwrap();
+    assert!(content.starts_with('\u{feff}'));
+    assert!(content.contains("node = \"22\""));
+    assert!(content.contains(&format!("\"github:rebuildup/ac\" = \"{VERSION}\"")));
+    // Idempotent with BOM present.
+    ensure_file(&dir).unwrap();
+    let again = fs::read_to_string(dir.join("mise.toml")).unwrap();
+    assert_eq!(content, again);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn utf8_bom_does_not_hide_unmarked_ac_hooks() {
+    let dir = tmpdir();
+    fs::write(
+        dir.join("mise.toml"),
+        "\u{feff}[[hooks.enter]]\nshell = \"pwsh\"\nscript = 'Set-Alias ac ac.exe; $global:__AC_HOOK_OWNER = 1'\n",
+    )
+    .unwrap();
+    let err = ensure_file(&dir).unwrap_err();
+    assert!(err.to_string().contains("unmarked ac"));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn ensure_preserves_existing_mise_toml_content() {
     let dir = tmpdir();
     fs::write(
