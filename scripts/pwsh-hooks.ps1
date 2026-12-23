@@ -24,15 +24,12 @@ function Invoke-NativeQuiet([string]$Exe, [string[]]$ArgList) {
 
 # --- bootstrap mise (pinned release binary, isolated data dir) ---
 $miseBin = Join-Path $WorkRoot 'mise-bin'
-New-Item -ItemType Directory -Force $WorkRoot | Out-Null
 $miseExe = Join-Path $miseBin 'mise.exe'
-if (-not (Test-Path $miseExe)) {
-    $miseExe = Join-Path $miseBin 'mise'
-}
+New-Item -ItemType Directory -Force $WorkRoot, $miseBin | Out-Null
 if (-not (Test-Path $miseExe)) {
     $asset = "https://github.com/jdx/mise/releases/download/v$MiseVersion/mise-v$MiseVersion-windows-x64.exe"
     Invoke-WebRequest -Uri $asset -OutFile "$WorkRoot\mise-download.exe"
-    Move-Item "$WorkRoot\mise-download.exe" $miseExe
+    Move-Item -Force "$WorkRoot\mise-download.exe" $miseExe
 }
 $MiseExe = $miseExe
 $env:PATH = "$miseBin;$env:PATH"
