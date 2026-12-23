@@ -28,7 +28,40 @@ cd atcoder
 
 `mise` を有効にしたシェルで `ac --version` を実行し、選んだ版を確認します。別のコマンドが起動する場合は `mise exec -- ac --version` で確認できます。
 
-**Windows PowerShell 5.1 / PowerShell 7** では `ac` が `Add-Content` の別名になっていることがあります。以下の例では `ac` を `ac.exe` に読み替えてください。シェルの設定変更は不要です。
+#### Windows PowerShell で裸の `ac` を使う
+
+Windows PowerShell 5.1 / PowerShell 7 では、`ac` が `Add-Content` の組み込み別名として存在し、エイリアスは実行ファイルより先に解決されます。そのため PATH に `ac.exe` があっても、裸の `ac` は `Add-Content` を起動して入力待ちになります。プロジェクトで mise を使う場合は、`mise use` が作った `mise.toml` に次の hooks を追加してください。プロジェクト内にいる間だけ `ac` が `ac.exe` を指し、外に出ると自動で元の別名に戻ります。
+
+```toml
+[[hooks.enter]]
+shell = "pwsh"
+script = '''
+$acItem = Get-Item -LiteralPath 'Alias:\ac' -ErrorAction SilentlyContinue
+if ($null -ne $acItem -and $acItem.Definition -eq 'Add-Content' -and
+    ($acItem.Options -band [System.Management.Automation.ScopedItemOptions]::Constant) -eq 0 -and
+    $null -ne (Get-Command ac.exe -ErrorAction SilentlyContinue) -and
+    $null -eq $global:__AC_HOOK_OWNER) {
+    $global:__AC_HOOK_PREV_DEF = $acItem.Definition
+    $global:__AC_HOOK_PREV_OPTS = $acItem.Options
+    $global:__AC_HOOK_OWNER = $env:MISE_PROJECT_ROOT
+    Set-Alias -Name ac -Value 'ac.exe' -Option ReadOnly,AllScope -Force -Scope Global
+}
+'''
+
+[[hooks.leave]]
+shell = "pwsh"
+script = '''
+if ($global:__AC_HOOK_OWNER -eq $env:MISE_PROJECT_ROOT) {
+    $cur = Get-Item -LiteralPath 'Alias:\ac' -ErrorAction SilentlyContinue
+    if ($null -ne $cur -and $cur.Definition -eq 'ac.exe') {
+        Set-Alias -Name ac -Value $global:__AC_HOOK_PREV_DEF -Option $global:__AC_HOOK_PREV_OPTS -Force -Scope Global
+    }
+    Remove-Variable -Name __AC_HOOK_OWNER, __AC_HOOK_PREV_DEF, __AC_HOOK_PREV_OPTS -Scope Global -Force -ErrorAction SilentlyContinue
+}
+'''
+```
+
+PowerShell では profile に `(& mise activate pwsh) | Out-String | Invoke-Expression` を追加して mise を有効にし（Windows PowerShell 5.1 でも使えます。`mise activate powershell` ではこの hooks は動きません）、`mise trust` と `mise install` を一度実行してください。hooks は trust 済みの config でのみ動作し、`cd` 後の最初のプロンプトで切り替わります。`ac` の別名が `Add-Content` 以外の場合や、独自の別名を設定している場合は何も変更しません。hooks を使わない場合は `ac.exe` または `mise exec -- ac` で実行できます。
 
 ### Cargo で導入する場合
 
@@ -128,7 +161,7 @@ ac submit abc350_a
 
 ## 困ったとき
 
-- **別の `ac` が起動する**　macOS では `/usr/sbin/ac`、Windows では PowerShell の別名と競合することがあります。`mise exec -- ac doctor` で実行ファイルの場所を確認してください。
+- **別の `ac` が起動する**　macOS では `/usr/sbin/ac`、Windows では PowerShell の `Add-Content` 別名と競合することがあります。Windows でプロジェクトに mise を使っている場合は、上記の hooks を `mise.toml` に追加するとプロジェクト内で裸の `ac` が使えます。`mise exec -- ac doctor` で実行ファイルの場所を確認することもできます。
 - **Cargo が見つからない**　`ac test` と同じシェルで `cargo --version` と `rustc --version` を確認します。mise 経由のときだけ失敗する場合は `mise exec -- cargo --version` と比較し、`RUSTUP_HOME` と `CARGO_HOME` の設定を確認してください。
 - **`mise exec` 経由で `ac test` が Cargo を起動できない**　ac を mise の project pin で入れ、Rust を rustup 等で別管理している場合、mise の `cargo` shim にバージョンが未設定で `cargo build failed` になることがあります（`ac doctor` が `cargo present but --version failed` を警告します）。プロジェクト内だけで直すには、そのディレクトリで `mise use rust@<version>` を実行して `mise.toml` に rust を追加するか、`~/.cargo/bin` を PATH の先頭に置いて ac のバイナリを直接実行してください。グローバルの mise/rustup 設定は変更不要です。
 - **サンプルを取得し直したい**　`ac get abc350_a` で問題データと公式サンプルを更新します。自作ケースには `sample_N.in` / `sample_N.out` 以外の名前を使ってください。
