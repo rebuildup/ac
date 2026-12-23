@@ -16,9 +16,7 @@ use super::{PROBE_TIMEOUT, output_bounded};
 /// it to a check row, factoring in project-local mise hooks.
 #[cfg(windows)]
 pub(super) fn check() -> Check {
-    let hooks = std::env::current_dir()
-        .map(|cwd| ac_hooks_in_project(&cwd))
-        .unwrap_or(false);
+    let hooks = std::env::current_dir().is_ok_and(|cwd| ac_hooks_in_project(&cwd));
     let output = output_bounded(
         std::process::Command::new("powershell").args([
             "-NoProfile",
