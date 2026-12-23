@@ -4,7 +4,7 @@
 # binary remains `ac`. The bare `ac` crate name is owned by an
 # unrelated third party and is not ours to claim.
 name = "atcoder-cli"
-version = "2.1.0"
+version = "2.1.1"
 edition = "2024"
 rust-version = "1.85.0"
 license = "MIT OR Apache-2.0"
