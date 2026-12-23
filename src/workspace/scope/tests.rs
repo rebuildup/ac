@@ -369,6 +369,41 @@ fn source_path_selectors_fold_src_and_package_name() {
 }
 
 #[test]
+fn key_selector_keeps_priority_over_case_variant_package() {
+    let (_dir, root) = root_with(&[]);
+    // Package dir `ABC350` folds to contest `abc350`, but no
+    // exact-case `abc350` package exists. The official `contest/task`
+    // key must keep the priority it had before case-folding: the
+    // `contest/label` path form must not preempt it.
+    let dir = root.root.join("ABC350");
+    fs::create_dir_all(&dir).expect("mkdir package");
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname=\"x\"\nversion=\"0.1.0\"\nedition=\"2021\"\n\n[workspace]\n",
+    )
+    .expect("write manifest");
+    write_problem(&dir.join("cases/a"), "abc350", "abc350_a", "a");
+    // A second problem whose *label* equals the would-be key's
+    // task part: path-form matching would wrongly select it.
+    write_problem(
+        &dir.join("cases/abc350_a"),
+        "abc350",
+        "abc350_b",
+        "abc350_a",
+    );
+    let scope = resolve_scope(&root, &root.root).expect("scope");
+    let p = select_problems(&scope, Some("abc350/abc350_a")).expect("key");
+    assert_eq!(p[0].task(), "abc350_a");
+    assert_eq!(p[0].label, "a");
+    // Selectors that are not official keys still resolve through
+    // the case-folded path form.
+    let p = select_problems(&scope, Some("abc350/a")).expect("path");
+    assert_eq!(p[0].task(), "abc350_a");
+    let p = select_problems(&scope, Some("ABC350/abc350_a")).expect("exact dir");
+    assert_eq!(p[0].task(), "abc350_b");
+}
+
+#[test]
 fn case_folded_label_twins_are_ambiguous_not_first_match() {
     let (_dir, root) = root_with(&[]);
     package(

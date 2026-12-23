@@ -262,9 +262,21 @@ fn join_surfaces_case_dir_read_failure_in_preflight() {
     let case_dir = contest_dir.join("cases/a");
     fs::create_dir_all(&case_dir).expect("mkdir a");
     fs::set_permissions(&case_dir, fs::Permissions::from_mode(0o000)).expect("chmod");
+    // Privileged runtimes (root, some containers) read mode-000
+    // directories anyway — the failure cannot be injected there.
+    if fs::read_dir(&case_dir).is_ok() {
+        fs::set_permissions(&case_dir, fs::Permissions::from_mode(0o755)).expect("chmod back");
+        return;
+    }
     let result = commit_joins(&project, pending_problem("abc351", "abc351_a", "a"));
     fs::set_permissions(&case_dir, fs::Permissions::from_mode(0o755)).expect("chmod back");
-    result.expect_err("unreadable case dir must fail preflight");
+    let err = result.expect_err("unreadable case dir must fail preflight");
+    // Phase 1 must stop before Phase 2 writes anything:
+    // `ensure_package` creates `.gitignore`, so its absence proves
+    // the join never reached the write stage — and the error names
+    // the unreadable `cases/a` slot, not a later write failure.
+    assert!(err.to_string().contains("cases"), "{err}");
+    assert!(!contest_dir.join(".gitignore").exists());
     assert!(!contest_dir.join("src/a.rs").exists());
     assert!(!case_dir.join("problem.json").exists());
 }

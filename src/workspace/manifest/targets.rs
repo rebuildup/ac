@@ -188,23 +188,28 @@ pub(super) fn bin_targets(dir: &Path, doc: &DocumentMut) -> Result<Vec<BinTarget
 /// Cargo's implicit source path for a name-only `[[bin]]`: exactly
 /// one of the candidate files must exist.
 fn infer_bin_path(dir: &Path, package: Option<&str>, name: &str) -> Result<String> {
-    // Cargo target names are `[A-Za-z0-9_-]`; anything else cannot
-    // safely name an inferred file, so fail closed.
-    check_bin_name(name)?;
-    let mut candidates = vec![
-        format!("src/bin/{name}.rs"),
-        format!("src/bin/{name}/main.rs"),
-    ];
-    if package == Some(name) {
-        candidates.push("src/main.rs".to_owned());
+    check_inferable_name(name)?;
+    let mut found: Vec<String> = Vec::new();
+    let flat = format!("src/bin/{name}.rs");
+    if dir.join(&flat).is_file() {
+        found.push(flat);
     }
-    let found: Vec<&str> = candidates
-        .iter()
-        .map(String::as_str)
-        .filter(|c| dir.join(c).is_file())
-        .collect();
+    // Cargo does not infer through a *linked* `src/bin/<name>`
+    // directory — `symlink_metadata` reports the link itself, not
+    // the target, so only a real directory counts here.
+    let nested_dir = dir.join("src/bin").join(name);
+    let nested_dir_real = fs::symlink_metadata(&nested_dir).is_ok_and(|m| m.is_dir());
+    if nested_dir_real {
+        let nested = format!("src/bin/{name}/main.rs");
+        if dir.join(&nested).is_file() {
+            found.push(nested);
+        }
+    }
+    if package == Some(name) && dir.join("src/main.rs").is_file() {
+        found.push("src/main.rs".to_owned());
+    }
     match found.as_slice() {
-        [one] => Ok((*one).to_owned()),
+        [one] => Ok(one.clone()),
         [] => Err(AppError::usage(format!(
             "`[[bin]]` `{name}` has no `path` and Cargo cannot infer one (no `src/bin/{name}.rs` or `src/bin/{name}/main.rs`{}); add an explicit `path`",
             if package == Some(name) {
@@ -222,6 +227,21 @@ fn infer_bin_path(dir: &Path, package: Option<&str>, name: &str) -> Result<Strin
                 .join(", ")
         ))),
     }
+}
+
+/// A name-only `[[bin]]` name must stay a single safe path
+/// component. Cargo accepts names the *label* rules reject (e.g.
+/// `helper.dot`), so this is deliberately looser than
+/// [`check_bin_name`] — but `/`, `\\`, `.`, `..`, or an empty name
+/// could escape `src/bin/` or alias another slot, which Cargo
+/// itself would reject; fail closed instead of guessing.
+fn check_inferable_name(name: &str) -> Result<()> {
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
+        return Err(AppError::usage(format!(
+            "`[[bin]]` target name `{name}` cannot name an inferred Cargo source path; add an explicit `path`"
+        )));
+    }
+    Ok(())
 }
 
 /// Cargo target names accept ASCII alphanumerics plus `-`/`_`.
