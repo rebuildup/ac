@@ -185,7 +185,8 @@ await checkPage(
     }
 );
 
-// 2. Submissions page: user-colorizer (public, no login).
+// 2. Submissions page: user-colorizer. /submissions redirects to
+// login when logged out; recorded as NOT_RUN like the submit probes.
 await checkPage(
     'submissions',
     'https://atcoder.jp/contests/abc350/submissions',
@@ -193,6 +194,7 @@ await checkPage(
         coloredUsers: {
             expr: `document.querySelectorAll('a.user-red, a.user-orange, a.user-yellow, a.user-blue, a.user-cyan, a.user-green, a.user-brown, a.user-gray, a.user-unrated, img[src*="crown"]').length`,
             timeout: 90000,
+            optional: true,
         },
     }
 );
