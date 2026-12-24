@@ -22,6 +22,10 @@ function makeHarness(fetchImpl) {
     const calls = { executeScript: [], fetch: [] };
     let listener = null;
     const tabUrls = new Map();
+    // documentId -> live pathname the injected func observes. Lets a
+    // test simulate the target document's real URL independently of
+    // the sender.url captured at send time.
+    const pagePaths = new Map();
     const sandbox = {
         console,
         fetch: (...args) => {
@@ -82,6 +86,23 @@ function makeHarness(fetchImpl) {
             scripting: {
                 executeScript: async (opts) => {
                     calls.executeScript.push(opts);
+                    if (opts.func) {
+                        // Run the serialized func against a fake
+                        // window so its live-document scope check is
+                        // exercised for real.
+                        const docId = opts.target.documentIds
+                            ? opts.target.documentIds[0]
+                            : '';
+                        const pathname = pagePaths.get(docId) || '/';
+                        const win = { location: { pathname } };
+                        const factory = new Function(
+                            'window',
+                            'console',
+                            `return (${opts.func.toString()})`
+                        );
+                        const fn = factory(win, console);
+                        return [{ result: fn(...(opts.args || [])) }];
+                    }
                     return [{ result: null }];
                 },
             },
@@ -101,13 +122,20 @@ function makeHarness(fetchImpl) {
             if (keepOpen !== true) resolve(undefined);
         });
     }
-    return { calls, tabUrls, send, listener };
+    return { calls, tabUrls, pagePaths, send, listener };
 }
 
 const ATC_SENDER = {
     tab: { id: 7 },
     frameId: 0,
+    documentId: 'doc-contest',
     url: 'https://atcoder.jp/contests/abc350/tasks',
+};
+const PROFILE_SENDER = {
+    tab: { id: 8 },
+    frameId: 0,
+    documentId: 'doc-profile',
+    url: 'https://atcoder.jp/users/tourist?graph=rating',
 };
 const OK_FETCH = async () => ({
     ok: true,
@@ -200,39 +228,80 @@ test('atc-fetch rejects oversized bodies', async () => {
 
 test('atc-main-module rejects unknown ids and bad senders', async () => {
     const h = makeHarness(OK_FETCH);
-    h.tabUrls.set(7, 'https://atcoder.jp/contests/abc350/tasks');
+    h.pagePaths.set('doc-contest', '/contests/abc350/tasks');
+    h.pagePaths.set('doc-profile', '/users/tourist');
     for (const id of ['evil', 'perf-graph/../x', 'atc-fetch', '']) {
         await h.send({ type: 'atc-main-module', id, enabled: true }, ATC_SENDER);
     }
-    await h.send(
-        { type: 'atc-main-module', id: 'perf-graph', enabled: true },
-        { tab: { id: 7 }, frameId: 0, url: 'https://example.com/' }
-    );
+    const badSenders = [
+        // Non-AtCoder origin.
+        { ...ATC_SENDER, url: 'https://example.com/' },
+        // Sub-frame sender.
+        { ...ATC_SENDER, frameId: 1 },
+        // Missing documentId: cannot pin the injection target.
+        { tab: { id: 7 }, frameId: 0, url: ATC_SENDER.url },
+        // Module scope mismatch: perf-graph must not run on /contests/.
+        { ...ATC_SENDER, url: 'https://atcoder.jp/contests/abc350/tasks' },
+    ];
+    for (const sender of badSenders) {
+        await h.send(
+            { type: 'atc-main-module', id: 'perf-graph', enabled: true },
+            sender
+        );
+        await h.send(
+            { type: 'atc-main-module', id: 'standings-analysis', enabled: true },
+            { ...PROFILE_SENDER }
+        );
+    }
+    await new Promise((r) => setImmediate(r));
     assert.equal(h.calls.executeScript.length, 0);
 });
 
-test('atc-main-module injects only into atcoder.jp top frame', async () => {
+test('atc-main-module injects pinned to the sender documentId', async () => {
     const h = makeHarness(OK_FETCH);
-    h.tabUrls.set(7, 'https://atcoder.jp/users/tourist?graph=rating');
+    h.pagePaths.set('doc-profile', '/users/tourist');
     await h.send(
         { type: 'atc-main-module', id: 'perf-graph', enabled: true, mode: 'x' },
-        ATC_SENDER
+        PROFILE_SENDER
     );
     await new Promise((r) => setImmediate(r));
     assert.equal(h.calls.executeScript.length, 2);
     for (const call of h.calls.executeScript) {
-        assert.equal(call.target.tabId, 7);
-        assert.deepEqual(Array.from(call.target.frameIds), [0]);
+        assert.deepEqual(Array.from(call.target.documentIds), ['doc-profile']);
+        assert.equal(call.target.tabId, undefined);
         assert.equal(call.world, 'MAIN');
     }
-    assert.deepEqual(Array.from(h.calls.executeScript[1].files), ['main/perf-graph.js']);
+    assert.deepEqual(Array.from(h.calls.executeScript[1].files), [
+        'main/perf-graph.js',
+    ]);
+    // The scope prefixes are pushed into the page for the live check.
+    assert.deepEqual(Array.from(h.calls.executeScript[0].args[2]), ['/users/']);
+});
 
-    // Non-AtCoder tab: no injection at all.
-    h.tabUrls.set(9, 'https://example.com/');
+test('atc-main-module skips file injection when live doc URL leaves scope', async () => {
+    const h = makeHarness(OK_FETCH);
+    // Sender claims a profile URL, but the pinned document's real
+    // location is a contest page (same-document navigation race).
+    h.pagePaths.set('doc-profile', '/contests/abc350/tasks');
     await h.send(
         { type: 'atc-main-module', id: 'perf-graph', enabled: true },
-        { tab: { id: 9 }, frameId: 0, url: 'https://atcoder.jp/' }
+        PROFILE_SENDER
     );
     await new Promise((r) => setImmediate(r));
-    assert.equal(h.calls.executeScript.length, 2);
+    // Only the configure func ran (and refused); no module file.
+    assert.equal(h.calls.executeScript.length, 1);
+    assert.ok(h.calls.executeScript[0].func);
+});
+
+test('atc-main-module disabled config still reaches an in-scope document', async () => {
+    const h = makeHarness(OK_FETCH);
+    h.pagePaths.set('doc-contest', '/contests/abc350/tasks');
+    await h.send(
+        { type: 'atc-main-module', id: 'standings-analysis', enabled: false },
+        ATC_SENDER
+    );
+    await new Promise((r) => setImmediate(r));
+    assert.equal(h.calls.executeScript.length, 1);
+    assert.ok(h.calls.executeScript[0].func);
+    assert.equal(h.calls.executeScript[0].args[1].enabled, false);
 });

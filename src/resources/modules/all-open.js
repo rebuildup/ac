@@ -1,7 +1,8 @@
 // all-open — clean-room reimplementation of the behavior of
-// Greasy Fork #387471 "atcoder_all_open" (hotman). The upstream
-// script declares no license on Greasy Fork and is all-rights-
-// reserved, so this file was written independently against the
+// Greasy Fork #387471 "atcoder_all_open" v1.0.9 (hotman; license
+// field verified empty via the Greasy Fork API on 2026-12-24).
+// The upstream script declares no license on Greasy Fork and is
+// all-rights-reserved, so this file was written independently against the
 // documented behavior; no upstream source code is included.
 //
 // Adds a 全ての問題 tab next to the 問題 tab on contest pages.
@@ -13,7 +14,13 @@
 //    those window.open calls, so this port opens the tasks directly
 //    inside the click handler (one user activation) and disables the
 //    link afterwards to prevent repeat bursts.
-//  - upstream inserted the tab with jQuery-free DOM already; kept.
+//  - upstream read "the first .table-striped table"; this port scores
+//    every table by links matching this contest's /tasks/ prefix so a
+//    wrong table can never win.
+//  - implementation below was written against the observed user-
+//    visible behavior only (tab label/position, 20-task cap, void
+//    href); identifiers, control flow and DOM construction differ
+//    from the upstream source.
 
 'use strict';
 
