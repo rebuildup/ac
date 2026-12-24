@@ -35,7 +35,7 @@ fn project_detail_checks(project: &WorkspaceRoot) -> Vec<Check> {
             None => Check::warn("bridge", "no bridge.json yet".to_owned()),
         },
         extension_check(project),
-        ac_dir_check(project),
+        atc_dir_check(project),
     ];
     if load_session(project).is_some() {
         checks.push(atcoder_check(project));
@@ -75,7 +75,7 @@ fn contest_checks(project: &WorkspaceRoot) -> Check {
     }
 }
 
-/// `.ac/config.json` sanity: `load_config` silently falls back to
+/// `.atc/config.json` sanity: `load_config` silently falls back to
 /// defaults on malformed JSON and unknown enum-ish values, so a
 /// hand-edited typo (e.g. `build_profile: "releas"` silently building
 /// `dev`) would otherwise go unnoticed.
@@ -126,11 +126,11 @@ fn config_check(project: &WorkspaceRoot) -> Check {
 }
 
 fn extension_check(project: &WorkspaceRoot) -> Check {
-    let manifest = project.ac_dir().join("browser-extension/manifest.json");
+    let manifest = project.atc_dir().join("browser-extension/manifest.json");
     if manifest.is_file() {
         Check::ok(
             "extension",
-            "exported under .ac/browser-extension".to_owned(),
+            "exported under .atc/browser-extension".to_owned(),
         )
     } else {
         Check::warn(
@@ -140,12 +140,12 @@ fn extension_check(project: &WorkspaceRoot) -> Check {
     }
 }
 
-fn ac_dir_check(project: &WorkspaceRoot) -> Check {
-    let probe = project.ac_dir().join(".write-probe");
+fn atc_dir_check(project: &WorkspaceRoot) -> Check {
+    let probe = project.atc_dir().join(".write-probe");
     if let Err(e) = project.check_state_path(&probe) {
         return Check::fail(
             "state-dir",
-            format!("{} unsafe: {e}", project.ac_dir().display()),
+            format!("{} unsafe: {e}", project.atc_dir().display()),
         );
     }
     match std::fs::write(&probe, b"") {
@@ -153,12 +153,12 @@ fn ac_dir_check(project: &WorkspaceRoot) -> Check {
             let _ = std::fs::remove_file(&probe);
             Check::ok(
                 "state-dir",
-                format!("{} writable", project.ac_dir().display()),
+                format!("{} writable", project.atc_dir().display()),
             )
         }
         Err(e) => Check::fail(
             "state-dir",
-            format!("{} not writable: {e}", project.ac_dir().display()),
+            format!("{} not writable: {e}", project.atc_dir().display()),
         ),
     }
 }

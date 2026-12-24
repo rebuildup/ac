@@ -28,11 +28,11 @@ pub(crate) use order::compare_case_inputs;
 pub use problem::{ProblemInfo, ProblemRef, canonical_problem_url};
 pub use scope::{Scope, ScopeKind, find_root, require_root, scope_here};
 
-/// `.ac/.gitignore` content: runtime state that must never be
+/// `.atc/.gitignore` content: runtime state that must never be
 /// tracked. Written by [`init_project`] and re-applied by runtime
 /// code when missing so roots created before an entry was added
 /// still keep new runtime files untracked (#768).
-pub(crate) const ACI_GITIGNORE: &str =
+pub(crate) const ATC_GITIGNORE: &str =
     "credentials/\nbridge.json\nactivities/\nresults/\ncache/\nworkspace.lock\nsubmit/\n";
 
 /// Contest-package `.gitignore` content: only Cargo build output.
@@ -44,7 +44,7 @@ const MAX_LABEL_LEN: usize = 32;
 /// Result of [`init_project`].
 #[derive(Debug)]
 pub struct InitOutcome {
-    /// Ac root that was initialized.
+    /// Atc root that was initialized.
     pub root: PathBuf,
     /// `true` when files were created; `false` when already present
     /// and left untouched.
@@ -405,11 +405,11 @@ pub fn normalize_label(raw: &str) -> Result<String> {
     Ok(out)
 }
 
-/// `atc init [dir]`: creates `.ac/` auxiliary state at `dir`. No
+/// `atc init [dir]`: creates `.atc/` auxiliary state at `dir`. No
 /// `Cargo.toml`, `src/`, or `cases/` is generated — contest packages
 /// are created by `atc join` (design doc §5.5).
 ///
-/// Fails when an ancestor of `dir` already owns `.ac/` (the directory
+/// Fails when an ancestor of `dir` already owns `.atc/` (the directory
 /// is inside an existing atc workspace). Initializing the same
 /// directory twice is idempotent.
 ///
@@ -418,14 +418,14 @@ pub fn normalize_label(raw: &str) -> Result<String> {
 /// Existing ancestor workspace, or I/O failures.
 pub fn init_project(dir: &Path) -> Result<InitOutcome> {
     let root = dir.to_path_buf();
-    if root.join(crate::state::AC_DIR_NAME).exists() {
+    if root.join(crate::state::ATC_DIR_NAME).exists() {
         return Ok(InitOutcome {
             root,
             created: false,
         });
     }
     for ancestor in root.ancestors().skip(1) {
-        if ancestor.join(crate::state::AC_DIR_NAME).is_dir() {
+        if ancestor.join(crate::state::ATC_DIR_NAME).is_dir() {
             return Err(AppError::usage(format!(
                 "{} is inside an existing atc workspace at {}; run `atc init` at the collection root instead",
                 root.display(),
@@ -434,15 +434,15 @@ pub fn init_project(dir: &Path) -> Result<InitOutcome> {
         }
     }
     fs::create_dir_all(&root).map_err(|e| io(&root, e))?;
-    let ac_dir = root.join(crate::state::AC_DIR_NAME);
-    // `.ac` (or an ancestor component below `root`) must not be a
+    let atc_dir = root.join(crate::state::ATC_DIR_NAME);
+    // `.atc` (or an ancestor component below `root`) must not be a
     // link — `atc init` would otherwise write runtime state outside
     // the directory the user pointed at.
-    let gitignore = ac_dir.join(".gitignore");
+    let gitignore = atc_dir.join(".gitignore");
     boundary::reject_symlinked_components(&root, &gitignore)?;
-    fs::create_dir_all(&ac_dir).map_err(|e| io(&ac_dir, e))?;
+    fs::create_dir_all(&atc_dir).map_err(|e| io(&atc_dir, e))?;
     if !gitignore.exists() {
-        fs::write(&gitignore, ACI_GITIGNORE).map_err(|e| io(&gitignore, e))?;
+        fs::write(&gitignore, ATC_GITIGNORE).map_err(|e| io(&gitignore, e))?;
     }
     Ok(InitOutcome {
         root,

@@ -240,7 +240,7 @@ pub(crate) fn render_help(frame: &mut Frame, area: Rect, state: &AppState, theme
         .collect();
     lines.push(Line::from(""));
     lines.push(Line::styled(
-        " activities + results sync live from .ac/ — CLI and TUI jobs are identical".to_owned(),
+        " activities + results sync live from .atc/ — CLI and TUI jobs are identical".to_owned(),
         theme.muted(),
     ));
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);

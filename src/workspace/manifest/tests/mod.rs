@@ -221,7 +221,7 @@ fn adoptable_accepts_empty_skeleton_and_package() {
     fs::write(foreign.join("src/main.rs"), "fn main() {}\n").expect("write");
     assert!(ensure_adoptable(&foreign).is_err());
 
-    // Foreign: manifest without [workspace] (not ac-generated).
+    // Foreign: manifest without [workspace] (not atc-generated).
     let bare = dir.path().join("bare");
     fs::create_dir_all(&bare).expect("mkdir");
     fs::write(bare.join("Cargo.toml"), "[package]\nname=\"x\"\n").expect("write");
@@ -341,7 +341,7 @@ fn adoptable_rejects_unverified_src_and_cases_trees() {
     assert!(ensure_adoptable(&foreign_cases).is_err());
 
     // A real workspace manifest ([workspace] with members) is a
-    // foreign project even with an ac-looking skeleton around it.
+    // foreign project even with an atc-looking skeleton around it.
     let workspace = dir.path().join("workspace");
     fs::create_dir_all(workspace.join("member")).expect("mkdir member");
     fs::write(

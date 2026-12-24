@@ -211,7 +211,7 @@ fn join_target_inner(
 /// [`commit::commit_joins`].
 pub(super) fn legacy_layout_error(root: &WorkspaceRoot) -> crate::error::AppError {
     crate::error::AppError::usage(format!(
-        "{} uses the retired flat layout (.ac/state.json + root Cargo.toml); join from a new collection directory instead",
+        "{} uses the retired flat layout (.atc/state.json + root Cargo.toml); join from a new collection directory instead",
         root.root.display()
     ))
 }

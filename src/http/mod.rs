@@ -1,7 +1,7 @@
 //! Synchronous `AtCoder` HTTP client (`ureq`, no async runtime).
 //!
 //! Owns the cookie jar (`REVEL_SESSION` rotation is persisted back to
-//! `.ac/credentials/`), classifies login redirects and Cloudflare
+//! `.atc/credentials/`), classifies login redirects and Cloudflare
 //! challenge pages, and exposes the small request surface the
 //! commands need. Cookie values never appear in errors or logs.
 //!

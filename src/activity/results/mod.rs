@@ -1,4 +1,4 @@
-//! Per-problem result persistence under `.ac/results/<contest>/<task>.json`.
+//! Per-problem result persistence under `.atc/results/<contest>/<task>.json`.
 //!
 //! Written by the shared command cores (`atc test`, `atc submit`) and
 //! read by the resident TUI panel; see `activity.rs` for the sibling
@@ -91,7 +91,7 @@ pub(crate) struct SubmitResultEntry {
     pub at_ms: u64,
 }
 
-/// `.ac/results/<contest>/<task>.json` content.
+/// `.atc/results/<contest>/<task>.json` content.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct ProblemResults {
     /// Canonical `contest/task` key (also implied by the path).

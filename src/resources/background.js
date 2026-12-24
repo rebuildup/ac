@@ -12,15 +12,15 @@
 
 'use strict';
 
-const LOGIN_PAIRING_KEY = 'ac.login.pairing';
-const SERVICE_PAIRINGS_KEY = 'ac.service.pairings';
+const LOGIN_PAIRING_KEY = 'atc.login.pairing';
+const SERVICE_PAIRINGS_KEY = 'atc.service.pairings';
 const COOKIE_URL = 'https://atcoder.jp/';
 const COOKIE_NAME = 'REVEL_SESSION';
 const COOKIE_DOMAIN_SUFFIX = 'atcoder.jp';
 const PAIRING_TTL_MS = 15 * 60 * 1000;
 const POLL_WAIT_MS = 20000;
 const POLL_ERROR_BACKOFF_MS = 5000;
-const KEEPALIVE_ALARM = 'ac-service-keepalive';
+const KEEPALIVE_ALARM = 'atc-service-keepalive';
 const activePolls = new Set();
 
 const BADGE = {
@@ -81,7 +81,7 @@ function broadcastStatus(state) {
                 if (tab.id === undefined) continue;
                 chrome.tabs.sendMessage(
                     tab.id,
-                    { type: 'ac-status', state },
+                    { type: 'atc-status', state },
                     () => void chrome.runtime.lastError
                 );
             }
@@ -107,7 +107,7 @@ async function readPairing() {
             await clearPairing();
         }
     } catch (error) {
-        console.warn('[ac-login] cannot read pairing state', error);
+        console.warn('[atc-login] cannot read pairing state', error);
     }
     return null;
 }
@@ -128,7 +128,7 @@ async function storePairing(pairing) {
             },
         });
     } catch (error) {
-        console.warn('[ac-login] cannot store pairing state', error);
+        console.warn('[atc-login] cannot store pairing state', error);
     }
 }
 
@@ -136,7 +136,7 @@ async function clearPairing() {
     try {
         await chrome.storage.session.remove(LOGIN_PAIRING_KEY);
     } catch (error) {
-        console.warn('[ac-login] cannot clear pairing state', error);
+        console.warn('[atc-login] cannot clear pairing state', error);
     }
 }
 
@@ -154,19 +154,19 @@ async function deliver(cookie, pairing) {
             }
         );
         if (!response.ok) {
-            console.warn(`[ac-login] bridge rejected request with HTTP ${response.status}`);
+            console.warn(`[atc-login] bridge rejected request with HTTP ${response.status}`);
             return;
         }
         // The bridge accepted the session: the one-time pairing is
         // consumed and must not deliver again on later cookie changes.
         await clearPairing();
         broadcastStatus('connected');
-        console.info('[ac-login] session accepted by atc');
+        console.info('[atc-login] session accepted by atc');
     } catch (error) {
         // Bridge unreachable: the login attempt has ended, so pairing
         // stops handling the cookie instead of lingering until expiry.
         await clearPairing();
-        console.warn('[ac-login] bridge unreachable; pairing cleared', error);
+        console.warn('[atc-login] bridge unreachable; pairing cleared', error);
     }
 }
 
@@ -184,7 +184,7 @@ async function attemptDelivery() {
             await deliver(cookie.value, pairing);
         }
     } catch (error) {
-        console.warn('[ac-login] cannot read cookies', error);
+        console.warn('[atc-login] cannot read cookies', error);
     }
 }
 
@@ -222,7 +222,7 @@ async function readServicePairings() {
                 /^[0-9a-f]+$/i.test(p.token)
         );
     } catch (error) {
-        console.warn('[ac-service] cannot read pairings', error);
+        console.warn('[atc-service] cannot read pairings', error);
         return [];
     }
 }
@@ -236,7 +236,7 @@ async function storeServicePairing(port, token) {
     try {
         await chrome.storage.local.set({ [SERVICE_PAIRINGS_KEY]: pairings });
     } catch (error) {
-        console.warn('[ac-service] cannot store pairing', error);
+        console.warn('[atc-service] cannot store pairing', error);
     }
 }
 
@@ -249,7 +249,7 @@ async function removeServicePairing(port) {
     try {
         await chrome.storage.local.set({ [SERVICE_PAIRINGS_KEY]: kept });
     } catch (error) {
-        console.warn('[ac-service] cannot remove pairing', error);
+        console.warn('[atc-service] cannot remove pairing', error);
     }
 }
 
@@ -320,11 +320,11 @@ async function atcoderTabId() {
 // `<script>` injection, so the extension API is the only reliable
 // injection path. `executeScript` does not await a returned promise, so
 // the starter kicks off the mint and stores the outcome on
-// `window.__acTurnstileMints`; the reader collects it on a later call.
+// `window.__atcTurnstileMints`; the reader collects it on a later call.
 // Both functions must stay self-contained — they are serialized.
 function pageStartTurnstileMint(sitekey, requestId) {
-    window.__acTurnstileMints = window.__acTurnstileMints || {};
-    const store = window.__acTurnstileMints;
+    window.__atcTurnstileMints = window.__atcTurnstileMints || {};
+    const store = window.__atcTurnstileMints;
     if (store[requestId]) {
         return;
     }
@@ -337,7 +337,7 @@ function pageStartTurnstileMint(sitekey, requestId) {
         }
         store[requestId] = Object.assign({ status: 'done' }, payload);
     };
-    const containerId = 'ac-ts-' + requestId;
+    const containerId = 'atc-ts-' + requestId;
     const cleanup = () => {
         const container = document.getElementById(containerId);
         if (container) {
@@ -407,11 +407,11 @@ function pageStartTurnstileMint(sitekey, requestId) {
 }
 
 function pageReadTurnstileMint(requestId) {
-    const entry = (window.__acTurnstileMints || {})[requestId];
+    const entry = (window.__atcTurnstileMints || {})[requestId];
     if (!entry || entry.status !== 'done') {
         return null;
     }
-    delete window.__acTurnstileMints[requestId];
+    delete window.__atcTurnstileMints[requestId];
     return { token: entry.token, error: entry.error };
 }
 
@@ -486,7 +486,7 @@ async function handleChallenge(pairing, job) {
             broadcastStatus(minted.token ? 'done' : 'error');
         }
     } catch (error) {
-        console.warn('[ac-service] cannot deliver challenge result', error);
+        console.warn('[atc-service] cannot deliver challenge result', error);
     }
 }
 
@@ -496,7 +496,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (!message || typeof message !== 'object') {
         return false;
     }
-    if (message.type === 'ac-login-pairing') {
+    if (message.type === 'atc-login-pairing') {
         const port = Number(message.port);
         const token = typeof message.token === 'string' ? message.token : '';
         if (
@@ -514,12 +514,12 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         sendResponse({ ok: true });
         return false;
     }
-    if (message.type === 'ac-login-attempt') {
+    if (message.type === 'atc-login-attempt') {
         attemptDelivery();
         sendResponse({ ok: true });
         return false;
     }
-    if (message.type === 'ac-service-pairing') {
+    if (message.type === 'atc-service-pairing') {
         const port = Number(message.port);
         const token = typeof message.token === 'string' ? message.token : '';
         if (
@@ -547,7 +547,7 @@ if (chrome.alarms) {
             }
         });
     } catch (error) {
-        console.warn('[ac-service] cannot create keepalive alarm', error);
+        console.warn('[atc-service] cannot create keepalive alarm', error);
     }
 }
 chrome.runtime.onStartup?.addListener?.(startServicePolling);

@@ -314,17 +314,17 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o755)).expect("chmod");
         }
-        let other = dir.path().join("ac-other");
+        let other = dir.path().join("atc-other");
         std::fs::write(&other, b"").expect("write other");
         let (own_on_path, conflicts) = path_scan(&[dir.path().to_path_buf()], &own);
         assert!(own_on_path);
-        // `ac-other` does not match the `atc` name on unix; on Windows
+        // `atc-other` does not match the `atc` name on unix; on Windows
         // only exact PATHEXT siblings count, so still no conflict.
         assert_eq!(conflicts, Vec::<String>::new());
     }
 
     #[test]
-    fn path_scan_reports_duplicate_ac() {
+    fn path_scan_reports_duplicate_atc() {
         let dir = tempfile::tempdir().expect("tempdir");
         let dir2 = tempfile::tempdir().expect("tempdir2");
         let own = dir.path().join("atc");

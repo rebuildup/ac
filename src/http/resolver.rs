@@ -52,7 +52,7 @@ impl Pool {
             let rx = Arc::clone(&rx);
             let lookup = Arc::clone(&lookup);
             thread::Builder::new()
-                .name(format!("ac-dns-{index}"))
+                .name(format!("atc-dns-{index}"))
                 .spawn(move || {
                     loop {
                         let job = {

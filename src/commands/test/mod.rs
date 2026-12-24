@@ -105,8 +105,8 @@ pub fn run(problem: Option<&str>, case: Option<usize>, timeout: u64, json: bool)
 /// threads. `note` receives human-readable notices (result-recording
 /// warnings); it must never write to the terminal directly because
 /// TUI workers share this core (design §8.6). Progress is persisted
-/// to `.ac/activities/` and finished reports to
-/// `.ac/results/<contest>/<task>.json` so the resident TUI can follow
+/// to `.atc/activities/` and finished reports to
+/// `.atc/results/<contest>/<task>.json` so the resident TUI can follow
 /// along.
 ///
 /// # Errors

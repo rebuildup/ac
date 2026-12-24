@@ -1,4 +1,4 @@
-//! `.ac/config.json`: project-local settings shared by the CLI and
+//! `.atc/config.json`: project-local settings shared by the CLI and
 //! the TUI Settings overlay.
 //!
 //! The file is intentionally NOT gitignored (team/workspace settings
@@ -17,7 +17,7 @@ use crate::state::{WorkspaceRoot, atomic_write};
 /// picker overrides it.
 pub(crate) const DEFAULT_LANGUAGE: &str = "rust";
 
-/// `.ac/config.json` content. Every field has a serde default so a
+/// `.atc/config.json` content. Every field has a serde default so a
 /// partial file still loads.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -58,7 +58,7 @@ impl Default for Config {
     }
 }
 
-/// Loads `.ac/config.json`; missing or malformed files yield defaults.
+/// Loads `.atc/config.json`; missing or malformed files yield defaults.
 #[must_use]
 pub fn load_config(project: &WorkspaceRoot) -> Config {
     let Ok(text) = fs::read_to_string(project.config_file()) else {
@@ -67,7 +67,7 @@ pub fn load_config(project: &WorkspaceRoot) -> Config {
     crate::json::from_str(&text).unwrap_or_default()
 }
 
-/// Atomically persists `config` to `.ac/config.json`.
+/// Atomically persists `config` to `.atc/config.json`.
 ///
 /// # Errors
 ///
@@ -94,10 +94,10 @@ mod tests {
 
     fn temp_project() -> (tempfile::TempDir, WorkspaceRoot) {
         let dir = tempfile::tempdir().expect("tempdir");
-        let ac_dir = dir.path().join(".ac");
-        fs::create_dir_all(&ac_dir).expect("mkdir .ac");
+        let atc_dir = dir.path().join(".atc");
+        fs::create_dir_all(&atc_dir).expect("mkdir .atc");
         let root = dir.path().to_path_buf();
-        (dir, WorkspaceRoot { root, ac_dir })
+        (dir, WorkspaceRoot { root, atc_dir })
     }
 
     #[test]

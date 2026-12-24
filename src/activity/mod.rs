@@ -1,4 +1,4 @@
-//! Live-sync persistence under `.ac/` for the resident TUI panel.
+//! Live-sync persistence under `.atc/` for the resident TUI panel.
 //!
 //! Two file families let a separate-pane `atc` TUI (or any watcher)
 //! follow CLI/TUI progress without a daemon:
@@ -69,7 +69,7 @@ pub(crate) fn publish_route(route: &str) {
     OP_ROUTE.with(|cell| *cell.borrow_mut() = Some(route.to_owned()));
 }
 
-/// `.ac/activities/<pid>-<seq>.json` content.
+/// `.atc/activities/<pid>-<seq>.json` content.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Activity {
     /// `false` once the operation finished (success or failure).
@@ -230,17 +230,17 @@ pub(crate) fn sweep_records(
             true
         }
     });
-    // A linked `.ac/` makes the whole recursive tmp sweep an
+    // A linked `.atc/` makes the whole recursive tmp sweep an
     // out-of-bounds delete; skip it entirely.
-    if project.check_state_path(&project.ac_dir).is_ok() {
-        sweep_tmp_orphans(&project.ac_dir, now, TMP_ORPHAN_MS);
+    if project.check_state_path(&project.atc_dir).is_ok() {
+        sweep_tmp_orphans(&project.atc_dir, now, TMP_ORPHAN_MS);
     }
     records
 }
 
-/// Removes `*.tmp` orphans left under `.ac/` by processes killed
+/// Removes `*.tmp` orphans left under `.atc/` by processes killed
 /// between `atomic_write`'s temp write and rename. Recursive because
-/// every `.ac` subdirectory uses the same atomic-write pattern.
+/// every `.atc` subdirectory uses the same atomic-write pattern.
 /// `max_age_ms` bounds how old a temp file must be before removal so
 /// an in-flight write is never swept.
 pub(crate) fn sweep_tmp_orphans(dir: &Path, now: u64, max_age_ms: u64) {
@@ -251,7 +251,7 @@ pub(crate) fn sweep_tmp_orphans(dir: &Path, now: u64, max_age_ms: u64) {
         let path = entry.path();
         // `file_type` does not follow links: a symlinked directory is
         // never recursed into and a symlinked `*.tmp` is never
-        // deleted through — both could point outside `.ac/`.
+        // deleted through — both could point outside `.atc/`.
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
@@ -349,7 +349,7 @@ impl ActivityWriter {
             // HEARTBEAT period.
             let slices = u32::try_from(HEARTBEAT.as_millis() / 50).unwrap_or(1);
             std::thread::Builder::new()
-                .name("ac-activity".to_owned())
+                .name("atc-activity".to_owned())
                 .spawn(move || {
                     loop {
                         for _ in 0..slices {
@@ -457,11 +457,11 @@ mod tests {
     #[test]
     fn finish_does_not_wait_out_heartbeat() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let ac_dir = dir.path().join(".ac");
-        fs::create_dir_all(&ac_dir).expect("mkdir .ac");
+        let atc_dir = dir.path().join(".atc");
+        fs::create_dir_all(&atc_dir).expect("mkdir .atc");
         let project = WorkspaceRoot {
             root: dir.path().to_path_buf(),
-            ac_dir,
+            atc_dir,
         };
         let started = std::time::Instant::now();
         ActivityWriter::begin(&project, "test", Some("a")).finish();

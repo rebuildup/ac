@@ -35,9 +35,9 @@ silently tolerating drift.
   `test`, `submit`, plus bare `atc` launching the TUI on a TTY.
   No compatibility layers or deprecated aliases.
 - CLI and TUI are equal, bidirectional paths over the same
-  `commands::*` cores and `.ac/` state — never fork behavior between
+  `commands::*` cores and `.atc/` state — never fork behavior between
   them (design doc §8).
-- One workspace layout: atc root holds `.ac/` runtime state plus
+- One workspace layout: atc root holds `.atc/` runtime state plus
   per-contest packages `<contest>/{Cargo.toml,src/<label>.rs,
   cases/<label>/{problem.json,sample_*}}`; a contest directory may
   also serve as a standalone contest root (design doc §5). The
