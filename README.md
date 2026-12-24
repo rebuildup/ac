@@ -152,7 +152,7 @@ Get-Content -Raw cases/a/sample_1.in | cargo run --quiet --bin a
 2. 初回は Chrome の `chrome://extensions` でデベロッパーモードを有効にし、「パッケージ化されていない拡張機能を読み込む」から表示されたディレクトリを選びます。atc を更新したら `atc extension` を再実行し、同じ拡張機能の「再読み込み」を押します。
 3. `atc login` を実行し、端末に表示されたペアリング URL を開いて AtCoder へのログインを完了します。端末で接続結果を確認してください。
 
-拡張機能には AtCoder ページを直接補助するモジュールが含まれ、chrome://extensions の「詳細」→「拡張機能のオプション」から機能ごとに ON/OFF を切り替えられます。モジュールはログインや bridge の起動なしで動作します。
+拡張機能には AtCoder ページを直接補助するモジュールが含まれ、chrome://extensions の「詳細」→「拡張機能のオプション」から機能ごとに ON/OFF を切り替えられます。モジュールはログインや bridge の起動なしで動作します。拡張機能に同梱される第三者コードのライセンス表示は `THIRD_PARTY_LICENSES.txt`（エクスポート先の `.atc/browser-extension/` 内）と `docs/third-party-licenses.md` を参照してください。
 
 **次のコマンドは AtCoder に実際に提出します。** 問題と保存済みの解答を確認し、提出するときだけ実行してください。提出後は判定結果を待ちます。
 
