@@ -324,7 +324,9 @@ async function openAndReload(url) {
 }
 
 // 4. MAIN-world disable check: turn perf-graph off via settings in the
-//    isolated world, reload, confirm config + teardown; re-enable.
+//    isolated world; the service worker pushes {enabled:false} into the
+//    MAIN world and the module tears itself down live — no reload. The
+//    official #ratingGraph/#ratingStatus canvases must survive untouched.
 {
     const { target, client } = await openAndReload(
         'https://atcoder.jp/users/tourist?graph=rating'
@@ -333,8 +335,10 @@ async function openAndReload(url) {
     const out = {};
     for (const name of [
         'moduleConfigDisabled',
-        'moduleNotInjected',
-        'onoffAbsent',
+        'moduleCanvasesGone',
+        'moduleStagesGone',
+        'moduleButtonsGone',
+        'officialCanvasesSurvive',
     ]) {
         expectProbe('perfgraphOff', name);
     }
@@ -345,23 +349,33 @@ async function openAndReload(url) {
                 `atcSettings.setModule('perf-graph', { enabled: false })`,
                 ctxId
             );
-            await sleep(500);
-            await client.send('Page.reload', { ignoreCache: true });
-            await sleep(10000);
+            // Wait for the settings write -> service worker ->
+            // executeScript -> onConfig -> teardown round trip.
+            await sleep(2000);
             const defId = await mainContext(client);
             out.moduleConfigDisabled = await evaluate(
                 client,
                 `(window.__atcMainConfig || {})['perf-graph'] && window.__atcMainConfig['perf-graph'].enabled === false`,
                 defId
             ).catch((e) => `ERROR: ${e.message}`);
-            out.moduleNotInjected = await evaluate(
+            out.moduleCanvasesGone = await evaluate(
                 client,
-                `!(window.__atcMainModules && window.__atcMainModules['perf-graph'])`,
+                `!document.getElementById('atcPerfGraphCanvas') && !document.getElementById('atcPerfStatusCanvas')`,
                 defId
             ).catch((e) => `ERROR: ${e.message}`);
-            out.onoffAbsent = await evaluate(
+            out.moduleStagesGone = await evaluate(
                 client,
-                `!document.getElementById('onoffButton')`,
+                `!window.__atcPerfStageGraph && !window.__atcPerfStageStatus && !window.__atcPerfGraphTicker && !window.__customInit`,
+                defId
+            ).catch((e) => `ERROR: ${e.message}`);
+            out.moduleButtonsGone = await evaluate(
+                client,
+                `!document.getElementById('onoffButton') && !document.getElementById('downloadGraphButton')`,
+                defId
+            ).catch((e) => `ERROR: ${e.message}`);
+            out.officialCanvasesSurvive = await evaluate(
+                client,
+                `!!document.getElementById('ratingGraph') && !!document.getElementById('ratingStatus')`,
                 defId
             ).catch((e) => `ERROR: ${e.message}`);
             const ctxId2 = await isolatedContext(client);
@@ -381,8 +395,10 @@ async function openAndReload(url) {
     results.perfgraphOff = out;
     for (const name of [
         'moduleConfigDisabled',
-        'moduleNotInjected',
-        'onoffAbsent',
+        'moduleCanvasesGone',
+        'moduleStagesGone',
+        'moduleButtonsGone',
+        'officialCanvasesSurvive',
     ]) {
         judge('perfgraphOff', name, out[name]);
     }

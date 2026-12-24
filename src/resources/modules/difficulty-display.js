@@ -54,6 +54,10 @@
     // node carries an `atc-dd*` marker class or id and every class
     // added to a host element is recorded in `injectedClasses`.
     let active = false;
+    // Bumped on every init/destroy: async work captures the generation
+    // it started in and must not touch the DOM after it changes, so
+    // OFF -> ON cannot be polluted by the previous run's continuations.
+    let generation = 0;
     const injectedClasses = new Map();
     const moduleState = { hideDifficulty: false };
     const stateLoaded = chrome.storage.local
@@ -672,8 +676,9 @@
 
     // ---------- main flows --------------------------------------------
 
-    async function contestPageProcess() {
+    async function contestPageProcess(gen) {
         const times = await contestTimes();
+        if (!active || gen !== generation) return;
         if (!times) return; // unknown contest: nothing to compare against
         if (!isContestOver(times.end)) return;
         ensureStyle();
@@ -699,7 +704,7 @@
                 }
             }
         }
-        if (!active) return;
+        if (!active || gen !== generation) return;
 
         const elements = getElementsColorizable().filter(
             (el) => el.taskID in problemModels
@@ -816,7 +821,7 @@
         const box = document.getElementById(`${ID}-hide`);
         if (box) {
             stateLoaded.then(() => {
-                if (active) box.checked = moduleState.hideDifficulty;
+                if (active && box.isConnected) box.checked = moduleState.hideDifficulty;
             });
             box.addEventListener('change', () => {
                 moduleState.hideDifficulty = box.checked;
@@ -828,13 +833,15 @@
     atcModules.register(ID, {
         init() {
             active = true;
+            generation += 1;
+            const gen = generation;
             const isContest = URL_[3] === 'contests' && URL_.length >= 5;
             const isSettings = URL_[3] === 'settings' && URL_.length === 4;
             if (!isContest && !isSettings) return;
             stateLoaded.then(() => {
-                if (!active) return;
+                if (!active || gen !== generation) return;
                 if (isContest) {
-                    contestPageProcess().catch((error) =>
+                    contestPageProcess(gen).catch((error) =>
                         console.warn(`[atc-module:${ID}] failed`, error)
                     );
                 } else {
@@ -844,6 +851,7 @@
         },
         destroy() {
             active = false;
+            generation += 1;
             if (styleEl) {
                 styleEl.remove();
                 styleEl = null;

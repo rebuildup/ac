@@ -643,8 +643,20 @@ function fetchProxy(message, sender, sendResponse) {
 // onConfig({enabled, mode}) for later changes.
 
 // Serialized into the page by chrome.scripting.executeScript — must
-// stay self-contained (no closure references).
-function atcMainConfigure(id, config) {
+// stay self-contained (no closure references). Returns false when the
+// live document URL falls outside the module's urlPrefixes so the
+// caller can skip the module-file injection.
+function atcMainConfigure(id, config, urlPrefixes) {
+    const path = window.location ? window.location.pathname || '' : '';
+    const allowed =
+        !Array.isArray(urlPrefixes) ||
+        urlPrefixes.length === 0 ||
+        urlPrefixes.some(
+            (prefix) => typeof prefix === 'string' && path.startsWith(prefix)
+        );
+    if (!allowed) {
+        return false;
+    }
     window.__atcMainConfig = window.__atcMainConfig || {};
     window.__atcMainConfig[id] = config;
     const modules = window.__atcMainModules || {};
@@ -656,33 +668,47 @@ function atcMainConfigure(id, config) {
             console.warn('[atc-main:' + id + '] onConfig failed', error);
         }
     }
+    return true;
 }
 
 // The only catalog entries allowed to run in the MAIN world, mapped
-// to the exact file injected for each. Kept in sync with catalog.js
-// `world: 'main'` entries by contract test; never derive the file
-// path from the message id.
+// to the exact file injected for each, plus the pathname prefixes
+// each may run under. Kept in sync with catalog.js `world: 'main'`
+// entries by contract test; never derive the file path or scope
+// from the message id.
 const MAIN_MODULE_FILES = {
     'perf-graph': 'main/perf-graph.js',
     'standings-analysis': 'main/standings-analysis.js',
 };
+const MAIN_MODULE_SCOPES = {
+    'perf-graph': ['/users/'],
+    'standings-analysis': ['/contests/'],
+};
 const MAIN_MODULE_IDS = new Set(Object.keys(MAIN_MODULE_FILES));
 
-async function atcoderTabUrl(tabId) {
-    try {
-        const tab = await chrome.tabs.get(tabId);
-        return tab && typeof tab.url === 'string' ? tab.url : '';
-    } catch {
-        return '';
-    }
-}
-
 async function syncMainModule(sender, message) {
-    const tabId = sender.tab && sender.tab.id;
     const id = typeof message.id === 'string' ? message.id : '';
+    const documentId =
+        typeof sender.documentId === 'string' ? sender.documentId : '';
     if (
         !atcoderTopFrameSender(sender) ||
-        !MAIN_MODULE_IDS.has(id)
+        !MAIN_MODULE_IDS.has(id) ||
+        !documentId
+    ) {
+        return;
+    }
+    // The module's catalog urlPrefixes must cover the sender document;
+    // the same check runs again inside the target document below.
+    const prefixes = MAIN_MODULE_SCOPES[id] || [];
+    let senderPath = '';
+    try {
+        senderPath = new URL(sender.url).pathname;
+    } catch {
+        return;
+    }
+    if (
+        prefixes.length > 0 &&
+        !prefixes.some((prefix) => senderPath.startsWith(prefix))
     ) {
         return;
     }
@@ -690,30 +716,25 @@ async function syncMainModule(sender, message) {
         enabled: message.enabled === true,
         mode: typeof message.mode === 'string' ? message.mode : undefined,
     };
-    // The tab may have navigated between the content script's message
-    // and this handler; never inject into a non-AtCoder document.
-    if (!(await atcoderTabUrl(tabId)).startsWith('https://atcoder.jp/')) {
-        return;
-    }
-    const target = { tabId, frameIds: [0] };
+    // Pin the target to the exact document that sent the message: a
+    // same-tab or same-origin navigation invalidates the documentId
+    // and the injection fails instead of landing in the new document.
+    const target = { documentIds: [documentId] };
+    let scopeOk = false;
     try {
-        await chrome.scripting.executeScript({
+        const results = await chrome.scripting.executeScript({
             target,
             world: 'MAIN',
             func: atcMainConfigure,
-            args: [id, config],
+            args: [id, config, prefixes],
         });
+        scopeOk = !!(results && results[0] && results[0].result === true);
     } catch {
-        // Tab navigated away or cannot be scripted; the next
+        // Document navigated away or cannot be scripted; the next
         // reconcile on the new document retries.
         return;
     }
-    if (!config.enabled) {
-        return;
-    }
-    // Re-check the document identity immediately before injecting the
-    // module file so a same-tab navigation cannot receive it.
-    if (!(await atcoderTabUrl(tabId)).startsWith('https://atcoder.jp/')) {
+    if (!config.enabled || !scopeOk) {
         return;
     }
     try {

@@ -53,6 +53,10 @@
     // the page.
     const trackedObservers = new Set();
     const trackedListeners = [];
+    // Bumped on every module init/destroy; async continuations capture
+    // the generation they started in and must not write to the DOM
+    // once it changes (OFF -> ON cannot be polluted by stale work).
+    let generation = 0;
     function trackObserver(observer) {
         trackedObservers.add(observer);
         return observer;
@@ -961,8 +965,9 @@ async function modifyStandingsRow(row, results) {
         ratingCell.append("-");
     }
     else {
+        const gen = generation;
         const result = await results(userScreenName);
-        if (!globalThis.__atcPredictorActive) return;
+        if (!globalThis.__atcPredictorActive || gen !== generation) return;
         perfCell.append(getPerfElem(result));
         ratingCell.append(getRatingElem(result));
     }
@@ -1204,6 +1209,7 @@ class EstimatorElement {
         this.document = dom$1;
     }
     async afterOpen() {
+        const gen = generation;
         const estimatorInputSelector = document.getElementById("estimator-input");
         const estimatorResultSelector = document.getElementById("estimator-res");
         // History spec: the estimator works on the PUBLIC rating
@@ -1229,6 +1235,9 @@ class EstimatorElement {
                 historyError = `履歴の取得に失敗しました: ${error.message}`;
             }
         }
+        // The menu may have been destroyed while the history fetch
+        // was in flight; do not write into a removed DOM.
+        if (gen !== generation || !globalThis.__atcPredictorActive) return;
         const perfHistory = getPerformanceHistories(historyData);
         if (!historyError && perfHistory.length === 0) {
             historyError = 'パフォーマンス履歴がありません';
@@ -1896,6 +1905,7 @@ if (mode === "full" && isExtendedStandingsPage()) {
                     ? 'minimal'
                     : 'full';
             globalThis.__atcPredictorActive = true;
+            generation += 1;
             try {
                 runAcPredictor(mode);
             } catch (error) {
@@ -1905,6 +1915,7 @@ if (mode === "full" && isExtendedStandingsPage()) {
         destroy() {
             globalThis.__atcPredictorActive = false;
             delete globalThis.__atcPredictorCalc;
+            generation += 1;
             for (const observer of trackedObservers) observer.disconnect();
             trackedObservers.clear();
             for (const { target, type, fn, options } of trackedListeners.splice(0)) {

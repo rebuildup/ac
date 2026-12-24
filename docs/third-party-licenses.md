@@ -7,7 +7,7 @@ version, license) in its header comment.
 
 The canonical license notice that ships inside the exported
 extension is `src/resources/THIRD_PARTY_LICENSES.txt` (referenced
-from `options.html` and exported by `atc extension export`, so it
+from `options.html` and exported by `atc extension`, so it
 is also embedded in the `atc` binary via `include_str!`). This
 document summarizes the same inventory for review.
 
@@ -51,13 +51,17 @@ Dedicated to the public domain under
 
 ## No declared upstream license (clean-room reimplementation)
 
-Greasy Fork shows no license for these scripts, so they are
-all-rights-reserved and must not be copied. The modules were
-written independently against the documented user-visible
-behavior; no upstream source code is included.
+Greasy Fork's API reports `license: null` for these scripts, so
+they are all-rights-reserved and must not be copied. Verified
+against the Greasy Fork API and `update.greasyfork.org` sources on
+2026-12-24; the versions below are the ones compared.
 
-| Module | Upstream | Author |
-|---|---|---|
-| `modules/all-open.js` | Greasy Fork #387471 | hotman |
-| `modules/language-buttons.js` | Greasy Fork #421663 | magurofly |
-| `modules/all-editorials.js` | Greasy Fork #416554 | w0ombat |
+The modules were written independently against the observed
+user-visible behavior only; no upstream source code is included.
+Concrete differences from each upstream version:
+
+| Module | Upstream (version checked) | Author | Basis / differences |
+|---|---|---|---|
+| `modules/all-open.js` | GF #387471 `atcoder_all_open` v1.0.9 | hotman | Upstream hops through an `?all_open=yes` intermediate page and reads the first `.table-striped` table; this port opens tasks directly inside the click handler and selects the task table by scoring `/contests/<id>/tasks/` link matches. |
+| `modules/language-buttons.js` | GF #421663 `AtCoderLanguageButtons` v0.3.0 | magurofly | Upstream is jQuery + `GM_getValue`/`GM_setValue` + bootstrap.js modal; this port is vanilla DOM, `chrome.storage.local`, and a hand-built modal. |
+| `modules/all-editorials.js` | GF #416554 `View All Editorials` v1.5.0 | w0mbat | Upstream lazy-loads KaTeX, code-prettify and jquery.timeago from CDNs; remote script loading is not permitted here, so math stays raw TeX and code is not highlighted (recorded functional difference). Queue pacing (200 ms) and IntersectionObserver lazy expansion are behavioral spec only. |

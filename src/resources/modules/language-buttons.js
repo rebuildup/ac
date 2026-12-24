@@ -1,7 +1,8 @@
 // language-buttons — clean-room reimplementation of the behavior of
-// Greasy Fork #421663 "AtCoderLanguageButtons" (magurofly). The
-// upstream script declares no license on Greasy Fork and is
-// all-rights-reserved, so this file was written independently
+// Greasy Fork #421663 "AtCoderLanguageButtons" v0.3.0 (magurofly;
+// license field verified empty via the Greasy Fork API on
+// 2026-12-24). The upstream script declares no license on
+// Greasy Fork and is all-rights-reserved, so this file was written independently
 // against the documented behavior; no upstream source code is
 // included.
 //
@@ -13,8 +14,9 @@
 // Port notes:
 //  - jQuery -> vanilla DOM; select change is dispatched as a native
 //    'change' event so AtCoder's own handler still runs.
-//  - Bootstrap modal markup is kept for looks, but shown/hidden
-//    manually (no bootstrap.js dependency).
+//  - upstream drove a Bootstrap modal via bootstrap.js; this port
+//    builds its own modal DOM and toggles it manually (no
+//    bootstrap.js dependency).
 
 'use strict';
 
