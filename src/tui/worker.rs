@@ -2,9 +2,9 @@
 //!
 //! Every job calls the same `commands::*` cores as the CLI on a named
 //! `std::thread`; `set_op_source("tui")` marks the resulting
-//! `.ac/activities/<pid>-<seq>.json` records so the dashboard can
+//! `.atc/activities/<pid>-<seq>.json` records so the dashboard can
 //! distinguish TUI-spawned work. Progress/results flow back through
-//! the shared `.ac/` files — no duplicated business logic, no
+//! the shared `.atc/` files — no duplicated business logic, no
 //! channels for job state. Completion toasts arrive via `UiMsg`.
 
 use std::sync::mpsc::Sender;
@@ -62,16 +62,16 @@ pub enum Job {
     Logout,
     /// `atc doctor` diagnostics.
     Doctor,
-    /// Refresh `.ac/cache/contests.json` from atcoder.jp (silent).
+    /// Refresh `.atc/cache/contests.json` from atcoder.jp (silent).
     FetchContests,
-    /// Refresh `.ac/cache/diffs.json` from kenkoooo (silent).
+    /// Refresh `.atc/cache/diffs.json` from kenkoooo (silent).
     FetchDiffs,
-    /// Refresh `.ac/cache/history_<handle>.json` (silent).
+    /// Refresh `.atc/cache/history_<handle>.json` (silent).
     FetchHistory {
         /// `AtCoder` handle to fetch.
         handle: String,
     },
-    /// Refresh `.ac/cache/submissions_<handle>.json` (silent).
+    /// Refresh `.atc/cache/submissions_<handle>.json` (silent).
     FetchSubmissions {
         /// `AtCoder` handle to fetch.
         handle: String,
@@ -121,11 +121,11 @@ impl Job {
 
 /// Spawns `job` on a named worker thread. Completion/failure is
 /// reported through `tx` as a toast; job progress lands in
-/// `.ac/activities/` via the shared command cores.
+/// `.atc/activities/` via the shared command cores.
 pub fn spawn(project: WorkspaceRoot, job: Job, tx: Sender<UiMsg>) {
     let label = job.label();
     thread::Builder::new()
-        .name(format!("ac-tui-{label}"))
+        .name(format!("atc-tui-{label}"))
         .spawn(move || {
             crate::activity::set_op_source("tui");
             let silent = job.silent();
@@ -166,7 +166,7 @@ fn send(tx: &Sender<UiMsg>, msg: UiMsg) {
 }
 
 /// Routes a command-core notice to the UI: route explanations and
-/// the `#ac-turnstile=` wake URL also land in the activity notice,
+/// the `#atc-turnstile=` wake URL also land in the activity notice,
 /// which clears on finish — surface pairing URLs and warnings as
 /// toasts so the TUI user actually sees them.
 fn forward_note(tx: &Sender<UiMsg>, note: &str) {

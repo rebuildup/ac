@@ -23,7 +23,7 @@ const POLL_TIMEOUT: Duration = Duration::from_secs(600);
 /// Turnstile mint wait.
 const TURNSTILE_TIMEOUT: Duration = Duration::from_secs(90);
 /// Grace period for an already-open atcoder.jp tab before the
-/// `#ac-turnstile=` wake URL is opened.
+/// `#atc-turnstile=` wake URL is opened.
 const WAKE_GRACE: Duration = Duration::from_secs(3);
 
 /// Final outcome of [`submit_solution`].
@@ -107,7 +107,7 @@ pub fn run(problem: Option<&str>, language: Option<&str>, json: bool) -> Result<
 ///
 /// `phase` receives progress text (`waiting for Turnstile token`),
 /// `note` human-readable notices (route explanation, the
-/// `#ac-turnstile=` wake URL). Both may run on the calling thread;
+/// `#atc-turnstile=` wake URL). Both may run on the calling thread;
 /// `phase` may also be invoked from scoped worker threads inside the
 /// parallel fetch paths, so it must be `Sync`.
 ///
@@ -291,13 +291,13 @@ fn acquire_turnstile(
         crate::browser::turnstile_fragment(bridge.info().port, &bridge.info().service_token)
     );
     phase("waiting for Turnstile token (browser)");
-    let extension_dir = root.ac_dir().join("browser-extension");
+    let extension_dir = root.atc_dir().join("browser-extension");
     await_turnstile(&bridge, &request_id, &wake_url, &extension_dir, note)
 }
 
 /// Waits for the extension's Turnstile answer. Gives an already-open
 /// atcoder.jp tab [`WAKE_GRACE`] to respond on its own, then wakes the
-/// extension by opening (and reporting) the `#ac-turnstile=` URL. A
+/// extension by opening (and reporting) the `#atc-turnstile=` URL. A
 /// failed `open_url` is not fatal — the URL stays visible for a manual
 /// click while the bridge keeps waiting.
 fn await_turnstile(

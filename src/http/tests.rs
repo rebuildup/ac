@@ -49,10 +49,10 @@ fn trickling_body_hits_total_deadline() {
 
 fn temp_project() -> (tempfile::TempDir, WorkspaceRoot) {
     let dir = tempfile::tempdir().expect("tempdir");
-    let ac_dir = dir.path().join(".ac");
-    std::fs::create_dir_all(&ac_dir).expect("mkdir .ac");
+    let atc_dir = dir.path().join(".atc");
+    std::fs::create_dir_all(&atc_dir).expect("mkdir .atc");
     let root = dir.path().to_path_buf();
-    (dir, WorkspaceRoot { root, ac_dir })
+    (dir, WorkspaceRoot { root, atc_dir })
 }
 
 /// Reads one request head plus its `Content-Length` body. Draining

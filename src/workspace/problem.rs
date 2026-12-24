@@ -100,7 +100,7 @@ impl ProblemRef {
     }
 
     /// Canonical identity key `contest/task`: collision-free across
-    /// contests and the key `.ac/results/`, activities, and caches
+    /// contests and the key `.atc/results/`, activities, and caches
     /// use for this problem (design doc §5.4).
     #[must_use]
     pub fn key(&self) -> String {

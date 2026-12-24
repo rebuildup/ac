@@ -20,7 +20,7 @@ pub fn run(dir: Option<PathBuf>, json: bool) -> Result<()> {
     if outcome.created {
         let project = crate::state::WorkspaceRoot {
             root: outcome.root.clone(),
-            ac_dir: outcome.root.join(".ac"),
+            atc_dir: outcome.root.join(".atc"),
         };
         let _ = crate::config::save_config(&project, &crate::config::Config::default());
     }

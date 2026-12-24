@@ -26,20 +26,20 @@ use super::parse_manifest;
 /// `cases/<label>/problem.json`, recognized problem directories,
 /// and *empty* case slots may exist — an unverified counterpart is
 /// never silently bound to an official task.
-fn is_ac_entry(dir: &Path, path: &Path, file_type: fs::FileType) -> bool {
+fn is_atc_entry(dir: &Path, path: &Path, file_type: fs::FileType) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
     match name {
-        // ac-managed files (a partial package may lack the manifest
+        // atc-managed files (a partial package may lack the manifest
         // or lockfile; both are fine to adopt).
         "Cargo.toml" | "Cargo.lock" | ".gitignore" => file_type.is_file(),
         // Cargo output and VCS metadata (worktrees use a `.git`
         // *file*, not a directory).
         "target" | ".git" => file_type.is_dir() || file_type.is_file(),
-        // ac-managed source and case trees.
-        "src" => file_type.is_dir() && src_tree_is_ac_owned(dir),
-        "cases" => file_type.is_dir() && cases_tree_is_ac_owned(dir),
+        // atc-managed source and case trees.
+        "src" => file_type.is_dir() && src_tree_is_atc_owned(dir),
+        "cases" => file_type.is_dir() && cases_tree_is_atc_owned(dir),
         _ => is_problem_dir(path),
     }
 }
@@ -53,7 +53,7 @@ fn recognized_problem(case_dir: &Path) -> bool {
 /// Every `src/` entry must be a `<label>.rs` file whose label pairs
 /// with a recognized problem — a lone solution file has no official
 /// identity and must not be adopted.
-fn src_tree_is_ac_owned(package: &Path) -> bool {
+fn src_tree_is_atc_owned(package: &Path) -> bool {
     let Ok(entries) = fs::read_dir(package.join("src")) else {
         return false;
     };
@@ -79,7 +79,7 @@ fn src_tree_is_ac_owned(package: &Path) -> bool {
 /// Every `cases/` entry must be a recognized problem directory or
 /// an empty slot atc may fill — pre-existing case content without
 /// official metadata is unverified and refused.
-fn cases_tree_is_ac_owned(package: &Path) -> bool {
+fn cases_tree_is_atc_owned(package: &Path) -> bool {
     let Ok(entries) = fs::read_dir(package.join("cases")) else {
         return false;
     };
@@ -103,13 +103,13 @@ fn cases_tree_is_ac_owned(package: &Path) -> bool {
 
 /// Manifest shape every adoptable package must carry: valid TOML
 /// with a `[package]` table and a memberless `[workspace]` table —
-/// the marker of an ac-generated package, so an unrelated project
+/// the marker of an atc-generated package, so an unrelated project
 /// or workspace is never absorbed. A recognized contest package is
 /// checked too: a `[workspace]`-only virtual manifest plus a stray
 /// `problem.json` satisfies `is_contest_package` but cannot host
 /// the `[[bin]]` targets atc registers — Cargo rejects bins in a
 /// virtual manifest.
-fn check_ac_manifest(dir: &Path) -> Result<()> {
+fn check_atc_manifest(dir: &Path) -> Result<()> {
     let manifest = dir.join("Cargo.toml");
     let text = fs::read_to_string(&manifest).map_err(|e| io(&manifest, e))?;
     let doc = parse_manifest(&text).map_err(|_| foreign_package(dir))?;
@@ -143,7 +143,7 @@ fn check_ac_manifest(dir: &Path) -> Result<()> {
 ///   recognized problem directories — and when a `Cargo.toml` is
 ///   present it must be valid TOML containing `[package]` plus a
 ///   `[workspace]` table with no members (the marker of an
-///   ac-generated package, so an unrelated project or workspace is
+///   atc-generated package, so an unrelated project or workspace is
 ///   never absorbed).
 ///
 /// # Errors
@@ -154,7 +154,7 @@ pub fn ensure_adoptable(dir: &Path) -> Result<()> {
         return Ok(());
     }
     if is_contest_package(dir) {
-        return check_ac_manifest(dir);
+        return check_atc_manifest(dir);
     }
     let entries = fs::read_dir(dir)
         .map_err(|e| io(dir, e))?
@@ -173,12 +173,12 @@ pub fn ensure_adoptable(dir: &Path) -> Result<()> {
                 dir.display()
             )));
         }
-        if !is_ac_entry(dir, &path, entry.file_type().map_err(|e| io(&path, e))?) {
+        if !is_atc_entry(dir, &path, entry.file_type().map_err(|e| io(&path, e))?) {
             return Err(foreign_package(dir));
         }
     }
     if dir.join("Cargo.toml").is_file() {
-        check_ac_manifest(dir)?;
+        check_atc_manifest(dir)?;
     }
     Ok(())
 }

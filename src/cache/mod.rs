@@ -1,4 +1,4 @@
-//! `.ac/cache/`: local-first TTL cache for external contest data.
+//! `.atc/cache/`: local-first TTL cache for external contest data.
 //!
 //! Two artifacts, both gitignored and written atomically:
 //!
@@ -94,7 +94,7 @@ impl ContestInfo {
     }
 }
 
-/// `.ac/cache/contests.json` content.
+/// `.atc/cache/contests.json` content.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ContestsCache {
     /// Write time, unix ms (display/debug only; TTL uses mtime).
@@ -103,7 +103,7 @@ pub struct ContestsCache {
     pub contests: Vec<ContestInfo>,
 }
 
-/// `.ac/cache/submissions_<handle>.json` entry — one judged run.
+/// `.atc/cache/submissions_<handle>.json` entry — one judged run.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Submission {
     /// Submission id (used for the `AtCoder` URL).
@@ -122,10 +122,10 @@ pub struct Submission {
     pub exec_ms: Option<i64>,
 }
 
-/// `<root>/.ac/cache` directory path.
+/// `<root>/.atc/cache` directory path.
 #[must_use]
 pub fn cache_dir(project: &WorkspaceRoot) -> PathBuf {
-    project.ac_dir().join("cache")
+    project.atc_dir().join("cache")
 }
 
 /// `contests.json` path.

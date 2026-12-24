@@ -1,15 +1,15 @@
 //! Resident interactive dashboard launched by bare `atc` on a TTY.
 //!
 //! Dual-path live monitor: every tick the panel re-reads
-//! `.ac/activities/<pid>-<seq>.json` (parallel CLI *and* TUI jobs),
-//! `.ac/results/<contest>/<task>.json`, `session.json`,
+//! `.atc/activities/<pid>-<seq>.json` (parallel CLI *and* TUI jobs),
+//! `.atc/results/<contest>/<task>.json`, `session.json`,
 //! `config.json`, each problem's `src/<label>.rs` mtime, and the
 //! selected problem's `cases/<label>/` I/O files. The problem list
 //! itself is filesystem-derived (`<contest>/cases/<label>/` +
 //! `src/<label>.rs`). Actions
 //! (test/submit/join/get/login/logout/doctor) spawn the same
 //! `commands::*` cores on worker threads; their progress flows back
-//! through `.ac/` — identical to running the CLI in another pane.
+//! through `.atc/` — identical to running the CLI in another pane.
 //!
 //! Overlays (command palette, settings, join/submit/doctor/help
 //! modals) and toasts are pure `AppState` mutations driven by

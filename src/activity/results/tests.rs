@@ -13,10 +13,10 @@ use std::time::Duration;
 
 fn temp_project() -> (tempfile::TempDir, WorkspaceRoot) {
     let dir = tempfile::tempdir().expect("tempdir");
-    let ac_dir = dir.path().join(".ac");
-    fs::create_dir_all(&ac_dir).expect("mkdir .ac");
+    let atc_dir = dir.path().join(".atc");
+    fs::create_dir_all(&atc_dir).expect("mkdir .atc");
     let root = dir.path().to_path_buf();
-    (dir, WorkspaceRoot { root, ac_dir })
+    (dir, WorkspaceRoot { root, atc_dir })
 }
 
 fn problem(contest: &str, task: &str, label: &str) -> ProblemRef {
@@ -232,7 +232,7 @@ fn sweep_removes_stale_tmp_orphans_recursively() {
 
     // max_age 0 sweeps every tmp; `now` is bumped so files created
     // in the same millisecond still count as aged.
-    sweep_tmp_orphans(&project.ac_dir, now_ms() + 1_000, 0);
+    sweep_tmp_orphans(&project.atc_dir, now_ms() + 1_000, 0);
     assert!(!orphan_a.exists());
     assert!(!orphan_b.exists());
     assert!(!fresh.exists());
@@ -240,7 +240,7 @@ fn sweep_removes_stale_tmp_orphans_recursively() {
 
     // A huge max_age preserves in-flight temp files.
     fs::write(&orphan_a, b"partial").expect("rewrite tmp");
-    sweep_tmp_orphans(&project.ac_dir, now_ms(), u64::MAX);
+    sweep_tmp_orphans(&project.atc_dir, now_ms(), u64::MAX);
     assert!(orphan_a.exists());
 }
 

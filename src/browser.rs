@@ -1,5 +1,5 @@
 //! Browser handoff: pairing URL, default-browser launch, and
-//! exporting the bundled MV3 extension into `.ac/browser-extension/`.
+//! exporting the bundled MV3 extension into `.atc/browser-extension/`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ const EXTENSION_FILES: &[(&str, &str)] = &[
     ("content.js", include_str!("resources/content.js")),
 ];
 
-/// Login pairing fragment value: `ac-login=<port>.<token>.<expiresAtMs>`.
+/// Login pairing fragment value: `atc-login=<port>.<token>.<expiresAtMs>`.
 /// `ttl_secs == 0` yields `expiresAtMs = 0` (no expiry) — the bridge
 /// reuses port+token across runs, so credentials stay valid.
 #[must_use]
@@ -29,24 +29,24 @@ pub fn pairing_fragment(port: u16, token: &str, ttl_secs: u64) -> String {
             .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
         now_ms.saturating_add(ttl_secs.saturating_mul(1000))
     };
-    format!("ac-login={port}.{token}.{expires}")
+    format!("atc-login={port}.{token}.{expires}")
 }
 
 /// Full login URL carrying the pairing fragments: the one-time
-/// `ac-login` session pairing plus the persistent `ac-service`
+/// `atc-login` session pairing plus the persistent `atc-service`
 /// Turnstile pairing (same port+token while `bridge.json` is stable).
 #[must_use]
 pub fn login_url(port: u16, token: &str, ttl_secs: u64) -> String {
     format!(
-        "https://atcoder.jp/login#{}&ac-service={port}.{token}",
+        "https://atcoder.jp/login#{}&atc-service={port}.{token}",
         pairing_fragment(port, token, ttl_secs)
     )
 }
 
-/// `ac-turnstile=<port>.<token>` fragment for the submit wake-up URL.
+/// `atc-turnstile=<port>.<token>` fragment for the submit wake-up URL.
 #[must_use]
 pub fn turnstile_fragment(port: u16, token: &str) -> String {
-    format!("ac-turnstile={port}.{token}")
+    format!("atc-turnstile={port}.{token}")
 }
 
 /// Best-effort default-browser name for doctor output.
@@ -108,14 +108,14 @@ fn windows_open_argv(url: &str) -> (&'static str, Vec<String>) {
     )
 }
 
-/// Writes the bundled MV3 extension into `.ac/browser-extension/`,
+/// Writes the bundled MV3 extension into `.atc/browser-extension/`,
 /// returning the directory. Existing files are overwritten.
 ///
 /// # Errors
 ///
 /// I/O failures.
 pub fn export_extension(project: &WorkspaceRoot) -> Result<PathBuf> {
-    let dir = project.ac_dir().join("browser-extension");
+    let dir = project.atc_dir().join("browser-extension");
     project.check_state_path(&dir)?;
     fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
     for (name, contents) in EXTENSION_FILES {
@@ -133,8 +133,8 @@ mod tests {
     #[test]
     fn pairing_fragment_roundtrip_shape() {
         let frag = pairing_fragment(41000, "tok.en", 3600);
-        assert!(frag.starts_with("ac-login=41000.tok.en."));
-        assert!(frag.len() > "ac-login=41000.tok.en.".len());
+        assert!(frag.starts_with("atc-login=41000.tok.en."));
+        assert!(frag.len() > "atc-login=41000.tok.en.".len());
         // ttl 0 → no expiry marker.
         assert!(pairing_fragment(1, "t", 0).ends_with(".0"));
     }
@@ -142,14 +142,14 @@ mod tests {
     #[test]
     fn login_url_carries_both_fragments() {
         let url = login_url(41000, "tok", 0);
-        assert!(url.starts_with("https://atcoder.jp/login#ac-login=41000.tok.0"));
-        assert!(url.contains("&ac-service=41000.tok"));
+        assert!(url.starts_with("https://atcoder.jp/login#atc-login=41000.tok.0"));
+        assert!(url.contains("&atc-service=41000.tok"));
     }
 
     #[test]
     fn windows_open_argv_preserves_fragment_and_ampersand() {
         let url = format!(
-            "https://atcoder.jp/login#{}&ac-service=1.t",
+            "https://atcoder.jp/login#{}&atc-service=1.t",
             pairing_fragment(1, "t", 0)
         );
         let (program, args) = windows_open_argv(&url);

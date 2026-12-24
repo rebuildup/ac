@@ -2,7 +2,7 @@
 //! refers to, and how a user-supplied selector maps onto them
 //! (design doc §5.3).
 //!
-//! The boundary is the nearest ancestor owning `.ac/` (the atc root —
+//! The boundary is the nearest ancestor owning `.atc/` (the atc root —
 //! a collection directory or a standalone contest project) plus the
 //! contest packages and problem directories below it. CLI and TUI
 //! share [`scope_here`]; neither has a fallback or alias rule of its
@@ -12,14 +12,14 @@ use std::fs;
 use std::path::Path;
 
 use crate::error::{AppError, Result};
-use crate::state::{AC_DIR_NAME, WorkspaceRoot};
+use crate::state::{ATC_DIR_NAME, WorkspaceRoot};
 
 use super::{ContestProject, ProblemRef, is_contest_package, is_symlink, read_problem};
 
 /// What the current directory resolves to inside an atc root.
 #[derive(Clone, Debug)]
 pub struct Scope {
-    /// The atc root (`.ac/` owner) found from the cwd.
+    /// The atc root (`.atc/` owner) found from the cwd.
     pub root: WorkspaceRoot,
     /// Resolved scope kind.
     pub kind: ScopeKind,
@@ -44,15 +44,15 @@ pub enum ScopeKind {
     },
 }
 
-/// Finds the nearest ancestor of `cwd` (inclusive) owning `.ac/`.
+/// Finds the nearest ancestor of `cwd` (inclusive) owning `.atc/`.
 #[must_use]
 pub fn find_root(cwd: &Path) -> Option<WorkspaceRoot> {
     for ancestor in cwd.ancestors() {
-        let ac_dir = ancestor.join(AC_DIR_NAME);
-        if ac_dir.is_dir() {
+        let atc_dir = ancestor.join(ATC_DIR_NAME);
+        if atc_dir.is_dir() {
             return Some(WorkspaceRoot {
                 root: ancestor.to_path_buf(),
-                ac_dir,
+                atc_dir,
             });
         }
     }
@@ -63,7 +63,7 @@ pub fn find_root(cwd: &Path) -> Option<WorkspaceRoot> {
 ///
 /// # Errors
 ///
-/// [`AppError::usage`] when no ancestor owns `.ac/`.
+/// [`AppError::usage`] when no ancestor owns `.atc/`.
 pub fn require_root() -> Result<WorkspaceRoot> {
     let cwd = std::env::current_dir()
         .map_err(|e| AppError::env(format!("cannot determine current directory: {e}")))?;
@@ -152,7 +152,7 @@ fn resolve_standalone(root: &WorkspaceRoot, cwd: &Path) -> Result<ScopeKind> {
     let (Some(first), Some(second)) = (components.next(), components.next()) else {
         return Ok(ScopeKind::Contest(contest));
     };
-    // Only `cases/<label>` is a problem scope; `src/`, `.ac/`, and
+    // Only `cases/<label>` is a problem scope; `src/`, `.atc/`, and
     // every other child stays at contest scope.
     if first != "cases" {
         return Ok(ScopeKind::Contest(contest));

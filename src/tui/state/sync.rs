@@ -31,7 +31,7 @@ pub(crate) fn mtime_ms(mtime: SystemTime) -> u64 {
 const ACTIVITY_SWEEP_MS: u64 = 10_000;
 
 /// Stat-only signature of the joined-problem set: every immediate
-/// subdirectory of the atc root (except `.ac/` and `target/`) mapped
+/// subdirectory of the atc root (except `.atc/` and `target/`) mapped
 /// to its mtime, plus every discovered `problem.json` mapped to its
 /// mtime. Directory mtimes catch problem/contest package
 /// add/remove/rename; `problem.json` mtimes catch content refreshes
@@ -54,7 +54,7 @@ pub(super) fn workspace_signature(project: &WorkspaceRoot) -> BTreeMap<PathBuf, 
             let noise = entry
                 .file_name()
                 .to_str()
-                .is_some_and(|n| n == ".ac" || n == "target");
+                .is_some_and(|n| n == ".atc" || n == "target");
             if !noise {
                 insert(path, &mut sig);
             }
@@ -104,7 +104,7 @@ impl AppState {
         self.expire_toasts();
     }
 
-    /// Reloads `.ac/activities/` only when the directory changed
+    /// Reloads `.atc/activities/` only when the directory changed
     /// (atomic writes always bump its mtime) or the periodic sweep is
     /// due — avoids re-parsing every record on every 150 ms tick.
     fn sync_activities(&mut self, project: &WorkspaceRoot) {
@@ -192,7 +192,7 @@ impl AppState {
         self.config = config::load_config(project);
     }
 
-    /// Mirrors `.ac/results/<contest>/<task>.json`, re-parsing only
+    /// Mirrors `.atc/results/<contest>/<task>.json`, re-parsing only
     /// changed files. Map keys are the canonical `contest/task`
     /// problem keys.
     fn sync_results(&mut self, project: &WorkspaceRoot) {

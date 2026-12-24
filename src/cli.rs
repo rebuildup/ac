@@ -58,7 +58,7 @@ pub enum Command {
         /// Problem to submit (default: the only joined problem).
         problem: Option<String>,
         /// Language pattern matched against the submit form
-        /// (default: `language` in `.ac/config.json`, else `rust`).
+        /// (default: `language` in `.atc/config.json`, else `rust`).
         #[arg(long)]
         language: Option<String>,
     },

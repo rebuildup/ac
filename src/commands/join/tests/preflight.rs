@@ -66,8 +66,8 @@ fn join_target_refuses_previous_layout_before_side_effects() {
     let err = crate::commands::join::join_target(&project, "abc351_b", &|_| {}, &|_| {})
         .expect_err("entry must refuse previous layout");
     assert!(err.to_string().contains("replaced v2.0.0 layout"), "{err}");
-    assert!(!project.ac_dir.join("activities").exists());
-    assert!(!project.ac_dir.join("config.json").exists());
+    assert!(!project.atc_dir.join("activities").exists());
+    assert!(!project.atc_dir.join("config.json").exists());
     assert!(contest_dir.join("a/main.rs").is_file());
 }
 

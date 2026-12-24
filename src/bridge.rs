@@ -11,7 +11,7 @@
 //! - `GET  /health` — liveness probe for `atc doctor`.
 //!
 //! The server binds `127.0.0.1` only and persists coordinates to
-//! `.ac/bridge.json` (mode 0600).
+//! `.atc/bridge.json` (mode 0600).
 
 mod guard;
 mod http;
@@ -54,7 +54,7 @@ pub struct Shared {
 
 impl Bridge {
     /// Binds a free port in 41000–49999 and starts serving. When
-    /// `.ac/bridge.json` already describes a bridge, its port and
+    /// `.atc/bridge.json` already describes a bridge, its port and
     /// service token are reused so extension credentials stay valid
     /// across CLI invocations.
     ///
@@ -123,7 +123,7 @@ impl Bridge {
         let serve_state = Arc::clone(&state);
         let token = info.service_token.clone();
         std::thread::Builder::new()
-            .name("ac-bridge".to_owned())
+            .name("atc-bridge".to_owned())
             .spawn(move || http::serve(listener, serve_state, token, flag))
             .map_err(|e| AppError::env(format!("cannot start bridge thread: {e}")))?;
         Ok(Self {

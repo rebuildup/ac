@@ -72,12 +72,12 @@ fn normalize_label_folds_and_trims() {
 }
 
 #[test]
-fn init_creates_only_ac_dir() {
+fn init_creates_only_atc_dir() {
     let dir = tempfile::tempdir().expect("tempdir");
     let target = dir.path().join("collection");
     let outcome = init_project(&target).expect("init");
     assert!(outcome.created);
-    assert!(target.join(".ac/.gitignore").is_file());
+    assert!(target.join(".atc/.gitignore").is_file());
     assert!(!target.join("Cargo.toml").exists());
     assert!(!target.join("src").exists());
     // Idempotent.
@@ -130,7 +130,7 @@ fn list_contests_finds_packages_only() {
     fs::create_dir_all(dir.path().join("notes")).expect("mkdir notes");
     let names: Vec<String> = list_contests(&crate::state::WorkspaceRoot {
         root: dir.path().to_path_buf(),
-        ac_dir: dir.path().join(".ac"),
+        atc_dir: dir.path().join(".atc"),
     })
     .into_iter()
     .map(|c| c.name)
@@ -301,11 +301,11 @@ fn list_all_problems_refuses_cross_package_identity_collision() {
         .expect("write manifest");
         write_problem(&pkg.join("cases/a"), "abc351", "abc351_a");
     }
-    let ac_dir = dir.path().join(".ac");
-    fs::create_dir_all(&ac_dir).expect("mkdir .ac");
+    let atc_dir = dir.path().join(".atc");
+    fs::create_dir_all(&atc_dir).expect("mkdir .atc");
     let root = WorkspaceRoot {
         root: dir.path().to_path_buf(),
-        ac_dir,
+        atc_dir,
     };
     let error = list_all_problems(&root).expect_err("identity collision must fail");
     assert!(error.to_string().contains("both claim"), "{error}");

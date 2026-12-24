@@ -1,6 +1,6 @@
-//! Local `atc` state under `.ac/` (design doc §5.4).
+//! Local `atc` state under `.atc/` (design doc §5.4).
 //!
-//! `.ac/` belongs to the atc root — a user-owned collection directory
+//! `.atc/` belongs to the atc root — a user-owned collection directory
 //! or a standalone contest project — and holds only auxiliary state:
 //! settings, the loopback bridge coordinates, the `AtCoder` session
 //! credential, activities, per-problem results, submit locks, and
@@ -27,7 +27,7 @@ pub use credentials::{clear_session, load_session, load_session_handle, save_new
 pub(crate) use lock::{lock_state, lock_submit};
 
 /// Name of the per-root state directory.
-pub const AC_DIR_NAME: &str = ".ac";
+pub const ATC_DIR_NAME: &str = ".atc";
 
 /// Persisted loopback bridge coordinates (`bridge.json`, 0600).
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -38,7 +38,7 @@ pub struct BridgeInfo {
     pub service_token: String,
 }
 
-/// An atc root located on disk: the directory owning `.ac/`.
+/// An atc root located on disk: the directory owning `.atc/`.
 ///
 /// The root is either a collection directory (contest projects are
 /// its children) or a standalone contest project (it is itself a
@@ -46,35 +46,35 @@ pub struct BridgeInfo {
 /// [`crate::workspace::resolve_scope`], not by this type.
 #[derive(Clone, Debug)]
 pub struct WorkspaceRoot {
-    /// Absolute root path (contains `.ac/`).
+    /// Absolute root path (contains `.atc/`).
     pub root: PathBuf,
-    /// `<root>/.ac`.
-    pub ac_dir: PathBuf,
+    /// `<root>/.atc`.
+    pub atc_dir: PathBuf,
 }
 
 impl WorkspaceRoot {
-    /// `.ac/` directory path.
+    /// `.atc/` directory path.
     #[must_use]
-    pub fn ac_dir(&self) -> &Path {
-        &self.ac_dir
+    pub fn atc_dir(&self) -> &Path {
+        &self.atc_dir
     }
 
     /// `bridge.json` path.
     #[must_use]
     pub fn bridge_file(&self) -> PathBuf {
-        self.ac_dir.join("bridge.json")
+        self.atc_dir.join("bridge.json")
     }
 
     /// `config.json` path (root-local settings; NOT gitignored).
     #[must_use]
     pub fn config_file(&self) -> PathBuf {
-        self.ac_dir.join("config.json")
+        self.atc_dir.join("config.json")
     }
 
     /// `credentials/` directory.
     #[must_use]
     pub fn credentials_dir(&self) -> PathBuf {
-        self.ac_dir.join("credentials")
+        self.atc_dir.join("credentials")
     }
 
     /// Session credential file inside `credentials/`.
@@ -86,7 +86,7 @@ impl WorkspaceRoot {
     /// `activities/` directory: one `<pid>-<seq>.json` per running job.
     #[must_use]
     pub fn activities_dir(&self) -> PathBuf {
-        self.ac_dir.join("activities")
+        self.atc_dir.join("activities")
     }
 
     /// `activities/<pid>-<seq>.json` path for one command job.
@@ -98,7 +98,7 @@ impl WorkspaceRoot {
     /// `results/` directory holding per-problem test/submit results.
     #[must_use]
     pub fn results_dir(&self) -> PathBuf {
-        self.ac_dir.join("results")
+        self.atc_dir.join("results")
     }
 
     /// `results/<contest>/<task>.json` path for one problem. Both
@@ -112,7 +112,7 @@ impl WorkspaceRoot {
     }
 
     /// Verifies `path` — which must live under this root — does not
-    /// traverse a symlink/junction at or below the root. Every `.ac/`
+    /// traverse a symlink/junction at or below the root. Every `.atc/`
     /// write and delete goes through this check first so a planted
     /// link can never redirect runtime state outside the workspace
     /// (design doc §5.6).
@@ -152,10 +152,10 @@ mod tests {
 
     pub(crate) fn temp_root() -> (tempfile::TempDir, WorkspaceRoot) {
         let dir = tempfile::tempdir().expect("tempdir");
-        let ac_dir = dir.path().join(".ac");
-        fs::create_dir_all(&ac_dir).expect("mkdir .ac");
+        let atc_dir = dir.path().join(".atc");
+        fs::create_dir_all(&atc_dir).expect("mkdir .atc");
         let root = dir.path().to_path_buf();
-        (dir, WorkspaceRoot { root, ac_dir })
+        (dir, WorkspaceRoot { root, atc_dir })
     }
 
     #[test]

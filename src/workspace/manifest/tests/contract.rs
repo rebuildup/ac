@@ -39,7 +39,7 @@ fn adoptable_rejects_virtual_manifest_contest_package() {
         "[package]\nname = \"abc350\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
     )
     .expect("package manifest");
-    ensure_adoptable(&pkg).expect("ac-shaped contest package is adoptable");
+    ensure_adoptable(&pkg).expect("atc-shaped contest package is adoptable");
 }
 
 /// A package holding problem `a` (explicit `path`) plus a name-only
