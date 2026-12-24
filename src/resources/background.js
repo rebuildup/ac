@@ -658,9 +658,15 @@ function atcMainConfigure(id, config) {
     }
 }
 
-// The only catalog entries allowed to run in the MAIN world. Kept in
-// sync with catalog.js `world: 'main'` entries by contract test.
-const MAIN_MODULE_IDS = new Set(['perf-graph', 'standings-analysis']);
+// The only catalog entries allowed to run in the MAIN world, mapped
+// to the exact file injected for each. Kept in sync with catalog.js
+// `world: 'main'` entries by contract test; never derive the file
+// path from the message id.
+const MAIN_MODULE_FILES = {
+    'perf-graph': 'main/perf-graph.js',
+    'standings-analysis': 'main/standings-analysis.js',
+};
+const MAIN_MODULE_IDS = new Set(Object.keys(MAIN_MODULE_FILES));
 
 async function atcoderTabUrl(tabId) {
     try {
@@ -714,7 +720,7 @@ async function syncMainModule(sender, message) {
         await chrome.scripting.executeScript({
             target,
             world: 'MAIN',
-            files: [`main/${id}.js`],
+            files: [MAIN_MODULE_FILES[id]],
         });
     } catch (error) {
         console.warn(`[atc] main module inject failed: ${id}`, error);

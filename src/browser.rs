@@ -64,6 +64,10 @@ const EXTENSION_FILES: &[(&str, &str)] = &[
         "main/standings-analysis.js",
         include_str!("resources/main/standings-analysis.js"),
     ),
+    (
+        "THIRD_PARTY_LICENSES.txt",
+        include_str!("resources/THIRD_PARTY_LICENSES.txt"),
+    ),
     ("options.html", include_str!("resources/options.html")),
     ("options.js", include_str!("resources/options.js")),
 ];
@@ -298,7 +302,10 @@ mod tests {
             );
         }
         // Every non-manifest file must be reachable: referenced by the
-        // manifest or by an exported HTML page, so nothing dead ships.
+        // manifest, by an exported HTML page, or by name inside
+        // background.js (MAIN-world modules are injected via
+        // chrome.scripting.executeScript, which needs no manifest or
+        // web_accessible_resources entry), so nothing dead ships.
         let mut reachable: std::collections::BTreeSet<String> =
             manifest_references(&manifest).into_iter().collect();
         for (name, contents) in EXTENSION_FILES {
@@ -308,6 +315,19 @@ mod tests {
             {
                 for reference in html_references(contents) {
                     reachable.insert(reference);
+                }
+            }
+            if *name == "background.js" {
+                for token in contents.split(|c: char| {
+                    !(c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '/' || c == '.')
+                }) {
+                    if token.starts_with("main/")
+                        && Path::new(token)
+                            .extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("js"))
+                    {
+                        reachable.insert(token.to_owned());
+                    }
                 }
             }
         }

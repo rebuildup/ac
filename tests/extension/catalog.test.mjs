@@ -9,7 +9,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, readdirSync } from 'node:fs';
+import { readFileSync, readdirSync, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import vm from 'node:vm';
@@ -139,10 +139,17 @@ test('background MAIN_MODULE_IDS matches catalog world:main entries', () => {
         .filter((_, i) => ctx.atcCatalog[i].world === 'main')
         .sort();
     const bg = load('background.js');
-    const m = bg.match(/MAIN_MODULE_IDS\s*=\s*new Set\(\[([^\]]*)\]\)/);
-    assert.ok(m, 'background.js must declare MAIN_MODULE_IDS');
-    const allowed = [...m[1].matchAll(/'([^']+)'/g)].map((x) => x[1]).sort();
+    const manifest = JSON.parse(load('manifest.json'));
+    const m = bg.match(/MAIN_MODULE_FILES\s*=\s*\{([^}]*)\}/);
+    assert.ok(m, 'background.js must declare MAIN_MODULE_FILES');
+    const allowed = [...m[1].matchAll(/'([^']+)'\s*:/g)].map((x) => x[1]).sort();
     assert.deepEqual(allowed, mainIds);
+    // Each mapped file must exist under src/resources and stay out of
+    // the content-script and manifest surfaces.
+    for (const [, , file] of m[1].matchAll(/'([^']+)'\s*:\s*'([^']+)'/g)) {
+        assert.ok(existsSync(path.join(RESOURCES, file)), `${file} missing`);
+        assert.ok(!manifest.content_scripts[0].js.includes(file));
+    }
 });
 
 test('every behavior file registers or stays side-effect free at load', () => {
