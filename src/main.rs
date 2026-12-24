@@ -12,7 +12,6 @@ mod config;
 mod error;
 mod http;
 mod json;
-mod mise;
 mod parse;
 mod rating;
 mod state;
@@ -38,7 +37,7 @@ fn main() {
         return;
     };
     let result = match command {
-        Command::Init { dir, mise } => commands::init::run(dir, mise, json),
+        Command::Init { dir } => commands::init::run(dir, json),
         Command::Doctor => commands::doctor::run(json),
         Command::Login => commands::login::run(json),
         Command::Logout => commands::logout::run(json),

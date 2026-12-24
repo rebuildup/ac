@@ -148,8 +148,6 @@ help を表示する。
 ```text
 atcoder/                    # user-owned collection root
   mise.toml                 # optional: ユーザー任意の tool pin
-  mise.local.toml           # optional: マシン固有の上書き
-                            #   (`ac init --mise` の pwsh hooks)
   .ac/                      # optional: ac ローカル設定/セッション/
                             #   キャッシュ/ランタイム状態のみ
   abc350/                   # contest project(独立パッケージ)
@@ -491,21 +489,12 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
   「どの `ac` が実行されるか」を明示する。Windows PowerShell では
   `ac` が `Add-Content` の alias であるため、検出時は ac 自身が
   profile を改変せず、利用者が取れる安全な解消案を具体的に案内する。
-  プロジェクト内での裸 `ac` の正規経路は `ac init --mise` が生成する
-  project-local 設定であり、pin は `mise.toml` の `[tools]`、
-  PowerShell enter/leave hook (`shell = "pwsh"` + `script`) は
-  `mise.local.toml` の管理領域に置く。`ac.exe` が `mise which ac` の
-  解決先(プロジェクト pin)を指す場合に限りプロジェクト内でのみ `ac`
-  を `ac.exe` に切替え、退出時に元の alias を復元する。hook 本文の
-  正本は `src/mise/hooks.rs` に一元化し、`ac init --mise` が
-  マーカー区切りの管理領域として `mise.local.toml` へ冪等に書き込む
-  (既存内容は保全、`mise.toml`/`mise.local.toml` いずれの未マーク
-  ac hook も競合として中断。旧版が `mise.toml` に書いた管理領域は
-  除去する)。ac は mise を起動しない。trust と install は利用者が
-  通常の `mise trust` / `mise install` で行う。pin 未インストール
-  時は enter が no-op となり、利用者は `mise install` 後に `cd`
-  し直す。`ac.exe` 明示・`mise exec -- ac` は hook を使わない場合の
-  代替経路である。
+  ac は親 shell を変更できず、配布経路(mise/cargo/archive)に依存
+  しない shell 統合機構は存在しないため、PowerShell での裸 `ac` は
+  `ac.exe` 明示または利用者自身の profile alias
+  (`Set-Alias ac ac.exe`)を正式な回避策とする。実行ファイル名は
+  全導入経路で `ac`(`Windows` では `ac.exe`)に統一し、改名や
+  第 2 バイナリの同梱は行わない(one binary 不変条件)。
 - ブラウザ起動は OS 標準機構(`open` / `cmd start` / PowerShell
   `Start-Process`)の薄いラッパに限定し、失敗時は URL 表示に留める。
   `#`・`&` を含む fragment/query が Windows で壊れないことを
