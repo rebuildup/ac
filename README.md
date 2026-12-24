@@ -23,7 +23,7 @@ cd atcoder
 
 | 利用する版 | 作業ディレクトリで実行 |
 | --- | --- |
-| v3.0.0 | `mise use github:rebuildup/atc@3.0.0` |
+| v3.1.0 | `mise use github:rebuildup/atc@3.1.0` |
 
 `mise` を有効にしたシェルで `atc --version` を実行し、選んだ版を確認します。別のコマンドが起動する場合は `mise exec -- atc --version` で確認できます。
 
@@ -32,7 +32,7 @@ cd atcoder
 パッケージ名は [`atcoder-cli`](https://crates.io/crates/atcoder-cli)、実行ファイル名は `atc` です。crates.io の同名パッケージ `atc` は別のプロジェクトです。以下でバージョンを指定できます。
 
 ```sh
-cargo install atcoder-cli --version 3.0.0 --locked
+cargo install atcoder-cli --version 3.1.0 --locked
 ```
 
 ### リリースアーカイブで導入する場合
@@ -41,19 +41,19 @@ cargo install atcoder-cli --version 3.0.0 --locked
 
 | 環境 | アーカイブ |
 | --- | --- |
-| macOS（Apple Silicon） | `atc-v3.0.0-aarch64-apple-darwin.tar.gz` |
-| macOS（Intel） | `atc-v3.0.0-x86_64-apple-darwin.tar.gz` |
-| Linux（x86_64） | `atc-v3.0.0-x86_64-unknown-linux-gnu.tar.gz` |
-| Windows（x86_64） | `atc-v3.0.0-x86_64-pc-windows-msvc.zip` |
+| macOS（Apple Silicon） | `atc-v3.1.0-aarch64-apple-darwin.tar.gz` |
+| macOS（Intel） | `atc-v3.1.0-x86_64-apple-darwin.tar.gz` |
+| Linux（x86_64） | `atc-v3.1.0-x86_64-unknown-linux-gnu.tar.gz` |
+| Windows（x86_64） | `atc-v3.1.0-x86_64-pc-windows-msvc.zip` |
 
 アーカイブと同じページにある `SHA256SUMS.txt` でチェックサムを確認します。**ダウンロードまたはチェックサム確認に失敗した場合は、展開も配置も行わないでください。** 確認できたら展開し、`atc`（Windows は `atc.exe`）を PATH の通った**実在する**ディレクトリに置きます。
 
 ```sh
-# macOS / Linux の例(v3.0.0・Apple Silicon の場合)
-curl -LO https://github.com/rebuildup/atc/releases/download/v3.0.0/atc-v3.0.0-aarch64-apple-darwin.tar.gz
-curl -LO https://github.com/rebuildup/atc/releases/download/v3.0.0/SHA256SUMS.txt
+# macOS / Linux の例(v3.1.0・Apple Silicon の場合)
+curl -LO https://github.com/rebuildup/atc/releases/download/v3.1.0/atc-v3.1.0-aarch64-apple-darwin.tar.gz
+curl -LO https://github.com/rebuildup/atc/releases/download/v3.1.0/SHA256SUMS.txt
 grep aarch64-apple-darwin SHA256SUMS.txt | shasum -a 256 -c   # OK と出ることを確認してから次へ
-tar -xzf atc-v3.0.0-aarch64-apple-darwin.tar.gz
+tar -xzf atc-v3.1.0-aarch64-apple-darwin.tar.gz
 mkdir -p ~/.local/bin                                        # 配置先が存在することを確認
 install -m 755 atc ~/.local/bin/atc                          # PATH の通ったディレクトリに置き換えてください
 ```
@@ -61,18 +61,18 @@ install -m 755 atc ~/.local/bin/atc                          # PATH の通った
 Windows では PowerShell で同じ契約を確認します。
 
 ```powershell
-curl.exe -LO https://github.com/rebuildup/atc/releases/download/v3.0.0/atc-v3.0.0-x86_64-pc-windows-msvc.zip
-curl.exe -LO https://github.com/rebuildup/atc/releases/download/v3.0.0/SHA256SUMS.txt
+curl.exe -LO https://github.com/rebuildup/atc/releases/download/v3.1.0/atc-v3.1.0-x86_64-pc-windows-msvc.zip
+curl.exe -LO https://github.com/rebuildup/atc/releases/download/v3.1.0/SHA256SUMS.txt
 $line = (Get-Content SHA256SUMS.txt | Select-String 'x86_64-pc-windows-msvc' | Select-Object -First 1).Line
 $expected = ($line -split '\s+')[0]
-$actual = (Get-FileHash .\atc-v3.0.0-x86_64-pc-windows-msvc.zip -Algorithm SHA256).Hash.ToLower()
+$actual = (Get-FileHash .\atc-v3.1.0-x86_64-pc-windows-msvc.zip -Algorithm SHA256).Hash.ToLower()
 if ($expected -ne $actual) { throw "checksum mismatch; do not extract" }
 # 一致したら:
-Expand-Archive .\atc-v3.0.0-x86_64-pc-windows-msvc.zip -DestinationPath .
+Expand-Archive .\atc-v3.1.0-x86_64-pc-windows-msvc.zip -DestinationPath .
 # atc.exe を PATH の通った実在するディレクトリへ移動
 ```
 
-`atc --version` で `atc 3.0.0` と表示されれば完了です。
+`atc --version` で `atc 3.1.0` と表示されれば完了です。
 
 ## 過去問を解く
 

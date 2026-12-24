@@ -3,7 +3,7 @@
 # v0.5.x line (`cargo install atcoder-cli` keeps working); the shipped
 # binary is `atc` since the 3.0.0 rename.
 name = "atcoder-cli"
-version = "3.0.0"
+version = "3.1.0"
 edition = "2024"
 rust-version = "1.85.0"
 license = "MIT OR Apache-2.0"
