@@ -497,7 +497,10 @@ async function handleChallenge(pairing, job) {
 // GET requests to an explicit allowlist only — it is not a generic
 // proxy and never forwards cookies or credentials.
 
-const FETCH_PROXY_ALLOWLIST = ['https://kenkoooo.com/'];
+const FETCH_PROXY_ALLOWLIST = [
+    'https://kenkoooo.com/',
+    'https://data.ac-predictor.com/',
+];
 
 function fetchProxy(message, sendResponse) {
     const url = typeof message.url === 'string' ? message.url : '';
@@ -525,6 +528,69 @@ function fetchProxy(message, sendResponse) {
         })
         .catch((error) => sendResponse({ ok: false, error: String(error) }));
     return true;
+}
+
+// --- MAIN-world page modules ---------------------------------------------
+//
+// Catalog entries with `world: 'main'` need page globals (Vue
+// instances, CreateJS, page jQuery) that isolated content scripts
+// cannot see. modules.js reports the desired state; this worker
+// injects main/<id>.js into the MAIN world and pushes config through
+// atcMainConfigure. Module files are idempotent: they register
+// window.__atcMainModules[id] once per document and react to
+// onConfig({enabled, mode}) for later changes.
+
+// Serialized into the page by chrome.scripting.executeScript — must
+// stay self-contained (no closure references).
+function atcMainConfigure(id, config) {
+    window.__atcMainConfig = window.__atcMainConfig || {};
+    window.__atcMainConfig[id] = config;
+    const modules = window.__atcMainModules || {};
+    const mod = modules[id];
+    if (mod && typeof mod.onConfig === 'function') {
+        try {
+            mod.onConfig(config);
+        } catch (error) {
+            console.warn('[atc-main:' + id + '] onConfig failed', error);
+        }
+    }
+}
+
+async function syncMainModule(sender, message) {
+    const tabId = sender.tab && sender.tab.id;
+    const id = typeof message.id === 'string' ? message.id : '';
+    if (tabId === null || tabId === undefined || !/^[a-z0-9-]+$/.test(id)) {
+        return;
+    }
+    const config = {
+        enabled: message.enabled === true,
+        mode: typeof message.mode === 'string' ? message.mode : undefined,
+    };
+    const target = { tabId };
+    try {
+        await chrome.scripting.executeScript({
+            target,
+            world: 'MAIN',
+            func: atcMainConfigure,
+            args: [id, config],
+        });
+    } catch {
+        // Tab navigated away or cannot be scripted; the next
+        // reconcile on the new document retries.
+        return;
+    }
+    if (!config.enabled) {
+        return;
+    }
+    try {
+        await chrome.scripting.executeScript({
+            target,
+            world: 'MAIN',
+            files: [`main/${id}.js`],
+        });
+    } catch (error) {
+        console.warn(`[atc] main module inject failed: ${id}`, error);
+    }
 }
 
 // --- messages ------------------------------------------------------------
@@ -558,6 +624,13 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     }
     if (message.type === 'atc-fetch') {
         return fetchProxy(message, sendResponse);
+    }
+    if (message.type === 'atc-main-module') {
+        syncMainModule(_sender, message).catch((error) =>
+            console.warn('[atc] main module sync failed', error)
+        );
+        sendResponse({ ok: true });
+        return false;
     }
     if (message.type === 'atc-service-pairing') {
         const port = Number(message.port);

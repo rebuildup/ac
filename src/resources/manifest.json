@@ -7,12 +7,22 @@
   "host_permissions": [
     "https://atcoder.jp/*",
     "https://kenkoooo.com/*",
+    "https://data.ac-predictor.com/*",
     "http://127.0.0.1/*"
   ],
   "background": {
     "service_worker": "background.js"
   },
   "action": {},
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "main/perf-graph.js",
+        "main/standings-analysis.js"
+      ],
+      "matches": ["https://atcoder.jp/*"]
+    }
+  ],
   "options_ui": {
     "page": "options.html",
     "open_in_tab": true
@@ -31,6 +41,8 @@
         "modules/performance-colorizer.js",
         "modules/difficulty-display.js",
         "modules/all-editorials.js",
+        "modules/ac-predictor.js",
+        "modules/result-notifier.js",
         "content.js"
       ],
       "run_at": "document_start",

@@ -514,13 +514,38 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
 - release-3.1.0 時点の搭載モジュール(#826): `dropdown-tasks`、
   `all-open`、`language-buttons`、`user-colorizer`、
   `performance-colorizer`、`difficulty-display`、
-  `all-editorials`。各モジュール冒頭コメントに upstream の
-  出典(Greasy Fork ID・作者・版・ライセンス)と移植時の相違を記録し、
-  機能対応表は Issue #37 の移行表が正本。`difficulty-display` のみ
-  kenkoooo.com(AtCoder Problems)の公開 GET API/JSON を読み、
-  Cache API + ETag で再検証する。上流が CDN から読んでいた
+  `all-editorials`(#826)。#827 で `ac-predictor`(full/minimal を
+  1 モジュールの排他 mode として統合)、`result-notifier`、
+  `standings-analysis`、`perf-graph` を追加。各モジュール冒頭
+  コメントに upstream の出典(Greasy Fork ID・作者・版・
+  ライセンス)と移植時の相違を記録し、機能対応表は Issue #37 の
+  移行表が正本。
+- 外部接続は catalog で接続先を明示した公開 GET のみ:
+  `difficulty-display` は kenkoooo.com(AtCoder Problems)の
+  公開 API/JSON を Cache API + ETag で再検証して読み、
+  `ac-predictor` は data.ac-predictor.com の aperfs /
+  contest-details JSON を allowlist 済みの read-only
+  service-worker proxy 経由で読み、atcoder.jp 公式の
+  standings/extended・results・standings・virtual JSON は
+  same-origin fetch で読む。`standings-analysis` と
+  `perf-graph` は外部送信なし。上流が CDN から読んでいた
   KaTeX/prettify/timeago は同梱せず、`all-editorials` では
   数式が TeX ソース表示・コード非ハイライトの既知の相違がある。
+- ページの JS グローバル(Vue インスタンス・`rating_history`・
+  easeljs の `createjs`・ページ jQuery)が必要なモジュールは
+  catalog entry の `world: 'main'` で宣言し、`main/<id>.js`
+  として同梱する。content script は isolate world のため
+  これらに触れられず、代わりに modules.js が希望状態を
+  service worker へ通知し、background.js が
+  `chrome.scripting.executeScript`(`world: 'MAIN'`)で
+  `web_accessible_resources` 済みのファイルを注入する。
+  設定変更は serialize された `atcMainConfigure` func 経由で
+  `window.__atcMainConfig` / `__atcMainModules[id].onConfig`
+  に届き、MAIN 側モジュールは `onConfig({enabled, mode})` で
+  boot/teardown を駆動する(Turnstile mint と同じ注入経路)。
+  MAIN world では chrome.* API と atcSettings が使えないため、
+  永続化が必要な表示設定はページ origin の localStorage に
+  閉じる(`perf-graph` の showPerformance)。
 
 ### プラットフォーム差分
 

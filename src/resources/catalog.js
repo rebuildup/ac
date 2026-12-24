@@ -19,6 +19,12 @@
 //                    empty means every atcoder.jp page
 //   modes            optional exclusive choices, e.g.
 //                    [{ id: 'full', label: '…' }, { id: 'minimal', … }]
+//   world            optional; 'main' marks modules that must run in
+//                    the page MAIN world (they need page globals such
+//                    as Vue instances or CreateJS). They ship under
+//                    main/<id>.js, are injected by background.js via
+//                    chrome.scripting.executeScript, and are not part
+//                    of the content_scripts list.
 
 'use strict';
 
@@ -78,5 +84,41 @@ globalThis.atcCatalog = [
             'コンテストの解説一覧ページで、各問題の解説をその場に展開して一覧表示します（View All Editorials 移植）',
         defaultEnabled: true,
         urlPrefixes: ['/contests/'],
+    },
+    {
+        id: 'ac-predictor',
+        title: 'ac-predictor（レート予測）',
+        description:
+            '順位表・ユーザーページ・問題ページに推定パフォーマンス/レートを表示します。full は拡張順位表・バーチャル対応、minimal は順位表のみ（ac-predictor / ac-predictor-minimal 統合移植）',
+        defaultEnabled: true,
+        modes: [
+            { id: 'full', label: 'フル（拡張順位表・バーチャル含む）' },
+            { id: 'minimal', label: 'ミニマル（順位表のみ）' },
+        ],
+    },
+    {
+        id: 'result-notifier',
+        title: '判定結果通知',
+        description:
+            '自分の提出の判定が確定したときページ上に通知を表示します（AtCoderResultNotifier 移植）',
+        defaultEnabled: true,
+    },
+    {
+        id: 'standings-analysis',
+        title: '順位表分析',
+        description:
+            'コンテスト順位表の先頭に問題ごとの正解率・ペナルティ・内部レート分布を表示します（AtCoderStandingsAnalysis 移植）',
+        defaultEnabled: true,
+        urlPrefixes: ['/contests/'],
+        world: 'main',
+    },
+    {
+        id: 'perf-graph',
+        title: 'パフォーマンスグラフ',
+        description:
+            '/users/<name>?graph=rating のレーティンググラフにパフォーマンス推移を重ねて表示します（New AtCoder Perf Graph 移植）',
+        defaultEnabled: true,
+        urlPrefixes: ['/users/'],
+        world: 'main',
     },
 ];

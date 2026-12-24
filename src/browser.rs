@@ -48,6 +48,22 @@ const EXTENSION_FILES: &[(&str, &str)] = &[
         "modules/all-editorials.js",
         include_str!("resources/modules/all-editorials.js"),
     ),
+    (
+        "modules/ac-predictor.js",
+        include_str!("resources/modules/ac-predictor.js"),
+    ),
+    (
+        "modules/result-notifier.js",
+        include_str!("resources/modules/result-notifier.js"),
+    ),
+    (
+        "main/perf-graph.js",
+        include_str!("resources/main/perf-graph.js"),
+    ),
+    (
+        "main/standings-analysis.js",
+        include_str!("resources/main/standings-analysis.js"),
+    ),
     ("options.html", include_str!("resources/options.html")),
     ("options.js", include_str!("resources/options.js")),
 ];
