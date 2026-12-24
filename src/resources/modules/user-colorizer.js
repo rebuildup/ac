@@ -24,6 +24,7 @@
     const TTL_MS = 3 * 60 * 60 * 1000;
 
     const undo = [];
+    let active = false;
 
     function ratingColor(rating) {
         if (rating >= 2800) return '#FF0000';
@@ -59,6 +60,7 @@
     }
 
     function colorize(anchor, ranking, rating) {
+        if (!active) return;
         if (ranking <= 1) {
             const img = document.createElement('img');
             img.style.verticalAlign = 'middle';
@@ -163,6 +165,7 @@
 
     atcModules.register(ID, {
         init() {
+            active = true;
             const path = window.location.pathname || '';
             if (!/^\/contests\/[^/]+\/submissions/.test(path)) return;
 
@@ -179,6 +182,7 @@
 
             getRankingMap()
                 .then((rankingMap) => {
+                    if (!active) return;
                     anchors.forEach(({ a, user }, index) => {
                         const ranking = rankingMap[user] ?? OUT_OF_RANK;
                         // Pace requests like upstream (300 ms stagger).
@@ -194,6 +198,7 @@
                 );
         },
         destroy() {
+            active = false;
             for (const fn of undo.splice(0)) {
                 try {
                     fn();

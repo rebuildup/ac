@@ -17,6 +17,7 @@
 (function () {
     const ID = 'dropdown-tasks';
     let cleanup = null;
+    let active = false;
 
     function contestIdFromPath() {
         const match = /^\/contests\/([^/]+)/.exec(window.location.pathname || '');
@@ -45,6 +46,7 @@
 
     atcModules.register(ID, {
         init() {
+            active = true;
             const contestId = contestIdFromPath();
             const navTabs = document.getElementById('contest-nav-tabs');
             if (!contestId || !navTabs) return;
@@ -109,6 +111,7 @@
                     return res.text();
                 })
                 .then((html) => {
+                    if (!active || !menu.isConnected) return;
                     const doc = new DOMParser().parseFromString(html, 'text/html');
                     const rows = doc.querySelectorAll(
                         '#main-container > div.row > div:nth-child(2) > ' +
@@ -156,6 +159,7 @@
             };
         },
         destroy() {
+            active = false;
             if (cleanup) {
                 cleanup();
                 cleanup = null;

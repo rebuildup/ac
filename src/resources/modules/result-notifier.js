@@ -33,13 +33,16 @@
     const INF = (Number.MAX_SAFE_INTEGER - 1) / 2;
 
     let timer = null;
+    let focusTimer = null;
+    let active = false;
     let lastNotifiedAt = null;
     let lastFocusedAt = INF;
     let container = null;
     let styleEl = null;
 
     const onFocus = () => {
-        setTimeout(() => {
+        focusTimer = setTimeout(() => {
+            focusTimer = null;
             lastFocusedAt = Date.now();
             try {
                 localStorage.setItem(STORAGE_LAST_FETCHED, String(lastFocusedAt));
@@ -105,6 +108,7 @@
     }
 
     function notify(problemNameHtml, contestName, id, resultStatus, label, execTime, usedMemory) {
+        if (!active || !container) return;
         const div = document.createElement('div');
         div.className = 'atc-result-notification';
         div.innerHTML =
@@ -181,6 +185,7 @@
 
     async function reloadAllWJ() {
         timer = null;
+        if (!active) return;
         if (
             !lastNotifiedAt ||
             Date.now() > lastNotifiedAt + CONTAINER_TTL_MS
@@ -262,6 +267,7 @@
 
     atcModules.register(ID, {
         init() {
+            active = true;
             ensureStyle();
             collectWJ();
             container = document.createElement('div');
@@ -276,8 +282,11 @@
             timer = setTimeout(reloadAllWJ, POLL_MS);
         },
         destroy() {
+            active = false;
             clearTimeout(timer);
             timer = null;
+            clearTimeout(focusTimer);
+            focusTimer = null;
             window.removeEventListener('focus', onFocus);
             window.removeEventListener('blur', onBlur);
             if (container) {
