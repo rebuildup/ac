@@ -246,7 +246,7 @@ async function openAndReload(url) {
         ['moduleLoaded', `!!(window.__atcMainModules && window.__atcMainModules['perf-graph'] && window.__atcMainModules['perf-graph'].loaded)`, 'main', 30000],
         ['onoffButton', `!!document.getElementById('onoffButton')`, 'main', 90000],
         ['downloadButton', `!!document.getElementById('downloadGraphButton')`, 'main', 90000],
-        ['perfStageDrawn', `(async () => { for (let i = 0; i < 90; i++) { if (window.__atcPerfGraphTicker && window.stage_graph && window.stage_graph.numChildren > 10) return true; await new Promise(r => setTimeout(r, 1000)); } return false; })()`, 'main', 120000],
+        ['perfStageDrawn', `(async () => { for (let i = 0; i < 90; i++) { if (window.__atcPerfGraphTicker && window.stageGraph && window.stageGraph.numChildren > 10) return true; await new Promise(r => setTimeout(r, 1000)); } return false; })()`, 'main', 120000],
         ['predictorElems', `document.querySelectorAll('[id*="ac-predictor"], [class*="ac-predictor"], #estimator-input').length`, 'isolated', 60000],
     ];
     for (const [name, expr, world, timeout] of probes) {
