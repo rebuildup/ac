@@ -1,5 +1,8 @@
-// all-open — port of Greasy Fork #387471 "atcoder_all_open"
-// (hotman, no explicit @license on Greasy Fork).
+// all-open — clean-room reimplementation of the behavior of
+// Greasy Fork #387471 "atcoder_all_open" (hotman). The upstream
+// script declares no license on Greasy Fork and is all-rights-
+// reserved, so this file was written independently against the
+// documented behavior; no upstream source code is included.
 //
 // Adds a 全ての問題 tab next to the 問題 tab on contest pages.
 // Clicking it opens every task page (up to 20) in new tabs.

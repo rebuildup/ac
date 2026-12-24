@@ -1,6 +1,8 @@
 // difficulty-display — port of Greasy Fork #397185
-// "atcoder-difficulty-display" (hotarunw, MIT, version 2.1.0) plus its
-// runtime dependency atcoder-problems-api (Greasy Fork #437862).
+// "atcoder-difficulty-display" (hotarunw, MIT, version 2.1.0).
+// The upstream @require dependency atcoder-problems-api
+// (Greasy Fork #437862, no license declared) is used only for the
+// public kenkoooo.com API endpoints; no code from it is included.
 //
 // Shows AtCoder Problems (kenkoooo.com) estimated difficulty circles
 // next to task links, and on individual task pages appends Difficulty

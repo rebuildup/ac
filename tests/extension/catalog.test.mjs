@@ -9,7 +9,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, readdirSync } from 'node:fs';
+import { readFileSync, readdirSync, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import vm from 'node:vm';
@@ -120,15 +120,35 @@ test('manifest content_scripts covers isolated modules only', () => {
             `manifest content_scripts must not include MAIN-world ${file}`
         );
     }
-    // MAIN-world files must be reachable via web_accessible_resources
-    // so chrome.scripting.executeScript can inject them.
+    // MAIN-world files are injected via chrome.scripting.executeScript,
+    // which does not require web_accessible_resources (that is only for
+    // page-initiated loads). They must stay out of WAR.
     const war = manifest.web_accessible_resources || [];
     const warFiles = war.flatMap((entry) => entry.resources || []);
     for (const file of mainFiles) {
         assert.ok(
-            warFiles.includes(file),
-            `web_accessible_resources missing ${file}`
+            !warFiles.includes(file),
+            `web_accessible_resources must not list MAIN-world ${file}`
         );
+    }
+});
+
+test('background MAIN_MODULE_IDS matches catalog world:main entries', () => {
+    const ctx = makeContext();
+    const mainIds = Array.from(ctx.atcCatalog, (e) => String(e.id))
+        .filter((_, i) => ctx.atcCatalog[i].world === 'main')
+        .sort();
+    const bg = load('background.js');
+    const manifest = JSON.parse(load('manifest.json'));
+    const m = bg.match(/MAIN_MODULE_FILES\s*=\s*\{([^}]*)\}/);
+    assert.ok(m, 'background.js must declare MAIN_MODULE_FILES');
+    const allowed = [...m[1].matchAll(/'([^']+)'\s*:/g)].map((x) => x[1]).sort();
+    assert.deepEqual(allowed, mainIds);
+    // Each mapped file must exist under src/resources and stay out of
+    // the content-script and manifest surfaces.
+    for (const [, , file] of m[1].matchAll(/'([^']+)'\s*:\s*'([^']+)'/g)) {
+        assert.ok(existsSync(path.join(RESOURCES, file)), `${file} missing`);
+        assert.ok(!manifest.content_scripts[0].js.includes(file));
     }
 });
 

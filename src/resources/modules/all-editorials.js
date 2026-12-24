@@ -1,7 +1,9 @@
-// all-editorials — port of Greasy Fork #416554 "View All
-// Editorials / 解説ぜんぶ見る" (w0mbat; no explicit @license on
-// Greasy Fork — treated as all-rights-reserved upstream, ported as a
-// clean-room-style reimplementation of the documented behavior).
+// all-editorials — clean-room reimplementation of the behavior of
+// Greasy Fork #416554 "View All Editorials / 解説ぜんぶ見る"
+// (w0mbat). The upstream script declares no license on Greasy
+// Fork and is all-rights-reserved, so this file was written
+// independently against the documented behavior; no upstream
+// source code is included.
 //
 // On a contest's /editorial index page, lazily expands every linked
 // per-problem editorial inline so all public editorials can be read

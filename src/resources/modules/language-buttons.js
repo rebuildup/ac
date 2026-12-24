@@ -1,7 +1,9 @@
-// language-buttons — port of Greasy Fork #421663
-// "AtCoderLanguageButtons" (magurofly; no explicit @license on
-// Greasy Fork — treated as all-rights-reserved upstream, ported as a
-// clean-room-style reimplementation of the documented behavior).
+// language-buttons — clean-room reimplementation of the behavior of
+// Greasy Fork #421663 "AtCoderLanguageButtons" (magurofly). The
+// upstream script declares no license on Greasy Fork and is
+// all-rights-reserved, so this file was written independently
+// against the documented behavior; no upstream source code is
+// included.
 //
 // Adds one-click language buttons next to the submit form's language
 // selector, plus a small config UI to choose which languages get

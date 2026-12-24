@@ -14,15 +14,6 @@
     "service_worker": "background.js"
   },
   "action": {},
-  "web_accessible_resources": [
-    {
-      "resources": [
-        "main/perf-graph.js",
-        "main/standings-analysis.js"
-      ],
-      "matches": ["https://atcoder.jp/*"]
-    }
-  ],
   "options_ui": {
     "page": "options.html",
     "open_in_tab": true
