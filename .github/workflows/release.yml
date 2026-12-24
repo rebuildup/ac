@@ -4,6 +4,8 @@ name: release
 # `mise` (github:/ubi: backends) understands:
 #   atc-<tag>-<target-triple>.tar.gz  (macOS/Linux, contains `atc`)
 #   atc-<tag>-<target-triple>.zip     (Windows, contains `atc.exe`)
+# Each archive also carries THIRD_PARTY_LICENSES.txt so the notices
+# shipped inside the extension are readable without installing it.
 # plus SHA256SUMS.txt. Tags containing `-` (pre-releases) are marked
 # as prereleases automatically.
 
@@ -123,14 +125,18 @@ jobs:
           mkdir -p stage
           cp "target/${{ matrix.target }}/release/atc" stage/atc
           chmod +x stage/atc
-          tar -czf "atc-${TAG}-${{ matrix.target }}.tar.gz" -C stage atc
+          # Third-party notices must be readable from the archive
+          # itself, not only via `atc extension`.
+          cp src/resources/THIRD_PARTY_LICENSES.txt stage/
+          tar -czf "atc-${TAG}-${{ matrix.target }}.tar.gz" -C stage atc THIRD_PARTY_LICENSES.txt
       - name: package (windows)
         if: matrix.kind == 'zip'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force stage | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/atc.exe" stage/atc.exe
-          Compress-Archive -Path stage/atc.exe `
+          Copy-Item src/resources/THIRD_PARTY_LICENSES.txt stage/
+          Compress-Archive -Path stage/atc.exe, stage/THIRD_PARTY_LICENSES.txt `
             -DestinationPath "atc-${env:TAG}-${{ matrix.target }}.zip"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

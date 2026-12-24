@@ -150,6 +150,59 @@ test('background MAIN_MODULE_IDS matches catalog world:main entries', () => {
         assert.ok(existsSync(path.join(RESOURCES, file)), `${file} missing`);
         assert.ok(!manifest.content_scripts[0].js.includes(file));
     }
+    // MAIN_MODULE_SCOPES must mirror each world:'main' entry's catalog
+    // urlPrefixes so background.js enforces the same page scope.
+    const sm = bg.match(/MAIN_MODULE_SCOPES\s*=\s*\{([^}]*)\}/);
+    assert.ok(sm, 'background.js must declare MAIN_MODULE_SCOPES');
+    for (const entry of ctx.atcCatalog) {
+        if (entry.world !== 'main') continue;
+        const em = sm[1].match(
+            new RegExp(`'${entry.id}'\\s*:\\s*\\[([^\\]]*)\\]`)
+        );
+        assert.ok(em, `MAIN_MODULE_SCOPES missing ${entry.id}`);
+        const prefixes = [...em[1].matchAll(/'([^']+)'/g)].map((x) => x[1]);
+        const expected = Array.isArray(entry.urlPrefixes)
+            ? entry.urlPrefixes.map(String)
+            : [];
+        assert.equal(
+            prefixes.join('\n'),
+            expected.join('\n'),
+            `${entry.id} scope drift`
+        );
+    }
+});
+
+test('release workflow ships THIRD_PARTY_LICENSES.txt in every archive', () => {
+    const yml = readFileSync(
+        path.resolve(RESOURCES, '../../.github/workflows/release.yml'),
+        'utf8'
+    );
+    // Both package steps must stage the notice into the archive.
+    assert.match(
+        yml,
+        /cp src\/resources\/THIRD_PARTY_LICENSES\.txt stage\//,
+        'unix package step must copy the notice into stage/'
+    );
+    assert.match(
+        yml,
+        /tar -czf "atc-\$\{TAG\}-\$\{\{ matrix\.target \}\}\.tar\.gz" -C stage atc THIRD_PARTY_LICENSES\.txt/,
+        'tar.gz archive must contain the notice'
+    );
+    assert.match(
+        yml,
+        /Copy-Item src\/resources\/THIRD_PARTY_LICENSES\.txt stage\//,
+        'windows package step must copy the notice into stage/'
+    );
+    assert.match(
+        yml,
+        /Compress-Archive -Path stage\/atc\.exe, stage\/THIRD_PARTY_LICENSES\.txt/,
+        'zip archive must contain the notice'
+    );
+    // The notice itself must exist where both steps read it.
+    assert.ok(
+        existsSync(path.join(RESOURCES, 'THIRD_PARTY_LICENSES.txt')),
+        'THIRD_PARTY_LICENSES.txt missing from resources'
+    );
 });
 
 test('every behavior file registers or stays side-effect free at load', () => {

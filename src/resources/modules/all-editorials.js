@@ -1,7 +1,8 @@
 // all-editorials — clean-room reimplementation of the behavior of
 // Greasy Fork #416554 "View All Editorials / 解説ぜんぶ見る"
-// (w0mbat). The upstream script declares no license on Greasy
-// Fork and is all-rights-reserved, so this file was written
+// v1.5.0 (w0mbat; license field verified empty via the Greasy
+// Fork API on 2026-12-24). The upstream script declares no license
+// on Greasy Fork and is all-rights-reserved, so this file was written
 // independently against the documented behavior; no upstream
 // source code is included.
 //
