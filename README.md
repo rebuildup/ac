@@ -23,7 +23,6 @@ cd atcoder
 
 | 利用する版 | 作業ディレクトリで実行 |
 | --- | --- |
-| v2.1.2 | `mise use github:rebuildup/ac@2.1.2` |
 | v2.1.1 | `mise use github:rebuildup/ac@2.1.1` |
 | v2.1.0 | `mise use github:rebuildup/ac@2.1.0` |
 
@@ -31,15 +30,9 @@ cd atcoder
 
 #### Windows PowerShell での `ac`
 
-Windows PowerShell 5.1 / PowerShell 7 では、`ac` が `Add-Content` の組み込み別名として存在し、エイリアスは実行ファイルより先に解決されます。そのため PATH に `ac.exe` があっても、裸の `ac` は `Add-Content` を起動して入力待ちになります。PowerShell では **`ac.exe` と入力してください**。cmd.exe や Git Bash では裸の `ac` がそのまま使えます。
+Windows PowerShell 5.1 / PowerShell 7 では、`ac` が `Add-Content` の組み込み別名として存在し、エイリアスは実行ファイルより先に解決されます。そのため PATH に `ac.exe` があっても、裸の `ac` は `Add-Content` を起動します。cmd.exe や Git Bash では裸の `ac` がそのまま使えます。
 
-毎回 `ac.exe` と打つのが面倒な場合は、PowerShell の profile(`$PROFILE`)に次の 1 行を追加すると、すべてのプロジェクトで裸の `ac` が使えます。
-
-```powershell
-Set-Alias ac ac.exe -Option ReadOnly,AllScope -Force
-```
-
-`ac doctor` の `ps-alias` 項目はこの競合を検出して案内します。
+この競合への暫定的な回避として、PowerShell では `ac.exe` と入力する方法があります。profile(`$PROFILE`)へ `Set-Alias ac ac.exe` を追加すれば裸の `ac` も使えますが、これは全プロジェクトに影響する利用者自身の設定変更であり、ac は推奨も自動適用もしません。`ac doctor` の `ps-alias` 項目は新規 PowerShell セッションでのこの競合を検出して報告します(現在のセッションは検査しません)。
 
 ### Cargo で導入する場合
 
@@ -139,7 +132,7 @@ ac submit abc350_a
 
 ## 困ったとき
 
-- **別の `ac` が起動する**　macOS では `/usr/sbin/ac`、Windows では PowerShell の `Add-Content` 別名と競合することがあります。Windows の PowerShell では `ac.exe` と入力してください(裸の `ac` にしたい場合は profile に `Set-Alias ac ac.exe` を追加)。`mise exec -- ac doctor` で実行ファイルの場所を確認することもできます。
+- **別の `ac` が起動する**　macOS では `/usr/sbin/ac`、Windows では PowerShell の `Add-Content` 別名と競合することがあります。PowerShell では `ac.exe` と入力するのが暫定的な回避です。`ac doctor` の `binary` / `ps-alias` 項目と `mise exec -- ac doctor` で、どの実行ファイルが解決されるか確認できます。
 - **Cargo が見つからない**　`ac test` と同じシェルで `cargo --version` と `rustc --version` を確認します。mise 経由のときだけ失敗する場合は `mise exec -- cargo --version` と比較し、`RUSTUP_HOME` と `CARGO_HOME` の設定を確認してください。
 - **`mise exec` 経由で `ac test` が Cargo を起動できない**　ac を mise の project pin で入れ、Rust を rustup 等で別管理している場合、mise の `cargo` shim にバージョンが未設定で `cargo build failed` になることがあります（`ac doctor` が `cargo present but --version failed` を警告します）。プロジェクト内だけで直すには、そのディレクトリで `mise use rust@<version>` を実行して `mise.toml` に rust を追加するか、`~/.cargo/bin` を PATH の先頭に置いて ac のバイナリを直接実行してください。グローバルの mise/rustup 設定は変更不要です。
 - **サンプルを取得し直したい**　`ac get abc350_a` で問題データと公式サンプルを更新します。自作ケースには `sample_N.in` / `sample_N.out` 以外の名前を使ってください。
