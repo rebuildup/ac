@@ -1,6 +1,6 @@
 //! Dashboard state for the dual-path live monitor.
 //!
-//! The panel polls `.ac/` every tick: `activities/<pid>-<seq>.json`
+//! The panel polls `.atc/` every tick: `activities/<pid>-<seq>.json`
 //! (parallel CLI *and* TUI jobs), `results/<contest>/<task>.json`,
 //! `session.json`, `config.json`, each problem's `src/<label>.rs`
 //! mtime, and the selected problem's `cases/<label>/` I/O files.
@@ -179,7 +179,7 @@ pub struct AppState {
     pub follow: Follow,
     /// All parsed `activities/<pid>-<seq>.json` records.
     pub activities: Vec<ActivityRecord>,
-    /// Per-problem results mirrored from `.ac/results/`, keyed by
+    /// Per-problem results mirrored from `.atc/results/`, keyed by
     /// the `contest/task` problem key.
     pub results: BTreeMap<String, ProblemResults>,
     /// `<contest>/src/<label>.rs` mtimes for save-age display, keyed
@@ -199,7 +199,7 @@ pub struct AppState {
     pub toasts: Vec<Toast>,
     /// Active overlay.
     pub overlay: Overlay,
-    /// Shared settings (`.ac/config.json` mirror).
+    /// Shared settings (`.atc/config.json` mirror).
     pub config: Config,
     /// Jobs the UI thread must spawn after this sync.
     pub pending_jobs: Vec<Job>,
@@ -209,7 +209,7 @@ pub struct AppState {
     pub quit: bool,
     /// Frame counter (spinner animation, toast expiry).
     pub tick: u64,
-    /// `.ac/activities/` dir mtime seen at last activity reload.
+    /// `.atc/activities/` dir mtime seen at last activity reload.
     pub(crate) activities_mtime: Option<SystemTime>,
     /// Last time-based activity sweep (ms); bounds idle re-reads.
     pub(crate) last_activity_sweep_ms: u64,
@@ -238,9 +238,9 @@ pub struct AppState {
     pub contest_defaulted: bool,
     /// Armed watch-join countdown.
     pub watch: Option<WatchContest>,
-    /// Parsed `.ac/cache/contests.json` entries (empty until fetched).
+    /// Parsed `.atc/cache/contests.json` entries (empty until fetched).
     pub contests: Vec<ContestInfo>,
-    /// Compressed `.ac/cache/diffs.json` map (task → difficulty).
+    /// Compressed `.atc/cache/diffs.json` map (task → difficulty).
     pub diffs: BTreeMap<String, i32>,
     /// Cache file mtimes seen at last sync (`contests`/`diffs`).
     cache_mtimes: BTreeMap<String, Option<SystemTime>>,
@@ -259,7 +259,7 @@ pub struct AppState {
 impl AppState {
     /// Loads the initial state for `project`: problems are scanned
     /// from the workspace layout and caches/session mirrored from
-    /// `.ac/`.
+    /// `.atc/`.
     pub fn new(project: &WorkspaceRoot) -> Self {
         let root = project.root.file_name().map_or_else(
             || project.root.display().to_string(),

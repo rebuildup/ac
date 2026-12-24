@@ -1,6 +1,6 @@
 //! Contest-package `Cargo.toml` management (design doc §5.1).
 //!
-//! ac owns only the `[[bin]]` entries that map problem labels to
+//! atc owns only the `[[bin]]` entries that map problem labels to
 //! `src/<label>.rs`. Manifest edits go through `toml_edit`, so
 //! comments, inline comments, quoting styles, and every unrelated
 //! table survive byte-for-byte; unparseable TOML fails closed
@@ -110,7 +110,7 @@ fn package_name(contest: &str) -> String {
     out
 }
 
-/// The `path` ac assigns to a problem label's solution target.
+/// The `path` atc assigns to a problem label's solution target.
 fn target_path(label: &str) -> String {
     format!("src/{label}.rs")
 }
@@ -118,7 +118,7 @@ fn target_path(label: &str) -> String {
 /// Labels cargo reserves through autodiscovery or target semantics:
 /// `src/main.rs` is the package's default bin and `src/lib.rs` its
 /// library root, so an explicit `[[bin]]` for either name/path pair
-/// collides. ac refuses these labels instead of renaming.
+/// collides. atc refuses these labels instead of renaming.
 fn check_reserved_label(label: &str) -> Result<()> {
     if matches!(label, "main" | "lib") {
         return Err(AppError::usage(format!(
@@ -329,7 +329,7 @@ pub fn ensure_bins(dir: &Path, labels: &[&str]) -> Result<Vec<String>> {
     }
     let Some((manifest, mut doc)) = load_manifest(dir)? else {
         return Err(AppError::usage(format!(
-            "contest manifest `{}` is missing; re-run `ac join`",
+            "contest manifest `{}` is missing; re-run `atc join`",
             dir.join("Cargo.toml").display()
         )));
     };

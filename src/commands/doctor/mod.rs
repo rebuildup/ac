@@ -1,4 +1,4 @@
-//! `ac doctor`: environment and project diagnostics.
+//! `atc doctor`: environment and project diagnostics.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,8 +11,6 @@ use crate::browser;
 use crate::commands::emit;
 use crate::error::Result;
 use crate::http::ATCODER_BASE;
-#[cfg(any(windows, test))]
-mod powershell;
 mod project;
 use crate::ui::Ui;
 
@@ -55,7 +53,7 @@ impl Check {
     }
 }
 
-/// Runs `ac doctor`.
+/// Runs `atc doctor`.
 ///
 /// # Errors
 ///
@@ -71,7 +69,7 @@ pub(crate) fn diagnose() -> Vec<Check> {
     checks
 }
 
-/// Runs `ac doctor`.
+/// Runs `atc doctor`.
 ///
 /// # Errors
 ///
@@ -123,7 +121,7 @@ fn env_checks() -> Vec<Check> {
         }
     }
     checks.push(Check::ok("browser", browser::detect_browser().to_owned()));
-    with_ps_alias_check(checks)
+    checks
 }
 
 /// Appends a `tool_check` row; returns whether the probe passed.
@@ -167,17 +165,6 @@ fn rustup_home_diagnosis(home: &Path) -> Option<String> {
     ))
 }
 
-#[cfg(windows)]
-fn with_ps_alias_check(mut checks: Vec<Check>) -> Vec<Check> {
-    checks.push(powershell::check());
-    checks
-}
-
-#[cfg(not(windows))]
-fn with_ps_alias_check(checks: Vec<Check>) -> Vec<Check> {
-    checks
-}
-
 fn binary_check() -> Check {
     match std::env::current_exe() {
         Ok(exe) => {
@@ -193,7 +180,7 @@ fn binary_check() -> Check {
             }
             if !conflicts.is_empty() {
                 detail.push_str(&format!(
-                    "; conflicting `ac` in PATH: {}",
+                    "; conflicting `atc` in PATH: {}",
                     conflicts.join(", ")
                 ));
                 return Check::warn("binary", detail);
@@ -208,16 +195,16 @@ fn binary_check() -> Check {
     }
 }
 
-/// Scans `path_dirs` for `ac`-named executables. Returns whether the
-/// running binary itself is on PATH plus every other `ac*` file that
+/// Scans `path_dirs` for `atc`-named executables. Returns whether the
+/// running binary itself is on PATH plus every other `atc*` file that
 /// would shadow or be shadowed (on Windows this covers PATHEXT
-/// siblings like `ac.bat`, `ac.cmd`, `ac.ps1`).
+/// siblings like `atc.bat`, `atc.cmd`, `atc.ps1`).
 fn path_scan(path_dirs: &[PathBuf], exe: &Path) -> (bool, Vec<String>) {
     let Some(exe_name) = exe.file_name().and_then(|n| n.to_str()) else {
         return (false, Vec::new());
     };
     let stem = exe_name.split('.').next().unwrap_or(exe_name);
-    // PATHEXT siblings that can shadow `ac.exe` in cmd/PowerShell.
+    // PATHEXT siblings that can shadow `atc.exe` in cmd/PowerShell.
     let exts: &[&str] = if cfg!(windows) {
         &["bat", "cmd", "ps1", "com"]
     } else {
@@ -259,7 +246,7 @@ fn is_executable(path: &Path) -> bool {
 
 fn network_check() -> Check {
     // Shared bounded fetch: bounded DNS pool + total body deadline,
-    // so a trickling response cannot hang `ac doctor`.
+    // so a trickling response cannot hang `atc doctor`.
     match crate::http::fetch_text(ATCODER_BASE, Duration::from_secs(10)) {
         Ok(_) => Check::ok("network", ATCODER_BASE.to_owned()),
         Err(e) => Check::warn("network", format!("{ATCODER_BASE}: {e}")),
@@ -268,7 +255,7 @@ fn network_check() -> Check {
 
 /// Cap for every diagnostic subprocess (`--version` probes, the
 /// PowerShell alias check): a shim that blocks on network or a
-/// lock must not hang `ac doctor` (or the TUI Doctor job) forever.
+/// lock must not hang `atc doctor` (or the TUI Doctor job) forever.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// `Command::output` with a hard deadline: polls `try_wait` and
@@ -320,28 +307,28 @@ mod tests {
     #[test]
     fn path_scan_finds_own_binary_and_conflicts() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let own = dir.path().join("ac");
+        let own = dir.path().join("atc");
         std::fs::write(&own, b"").expect("write own");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o755)).expect("chmod");
         }
-        let other = dir.path().join("ac-other");
+        let other = dir.path().join("atc-other");
         std::fs::write(&other, b"").expect("write other");
         let (own_on_path, conflicts) = path_scan(&[dir.path().to_path_buf()], &own);
         assert!(own_on_path);
-        // `ac-other` does not match the `ac` name on unix; on Windows
+        // `atc-other` does not match the `atc` name on unix; on Windows
         // only exact PATHEXT siblings count, so still no conflict.
         assert_eq!(conflicts, Vec::<String>::new());
     }
 
     #[test]
-    fn path_scan_reports_duplicate_ac() {
+    fn path_scan_reports_duplicate_atc() {
         let dir = tempfile::tempdir().expect("tempdir");
         let dir2 = tempfile::tempdir().expect("tempdir2");
-        let own = dir.path().join("ac");
-        let dup = dir2.path().join("ac");
+        let own = dir.path().join("atc");
+        let dup = dir2.path().join("atc");
         for path in [&own, &dup] {
             std::fs::write(path, b"").expect("write");
             #[cfg(unix)]

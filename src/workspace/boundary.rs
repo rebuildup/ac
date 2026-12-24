@@ -1,17 +1,17 @@
 //! Write-boundary enforcement for the workspace (design doc §5.6).
 //!
-//! ac never writes or deletes through a symlink/junction: a linked
-//! contest directory, problem directory, `cases/` folder, or `.ac/`
-//! runtime entry could redirect the write outside the ac root. The
+//! atc never writes or deletes through a symlink/junction: a linked
+//! contest directory, problem directory, `cases/` folder, or `.atc/`
+//! runtime entry could redirect the write outside the atc root. The
 //! policy is *reject*, not *resolve* — [`reject_symlinked_components`]
 //! fails loudly on the first linked component instead of canonicalizing
 //! and comparing targets.
 //!
-//! Verification limits, stated honestly: the check runs when ac
+//! Verification limits, stated honestly: the check runs when atc
 //! derives each write/delete path, so a *pre-existing* planted link is
 //! always refused. It cannot close the check-then-write (TOCTOU)
 //! window against a same-user process that swaps a real directory for
-//! a link between the check and the write; ac is a single-user local
+//! a link between the check and the write; atc is a single-user local
 //! tool and does not defend against a hostile concurrent process.
 //! `std::fs::rename`-based [`crate::state::atomic_write`] never writes
 //! *through* a linked file either — it replaces the directory entry —
@@ -69,11 +69,11 @@ pub(crate) fn reject_linked_components(base: &Path, path: &Path) -> Result<()> {
 /// Rejects `path` when `base` itself or any existing component of
 /// `path` below `base` is a symlink/junction.
 ///
-/// `base` is the boundary anchor — the ac root for `.ac/` runtime
+/// `base` is the boundary anchor — the atc root for `.atc/` runtime
 /// state ([`crate::state::WorkspaceRoot::check_state_path`]) or the
 /// contest package directory for problem materialization. Components
 /// above `base` are the user's own environment and are not inspected
-/// (e.g. `/tmp` being a link on macOS is none of ac's business).
+/// (e.g. `/tmp` being a link on macOS is none of atc's business).
 /// Non-existent components pass: they cannot be links yet, and the
 /// subsequent `create_dir_all` makes real directories.
 ///
@@ -115,7 +115,7 @@ fn link_error(path: &Path, action: &str) -> AppError {
 }
 
 /// `true` when `root` carries the pre-#774 (RC.2 and earlier) flat
-/// layout marker: `.ac/state.json` plus a root `Cargo.toml` and the
+/// layout marker: `.atc/state.json` plus a root `Cargo.toml` and the
 /// old `src/bin`/`cases` tree. New-layout roots never produce
 /// `state.json`, so its presence with a root manifest is unambiguous.
 ///
@@ -124,7 +124,7 @@ fn link_error(path: &Path, action: &str) -> AppError {
 /// user at a separate collection directory (design doc §5.5).
 #[must_use]
 pub fn is_legacy_layout(root: &Path) -> bool {
-    root.join(".ac/state.json").is_file()
+    root.join(".atc/state.json").is_file()
         && root.join("Cargo.toml").is_file()
         && (root.join("src/bin").is_dir() || root.join("cases").is_dir())
 }
@@ -195,8 +195,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path();
         assert!(!is_legacy_layout(root));
-        fs::create_dir_all(root.join(".ac")).expect("mkdir .ac");
-        fs::write(root.join(".ac/state.json"), "{}").expect("write state");
+        fs::create_dir_all(root.join(".atc")).expect("mkdir .atc");
+        fs::write(root.join(".atc/state.json"), "{}").expect("write state");
         // state.json alone is not enough.
         assert!(!is_legacy_layout(root));
         fs::write(root.join("Cargo.toml"), "[package]\n").expect("write manifest");

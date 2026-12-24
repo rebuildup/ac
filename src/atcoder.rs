@@ -76,7 +76,7 @@ pub fn register(client: &Client, contest: &str) -> Result<RegisterOutcome> {
     let page = contest_page(client, contest)?;
     let csrf = page.csrf_token.ok_or_else(|| {
         AppError::usage(format!(
-            "contest `{contest}` page has no csrf_token; run `ac login` and retry"
+            "contest `{contest}` page has no csrf_token; run `atc login` and retry"
         ))
     })?;
     let url = format!("{ATCODER_BASE}/contests/{contest}/register");

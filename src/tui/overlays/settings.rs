@@ -1,5 +1,5 @@
 //! Settings overlay (`,`): grouped, keyboard-driven editor for
-//! `.ac/config.json` plus a read-only **account** section showing the
+//! `.atc/config.json` plus a read-only **account** section showing the
 //! live session handle, bridge address, and action hints (FR-013).
 //! Selection is `(section, item)`; Enter/Space/←→ cycles editable
 //! values and persists immediately.

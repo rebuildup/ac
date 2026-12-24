@@ -38,7 +38,7 @@ fn fixture() -> (tempfile::TempDir, WorkspaceRoot, Scope) {
     init_project(dir.path()).expect("init");
     let root = WorkspaceRoot {
         root: dir.path().to_path_buf(),
-        ac_dir: dir.path().join(".ac"),
+        atc_dir: dir.path().join(".atc"),
     };
     let package = root.root.join("abc350");
     fs::create_dir_all(&package).expect("mkdir package");

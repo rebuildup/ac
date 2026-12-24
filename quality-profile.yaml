@@ -1,4 +1,4 @@
-# quality-profile.yaml — ac CI lane declaration (schema_version 1).
+# quality-profile.yaml — atc CI lane declaration (schema_version 1).
 #
 # Contract: aude-skills ADR-0038 + quality-gate §8.11. Lane selection is
 # computed by scripts/ci-classify.sh from the event context and the
@@ -81,7 +81,7 @@ waivers:
       正本として読み、未知 event・判定不能 diff・契約変更は
       fail-closed(error または heavier lane)とする。完全準拠ではなく
       期限付き例外。
-      migration owner: rebuildup/ac の通常 ticket workflow。
+      migration owner: rebuildup/atc の通常 ticket workflow。
       上流 router/guard が利用可能になった時点、または expires
       到達時に、委譲へ置換して classifier と本 waiver を削除する。
       再延長は上流状況をレビューした上で別途記録する。

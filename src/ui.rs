@@ -184,7 +184,7 @@ impl Spinner {
             let phase = Arc::clone(&shared_phase);
             let started = Instant::now();
             std::thread::Builder::new()
-                .name("ac-spinner".to_owned())
+                .name("atc-spinner".to_owned())
                 .spawn(move || {
                     let mut frame = 0usize;
                     while !stop.load(Ordering::Relaxed) {

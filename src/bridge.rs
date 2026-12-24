@@ -1,4 +1,4 @@
-//! Loopback-only HTTP bridge between `ac` and the MV3 extension.
+//! Loopback-only HTTP bridge between `atc` and the MV3 extension.
 //!
 //! Endpoints (all require the service token from `bridge.json`):
 //!
@@ -8,10 +8,10 @@
 //!   `?wait_ms=` long-polls).
 //! - `POST /auth/turnstile/result` — extension delivers the minted
 //!   token.
-//! - `GET  /health` — liveness probe for `ac doctor`.
+//! - `GET  /health` — liveness probe for `atc doctor`.
 //!
 //! The server binds `127.0.0.1` only and persists coordinates to
-//! `.ac/bridge.json` (mode 0600).
+//! `.atc/bridge.json` (mode 0600).
 
 mod guard;
 mod http;
@@ -54,7 +54,7 @@ pub struct Shared {
 
 impl Bridge {
     /// Binds a free port in 41000–49999 and starts serving. When
-    /// `.ac/bridge.json` already describes a bridge, its port and
+    /// `.atc/bridge.json` already describes a bridge, its port and
     /// service token are reused so extension credentials stay valid
     /// across CLI invocations.
     ///
@@ -73,14 +73,14 @@ impl Bridge {
                     },
                 )
             } else {
-                // Port busy: a live bridge owned by another `ac`
+                // Port busy: a live bridge owned by another `atc`
                 // process must not be orphaned by overwriting
                 // `bridge.json` — the extension would keep talking to
                 // the new bridge while the old one waits forever.
                 if bridge_alive(prev.port) {
                     return Err(AppError::usage(format!(
-                        "another ac bridge is already running on 127.0.0.1:{} \
-                         (another `ac login` or submit in progress?); \
+                        "another atc bridge is already running on 127.0.0.1:{} \
+                         (another `atc login` or submit in progress?); \
                          finish or stop it first",
                         prev.port
                     )));
@@ -123,7 +123,7 @@ impl Bridge {
         let serve_state = Arc::clone(&state);
         let token = info.service_token.clone();
         std::thread::Builder::new()
-            .name("ac-bridge".to_owned())
+            .name("atc-bridge".to_owned())
             .spawn(move || http::serve(listener, serve_state, token, flag))
             .map_err(|e| AppError::env(format!("cannot start bridge thread: {e}")))?;
         Ok(Self {
@@ -201,7 +201,7 @@ fn wait_for(cell: &Mutex<Option<String>>, timeout: Duration, what: &str) -> Resu
         }
         if std::time::Instant::now() >= deadline {
             return Err(AppError::env(format!(
-                "timed out waiting for {what}; run `ac login` again"
+                "timed out waiting for {what}; run `atc login` again"
             )));
         }
         std::thread::sleep(Duration::from_millis(200));
@@ -209,7 +209,7 @@ fn wait_for(cell: &Mutex<Option<String>>, timeout: Duration, what: &str) -> Resu
 }
 
 /// `true` when `port` answers the bridge `/health` probe — i.e. a
-/// live `ac` process owns it. Any failure counts as dead.
+/// live `atc` process owns it. Any failure counts as dead.
 fn bridge_alive(port: u16) -> bool {
     ureq::get(&format!("http://127.0.0.1:{port}/health"))
         .timeout(Duration::from_secs(2))
@@ -240,7 +240,7 @@ fn bind_free() -> Result<TcpListener> {
         }
     }
     Err(AppError::env(
-        "no free loopback port in 41000-49999 for the ac bridge",
+        "no free loopback port in 41000-49999 for the atc bridge",
     ))
 }
 

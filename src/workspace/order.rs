@@ -1,4 +1,4 @@
-//! Case-file ordering shared by `ac test` and the TUI inspector:
+//! Case-file ordering shared by `atc test` and the TUI inspector:
 //! numbers inside file names compare numerically so `sample_2.in`
 //! precedes `sample_10.in` (design doc §5.1).
 
@@ -6,7 +6,7 @@ use std::cmp::Ordering;
 use std::path::Path;
 
 /// Orders case input paths so numbers inside file names compare
-/// numerically: `sample_2.in` precedes `sample_10.in`. Both `ac test`
+/// numerically: `sample_2.in` precedes `sample_10.in`. Both `atc test`
 /// and the TUI inspector sort with this so case numbers match the
 /// `AtCoder` sample numbers even with 10+ samples.
 #[must_use]

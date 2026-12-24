@@ -1,14 +1,14 @@
-// ac bridge content script (runs on https://atcoder.jp/*).
+// atc bridge content script (runs on https://atcoder.jp/*).
 //
 // Relays URL fragments to the service worker, which owns cookies,
 // bridge fetches, and Turnstile minting:
 //
-//  - `ac-login=<port>.<token>.<expiresAtMs>`  one-time session pairing
-//  - `ac-service=<port>.<token>`             persistent Turnstile pairing
-//  - `ac-turnstile=<port>.<token>`            wake-up ping for `ac submit`
+//  - `atc-login=<port>.<token>.<expiresAtMs>`  one-time session pairing
+//  - `atc-service=<port>.<token>`             persistent Turnstile pairing
+//  - `atc-turnstile=<port>.<token>`            wake-up ping for `atc submit`
 //
 // Also renders a minimal in-page status pill (待機 / 連携済み / 完了 /
-// エラー) driven by `ac-status` messages from the service worker.
+// エラー) driven by `atc-status` messages from the service worker.
 
 'use strict';
 
@@ -25,7 +25,7 @@ let pill = null;
 function ensurePill() {
     if (pill || !document.documentElement) return pill;
     pill = document.createElement('div');
-    pill.id = 'ac-status-pill';
+    pill.id = 'atc-status-pill';
     pill.style.cssText =
         'position:fixed;right:12px;bottom:12px;z-index:2147483647;' +
         'padding:4px 10px;border-radius:12px;font:12px/1.4 sans-serif;' +
@@ -37,7 +37,7 @@ function ensurePill() {
 function setStatus(state) {
     const el = ensurePill();
     if (!el) return;
-    el.textContent = `ac: ${STATUS_LABELS[state] || state}`;
+    el.textContent = `atc: ${STATUS_LABELS[state] || state}`;
     el.style.background =
         state === 'error' ? '#cf222e' : state === 'done' ? '#1a7f37' : '#1f2328';
 }
@@ -63,26 +63,26 @@ function parseFragment(hash, name) {
 
 function captureFragments() {
     const hash = window.location.hash || '';
-    const login = parseFragment(hash, 'ac-login');
+    const login = parseFragment(hash, 'atc-login');
     if (login) {
         send({
-            type: 'ac-login-pairing',
+            type: 'atc-login-pairing',
             port: login.port,
             token: login.token,
             expiresAt: login.expiresAt,
         });
-        send({ type: 'ac-login-attempt' });
+        send({ type: 'atc-login-attempt' });
     }
-    const service = parseFragment(hash, 'ac-service') || parseFragment(hash, 'ac-turnstile');
+    const service = parseFragment(hash, 'atc-service') || parseFragment(hash, 'atc-turnstile');
     if (service) {
         // Also serves as the Service Worker wake-up: any runtime message
         // revives it, and storing the pairing (re)starts its poll loop.
-        send({ type: 'ac-service-pairing', port: service.port, token: service.token });
+        send({ type: 'atc-service-pairing', port: service.port, token: service.token });
     }
 }
 
 chrome.runtime.onMessage.addListener((message) => {
-    if (message && message.type === 'ac-status' && typeof message.state === 'string') {
+    if (message && message.type === 'atc-status' && typeof message.state === 'string') {
         setStatus(message.state);
     }
 });

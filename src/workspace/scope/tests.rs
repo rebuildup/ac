@@ -43,7 +43,7 @@ fn root_with(contests: &[(&str, &[(&str, &str)])]) -> (tempfile::TempDir, Worksp
     }
     let root = WorkspaceRoot {
         root: dir.path().to_path_buf(),
-        ac_dir: dir.path().join(".ac"),
+        atc_dir: dir.path().join(".atc"),
     };
     (dir, root)
 }
@@ -54,7 +54,21 @@ fn find_root_walks_ancestors() {
     let deep = root.root.join("abc350/cases/a");
     fs::create_dir_all(&deep).expect("mkdir deep");
     assert_eq!(find_root(&deep).expect("root").root, root.root);
-    assert!(find_root(Path::new("/nonexistent-ac-root")).is_none());
+    assert!(find_root(Path::new("/nonexistent-atc-root")).is_none());
+}
+
+#[test]
+fn legacy_state_dir_is_not_a_root() {
+    // `.ac/` belongs to the retired namespace: it must never resolve
+    // as a workspace root, and `atc init` creates `.atc/` alongside
+    // it without touching the old directory.
+    let dir = tempfile::tempdir().expect("tempdir");
+    fs::create_dir_all(dir.path().join(".ac")).expect("mkdir .ac");
+    assert!(find_root(dir.path()).is_none());
+    let outcome = init_project(dir.path()).expect("init");
+    assert!(outcome.created);
+    assert!(dir.path().join(".atc").is_dir());
+    assert!(dir.path().join(".ac").is_dir());
 }
 
 #[test]
@@ -105,7 +119,7 @@ fn standalone_root_is_its_own_contest() {
     init_project(dir.path()).expect("init");
     let root = WorkspaceRoot {
         root: dir.path().to_path_buf(),
-        ac_dir: dir.path().join(".ac"),
+        atc_dir: dir.path().join(".atc"),
     };
     let scope = resolve_scope(&root, &root.root).expect("scope");
     assert!(matches!(scope.kind, ScopeKind::Contest(_)));
@@ -168,7 +182,7 @@ fn key_selector_covers_renamed_standalone_package() {
     init_project(dir.path()).expect("init");
     let root = WorkspaceRoot {
         root: dir.path().to_path_buf(),
-        ac_dir: dir.path().join(".ac"),
+        atc_dir: dir.path().join(".atc"),
     };
     let scope = resolve_scope(&root, &root.root).expect("scope");
     let p = select_problems(&scope, Some("abc350/abc350_a")).expect("key");
@@ -305,7 +319,7 @@ fn linked_problem_dir_and_metadata_error_instead_of_widening() {
     init_project(dir.path()).expect("init");
     let root = WorkspaceRoot {
         root: dir.path().to_path_buf(),
-        ac_dir: dir.path().join(".ac"),
+        atc_dir: dir.path().join(".atc"),
     };
     package(dir.path(), "abc350", &[("a", "abc350_a")]);
     let outside = dir.path().join("outside");
@@ -334,7 +348,7 @@ fn symlinked_contest_dir_errors_instead_of_collection_scope() {
     init_project(dir.path()).expect("init");
     let root = WorkspaceRoot {
         root: dir.path().to_path_buf(),
-        ac_dir: dir.path().join(".ac"),
+        atc_dir: dir.path().join(".atc"),
     };
     package(dir.path(), "abc350", &[("a", "abc350_a")]);
     let outside = dir.path().join("outside-contest");

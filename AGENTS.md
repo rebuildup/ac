@@ -1,6 +1,6 @@
-# AGENTS.md — ac v2 agent contract
+# AGENTS.md — atc v2 agent contract
 
-This repository is the clean-tree v2 rebuild of `ac`. The frozen
+This repository is the clean-tree v2 rebuild of `atc`. The frozen
 v0.5.0 codebase and its verification artifacts are intentionally
 absent. `docs/v2-design.md` is the design/operations SSOT; GitHub
 Issues carry requirements and decisions. On conflict, the later-dated
@@ -9,7 +9,7 @@ silently tolerating drift.
 
 ## Canonical sources
 
-- Design SSOT: `docs/v2-design.md` (parent Issue rebuildup/ac#590;
+- Design SSOT: `docs/v2-design.md` (parent Issue rebuildup/atc#590;
   synced to the shipped CLI/TUI contract by #598).
 - Requirements / milestone state: GitHub Issues (#590 parent;
   #592/#593/#594 TUI contract, #595 distribution, #596 release
@@ -21,23 +21,23 @@ silently tolerating drift.
 
 ## Invariants
 
-- One crate (crates.io package `atcoder-cli`), one binary (`ac`)
+- One crate (crates.io package `atcoder-cli`), one binary (`atc`)
   for the tool itself. No `[workspace]` and no additional packages
-  in *ac's* manifest without owner approval. Contest packages
-  inside a user's ac workspace
+  in *atc's* manifest without owner approval. Contest packages
+  inside a user's atc workspace
   (`<contest>/Cargo.toml` + `src/<label>.rs` + `cases/<label>/`)
-  are generated project content managed per design doc §5, not ac
+  are generated project content managed per design doc §5, not atc
   crates.
 - Synchronous HTTP only (`ureq`). No async runtime, no resident
   daemon, no UDS/named-pipe IPC. The loopback bridge lives only for
   the duration of a command that needs it.
 - One CLI system: `init`, `doctor`, `login`, `logout`, `join`, `get`,
-  `test`, `submit`, plus bare `ac` launching the TUI on a TTY.
+  `test`, `submit`, plus bare `atc` launching the TUI on a TTY.
   No compatibility layers or deprecated aliases.
 - CLI and TUI are equal, bidirectional paths over the same
-  `commands::*` cores and `.ac/` state — never fork behavior between
+  `commands::*` cores and `.atc/` state — never fork behavior between
   them (design doc §8).
-- One workspace layout: ac root holds `.ac/` runtime state plus
+- One workspace layout: atc root holds `.atc/` runtime state plus
   per-contest packages `<contest>/{Cargo.toml,src/<label>.rs,
   cases/<label>/{problem.json,sample_*}}`; a contest directory may
   also serve as a standalone contest root (design doc §5). The

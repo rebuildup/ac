@@ -1,4 +1,4 @@
-# ac v2 設計正本
+# atc v2 設計正本
 
 Issue: #590(親)/ #592 / #593 / #594 / #595 / #596 / #598
 Status: 現行仕様(2026-12-20、#598 で M0 記録から実装済み契約へ同期)
@@ -30,13 +30,13 @@ TUI は非目標ではない。CLI と対等な操作経路として実装済み
 
 | v0.5.0 の敗因(実測) | v2 での構造的排除 |
 | --- | --- |
-| `daemon.rs` 550 KB + UDS IPC + 常駐プロセス | 常駐デーモンを廃止。loopback bridge はコマンド実行中だけ存在する in-process サーバ(§6)。TUI の並列ジョブもプロセス内スレッド + `.ac/` ファイル契約で、daemon/IPC を持たない(§8) |
+| `daemon.rs` 550 KB + UDS IPC + 常駐プロセス | 常駐デーモンを廃止。loopback bridge はコマンド実行中だけ存在する in-process サーバ(§6)。TUI の並列ジョブもプロセス内スレッド + `.atc/` ファイル契約で、daemon/IPC を持たない(§8) |
 | `cli.rs` 7,520 行 / 18 enum、`tui/interaction.rs` 279 KB、TUI 計 778 KB | CLI は 8 コマンド・単一 enum。1 ファイル 500 行上限を CI で強制(§10)。TUI は責務ごとのモジュール分割(`tui/{layout,theme,input,worker,overlays,widgets,render,state}`)で同上限を守る(§8) |
 | 旧階層 CLI と新 CLI、`PerProblem`/`SinglePackage` の二重レイアウト併存 | コマンド体系 1 系統・ワークスペース構造 1 種類のみ。旧経路・互換層・移行コードを持たない(§4, §5, §10) |
 | Charon 8 クレート等の過剰インフラがコアを密結合 | 拡張はコアと完全分離し、別パッケージ/別リポジトリとしてのみ扱う(§7) |
 | `docs/verification/` 565 ファイルの自動証跡、実機未検証 | 完了状態を独立に記録し、人間実機受入を合格扱いしない。自動証跡の量産を禁止(§10) |
 | 内部 ID・UNIX 時刻・未設定機能警告・Chrome 決め打ちの UX 露出 | CLI 出力契約を「結果・失敗箇所・次の一手」に限定(§4)。ブラウザ未検出時は URL を明示し既定ブラウザ以外へ無断フォールバックしない(§6) |
-| タブ切替型ランチャー / 読み取り専用 TUI への振り子 | Solve 1 画面の常駐ダッシュボード + オーバーレイ操作。CLI/TUI は同一 `commands::*` コアと `.ac/` 状態を共有する双方向対等経路(§8) |
+| タブ切替型ランチャー / 読み取り専用 TUI への振り子 | Solve 1 画面の常駐ダッシュボード + オーバーレイ操作。CLI/TUI は同一 `commands::*` コアと `.atc/` 状態を共有する双方向対等経路(§8) |
 
 これらは「気をつける」ではなく、存在しない構造(デーモン、互換層、
 複数レイアウト、複数クレート、常駐監視プロセス)として排除する。
@@ -44,11 +44,11 @@ TUI は非目標ではない。CLI と対等な操作経路として実装済み
 ## 3. クレート・ワークスペース構成
 
 - **single-package**: ルート `Cargo.toml` は `[workspace]` を持たない
-  単一 `[package]`(crates.io package 名 `atcoder-cli`、bin 名 `ac`)。
+  単一 `[package]`(crates.io package 名 `atcoder-cli`、bin 名 `atc`)。
   `members = ["crates/*"]` 型のマルチクレート構成は採用しない。
   crates.io package 名は v0.5.x の `atcoder-cli` を継続する
-  (`cargo install atcoder-cli` が `ac` バイナリを入れる)。裸の
-  `ac` crate 名は第三者所有であり、本プロジェクトの配布名では
+  (`cargo install atcoder-cli` が `atc` バイナリを入れる)。裸の
+  `atc` crate 名は第三者所有であり、本プロジェクトの配布名では
   ない(§9、#785)。
 - クレート数は **1**。機能は `src/` 配下のモジュール分割で表現する。
   現行のモジュール境界(実コード準拠):
@@ -61,10 +61,10 @@ TUI は非目標ではない。CLI と対等な操作経路として実装済み
     atcoder.rs         # AtCoder ページ取得・提出・結果 polling
     parse/             # problem/site/submit の HTML・JSON 解析
     http/              # ureq ラッパ・cookie jar・応答分類
-    state/             # .ac/ 読み書き(credentials/lock/atomic)
+    state/             # .atc/ 読み書き(credentials/lock/atomic)
     activity/          # activities/<pid>-<seq>.json + results/<contest>/<task>.json
-    cache/             # .ac/cache/ TTL キャッシュ(contests/diffs/history/submissions)
-    config.rs          # .ac/config.json スキーマ
+    cache/             # .atc/cache/ TTL キャッシュ(contests/diffs/history/submissions)
+    config.rs          # .atc/config.json スキーマ
     bridge.rs          # loopback bridge(コマンド寿命のみ)
     browser.rs         # 既定ブラウザ検出・起動
     rating/            # オフライン レート計算・history/json 型
@@ -93,23 +93,23 @@ TUI は非目標ではない。CLI と対等な操作経路として実装済み
 人間向け既定出力は「結果・失敗箇所・次の一手」の 3 要素に限定する。
 内部セッション ID・UNIX 時刻・未設定機能の警告を出さない。
 全コマンドに global `--json` を用意する(人間既定はテキスト)。
-サブコマンドなしの `ac` は TTY 上で TUI(§8)を起動し、非 TTY では
+サブコマンドなしの `atc` は TTY 上で TUI(§8)を起動し、非 TTY では
 help を表示する。
 
 | コマンド | 役割 | 主な出力/次の一手 |
 | --- | --- | --- |
-| `ac init [dir]` | collection/contest の ac 状態初期化 | `.ac/`(config/credentials/activities/results/cache/locks)のみ生成。`Cargo.toml`・`src/`・`cases/` は作らない。祖先に `.ac/` があれば拒否。次は `ac join` と案内 |
-| `ac doctor` | 環境診断 | 実行中バイナリのフルパス、PATH 上の競合(旧 `~/.cargo/bin/ac`、`/usr/sbin/ac`、Windows PowerShell `ac` alias を含む)、ブラウザ検出、`.ac/` 書込可否、拡張状態を一覧 |
-| `ac login` | AtCoder ログイン | ペアリング URL を必ず表示。ブラウザを開けた場合も同 URL を表示。未検出時は URL のみ提示し待機。完了時はアカウント名を表示 |
-| `ac logout` | 資格情報破棄 | 削除した credential の種別のみ表示 |
-| `ac join <target>` | 問題準備 | target はコンテスト ID(`abc350`)・問題参照(`abc350_a`)・task URL・問題 URL。collection cwd で実行し `<root>/<contest>/` の独立パッケージを生成/更新(§5)。コンテスト指定で配下全問題を一括準備。終了済みコンテストは `/register` POST を投げず practice として扱う(§5)。次は `ac test` と案内 |
-| `ac get [problem]` | 再取得 | `cases/` サンプルと `problem.json` 制約の更新。`main.rs`・ユーザーケースは保持。差分があれば変更ファイル一覧 |
-| `ac test [problem] [--case N] [--timeout SEC]` | ローカルテスト | 各ケースの pass/fail と最初の失敗 diff、実行コマンドを表示。contest project を cwd に `cargo build --bin <label>`。既定 timeout 30 秒 |
-| `ac submit [problem] [--language PATTERN]` | 提出と結果確認 | `<label>/main.rs` を提出 → Turnstile 必要時は拡張 bridge 経由で token 取得 → 判定結果(AC/WA/…と実行時間)と結果ページ URL を表示。`--language` 省略時は `.ac/config.json` の `language`、既定 `rust` |
+| `atc init [dir]` | collection/contest の atc 状態初期化 | `.atc/`(config/credentials/activities/results/cache/locks)のみ生成。`Cargo.toml`・`src/`・`cases/` は作らない。祖先に `.atc/` があれば拒否。次は `atc join` と案内 |
+| `atc doctor` | 環境診断 | 実行中バイナリのフルパスと PATH 上の解決結果、同名 `atc*` 実行ファイルの競合(PATHEXT sibling を含む)、ブラウザ検出、`.atc/` 書込可否、拡張状態を一覧 |
+| `atc login` | AtCoder ログイン | ペアリング URL を必ず表示。ブラウザを開けた場合も同 URL を表示。未検出時は URL のみ提示し待機。完了時はアカウント名を表示 |
+| `atc logout` | 資格情報破棄 | 削除した credential の種別のみ表示 |
+| `atc join <target>` | 問題準備 | target はコンテスト ID(`abc350`)・問題参照(`abc350_a`)・task URL・問題 URL。collection cwd で実行し `<root>/<contest>/` の独立パッケージを生成/更新(§5)。コンテスト指定で配下全問題を一括準備。終了済みコンテストは `/register` POST を投げず practice として扱う(§5)。次は `atc test` と案内 |
+| `atc get [problem]` | 再取得 | `cases/` サンプルと `problem.json` 制約の更新。`src/<label>.rs`・ユーザーケースは保持。差分があれば変更ファイル一覧 |
+| `atc test [problem] [--case N] [--timeout SEC]` | ローカルテスト | 各ケースの pass/fail と最初の失敗 diff、実行コマンドを表示。contest project を cwd に `cargo build --bin <label>`。既定 timeout 30 秒 |
+| `atc submit [problem] [--language PATTERN]` | 提出と結果確認 | `src/<label>.rs` を提出 → Turnstile 必要時は拡張 bridge 経由で token 取得 → 判定結果(AC/WA/…と実行時間)と結果ページ URL を表示。`--language` 省略時は `.atc/config.json` の `language`、既定 `rust` |
 
-- `ac submit` の提出 ID 特定契約(#768): baseline 取得 → POST →
+- `atc submit` の提出 ID 特定契約(#768): baseline 取得 → POST →
   新規行の特定を `(contest, task)` 単位の OS advisory lock
-  (`.ac/submit/<contest>-<task>.lock`)で直列化し、CLI/TUI の
+  (`.atc/submit/<contest>-<task>.lock`)で直列化し、CLI/TUI の
   同時実行でも baseline→POST→ID 確定が交錯しないようにする
   (Turnstile 待機と判定ポーリングは lock 区間外)。baseline は
   POST 直前に取り、`submissions/me` の表欠落・行破損・未認証は
@@ -129,7 +129,7 @@ help を表示する。
   ID は存在せず、同一 task・言語・サイズの外部提出(ブラウザ等、
   per-task lock の対象外)は区別できない。この限界を利用者向け
   エラーメッセージにも明示する。
-- 設定ファイルは `.ac/config.json`(§5)。CLI フラグが常に優先。
+- 設定ファイルは `.atc/config.json`(§5)。CLI フラグが常に優先。
   環境変数は診断用に限定し、通常経路の挙動を変えない。
 - 終了コード: 0=成功、1=ユーザ修正可能な失敗、2=環境/内部エラー。
   エラーは「何が失敗したか・なぜ・次に何をすればよいか」を 1-3 行で出す。
@@ -148,7 +148,7 @@ help を表示する。
 ```text
 atcoder/                    # user-owned collection root
   mise.toml                 # optional: ユーザー任意の tool pin
-  .ac/                      # optional: ac ローカル設定/セッション/
+  .atc/                      # optional: atc ローカル設定/セッション/
                             #   キャッシュ/ランタイム状態のみ
   abc350/                   # contest project(独立パッケージ)
     Cargo.toml              # [package] + 明示 [[bin]] + ユーザー依存
@@ -182,22 +182,22 @@ atcoder/                    # user-owned collection root
   を明示する。ケースと公式メタデータは `cases/<label>/`(`sample_N.*`
   + ユーザー追加ケース + `problem.json`)に集約する。問題 1 件が
   `src/` と `cases/` の 2 箇所に現れるのはこの対応だけであり、
-  それ以外の ac 固有ディレクトリは作らない。
+  それ以外の atc 固有ディレクトリは作らない。
 - `cargo build --bin a`・`cargo run --bin a`・rust-analyzer が
-  ac なしでそのまま動く。ac 固有のビルド設定・依存・runner は
+  atc なしでそのまま動く。atc 固有のビルド設定・依存・runner は
   生成しない。
-- ac はマニフェストを**冪等に更新**する: 不足する `[[bin]]` のみ
+- atc はマニフェストを**冪等に更新**する: 不足する `[[bin]]` のみ
   追加し、ユーザーの依存・コメント・設定・独自ターゲットを保持
   する。同名 bin の path 衝突・解釈不能な TOML・Cargo の予約名
   (`main`/`lib`)・`src/bin/<label>.rs` 等の autodiscovery 衝突は
   明確に失敗し、改名や推測で回避しない。ユーザーが bin を改名
   しても、`path = "src/<label>.rs"` からターゲットを逆引きして
-  `ac test`/`ac submit` は動く。`path` を省略した name-only の
+  `atc test`/`atc submit` は動く。`path` を省略した name-only の
   `[[bin]]` も Cargo と同じ推論(`src/bin/<name>.rs`、
   `src/bin/<name>/main.rs`、package 名一致時の `src/main.rs` の
   うち一意に存在するもの)で実ソースを解決し、有効なユーザー
   ターゲットはそのまま保持する。推論不能・曖昧な場合は
-  fail-closed とする(ac が生成する `[[bin]]` は常に `path` を
+  fail-closed とする(atc が生成する `[[bin]]` は常に `path` を
   持つ)。
 - 問題ディレクトリ名(label)はコンテスト公式の問題識別子
   (tasks 表の問題列、例: `A`→`a`)を正規化したもの。task ID の
@@ -208,9 +208,9 @@ atcoder/                    # user-owned collection root
 - `problem.json` は問題の移植可能な公式識別と制約のみを持つ:
   `{contest, task, url, time_limit, memory_limit, score, samples}`。
   文面スナップショット(`problem.md`)は持たない — 文面・editorial
-  はブラウザが正本(§8.5)であり、ac はローカルに重複した問題文を
-  要求しない。`src/<label>.rs`・ユーザーケース・マニフェストは ac の
-  管理対象外であり、`ac get` は `cases/<label>/` のサンプルと
+  はブラウザが正本(§8.5)であり、atc はローカルに重複した問題文を
+  要求しない。`src/<label>.rs`・ユーザーケース・マニフェストは atc の
+  管理対象外であり、`atc get` は `cases/<label>/` のサンプルと
   `problem.json` の制約だけを更新し `src/<label>.rs` に触れない。
 - 問題 identity は `(contest, task)` の複合であり、大域 slug では
   ない。`abc350/a` と `abc351/a` は別問題として共存し、`a-2`
@@ -219,7 +219,7 @@ atcoder/                    # user-owned collection root
   ならない: `contest`/`task` は安全な単一パス要素(ASCII 英数と
   `_`/`-`、長さ上限あり)で、`url` は `(contest, task)` から導かれる
   正規 URL と一致しなければならない。検証に落ちた metadata は
-  derived state の走査では読み飛ばし(`ac join`/`ac get` が修復)、
+  derived state の走査では読み飛ばし(`atc join`/`atc get` が修復)、
   scope 解決では黙って上位 scope へ拡大せずエラーにする。
   symlink 化された contest/問題エントリはワークスペース内容と
   みなさず、読み書きの対象にしない。
@@ -227,48 +227,48 @@ atcoder/                    # user-owned collection root
   コメント・inline table・引用符・ユーザーの任意テーブルを
   保持する。パース不能な TOML は推測走査せず失敗とする。
   `path = "src/<label>.rs"` からの逆引きは一意一致のみ有効で、
-  重複・不在は fail-closed(`ac test`/`ac submit` は label 名への
+  重複・不在は fail-closed(`atc test`/`atc submit` は label 名への
   フォールバックをしない)。
-- `ac join` は書き込み前に全 item の衝突(ラベル重複・大小文字
+- `atc join` は書き込み前に全 item の衝突(ラベル重複・大小文字
   畳み込み・別 task を名乗る既存ケースディレクトリ・symlink・
   manifest 衝突)を検証し、いずれかが失敗すればワークスペースを
   一切変更しない。`src/<label>.rs` が実在するときだけ `[[bin]]` を
   登録し、statement-only 問題や削除済み解答に壊れたターゲットを
   残さない。
   join は `sample_N.*` を削除しない — 余剰サンプルの刈り込みは
-  `ac get` のみが行う。
+  `atc get` のみが行う。
 
-### 5.2 ac 非依存の保証
+### 5.2 atc 非依存の保証
 
-- 生成される Rust コードは ac を import しない。symlink・グローバル
+- 生成される Rust コードは atc を import しない。symlink・グローバル
   登録・collection への参照を含まない。
-- contest ディレクトリは `.ac/`・collection・ac バイナリなしで
+- contest ディレクトリは `.atc/`・collection・atc バイナリなしで
   そのままコピー/移動でき、編集・`cargo build`・`cargo run`・
-  サンプル手動流し・ブラウザ submit が成立する。ac が再び使う
-  場合は contest 内に独自の `.ac/` を持つ project-local 状態を
-  明示操作(`ac init`)で初期化する(adoption は明示のみ、上書き
+  サンプル手動流し・ブラウザ submit が成立する。atc が再び使う
+  場合は contest 内に独自の `.atc/` を持つ project-local 状態を
+  明示操作(`atc init`)で初期化する(adoption は明示のみ、上書き
   しない)。collection の資格情報を contest コピーへ要求・複製
   しない。
-- ac は利便であり前提ではない。ユーザーは ac なしで init・編集・
+- atc は利便であり前提ではない。ユーザーは atc なしで init・編集・
   手動実行・手動 submit ができる。エディタ固有の設定やグローバル
   install を強制しない。
 
 ### 5.3 scope と selector
 
-cwd から操作対象を一意に解決する。境界は「`.ac/` を持つ最も近い
-祖先」(ac root = collection または standalone contest)と、その
+cwd から操作対象を一意に解決する。境界は「`.atc/` を持つ最も近い
+祖先」(atc root = collection または standalone contest)と、その
 配下の contest package(Cargo.toml + `problem.json` を持つ問題
 ディレクトリを 1 つ以上含むディレクトリ)で決まる。
 
-- collection cwd: `ac join abc350` が `abc350/` を生成。
-  `ac join abc351_a` はそのコンテストと選択問題のみ作成/更新。
+- collection cwd: `atc join abc350` が `abc350/` を生成。
+  `atc join abc351_a` はそのコンテストと選択問題のみ作成/更新。
   問題指定は `abc350/a`(contest/label)・`abc350/src/a.rs`
   (ソースパス)または公式 task ID(`abc350_a`)で一意に解決する。
-- contest cwd(`abc350/` 内): `ac test a`・`ac submit a` はその
-  コンテスト内でのみ解決する。裸の `ac test`/`ac get` はその
-  コンテスト全問題、`ac submit` は問題が 1 つのときのみ自動解決。
+- contest cwd(`abc350/` 内): `atc test a`・`atc submit a` はその
+  コンテスト内でのみ解決する。裸の `atc test`/`atc get` はその
+  コンテスト全問題、`atc submit` は問題が 1 つのときのみ自動解決。
   `src/a.rs` も同スコープ内の selector として解決する。
-- problem cwd(`abc350/cases/a/` 内): `ac test`/`ac submit` はその
+- problem cwd(`abc350/cases/a/` 内): `atc test`/`atc submit` はその
   問題。selector を付けた場合は属するコンテスト内で解決する。
 - 一意に定まらない対象(複数コンテストに同名 label 等)は推測せず
   ambiguous エラーで候補を列挙する。submit は特に対象を推測しない。
@@ -283,15 +283,15 @@ cwd から操作対象を一意に解決する。境界は「`.ac/` を持つ最
   cwd の scope 解決結果に一致させる(problem/contest scope では
   その対象を pin、collection では auto-follow を維持)。
 
-### 5.4 `.ac/`(ac root 直下のローカル状態)
+### 5.4 `.atc/`(atc root 直下のローカル状態)
 
-collection root または standalone contest の `.ac/` にのみ存在し、
-contest project・問題ディレクトリには置かない。中身は ac の
+collection root または standalone contest の `.atc/` にのみ存在し、
+contest project・問題ディレクトリには置かない。中身は atc の
 補助状態のみで、ソース・ケース・識別の正本ではない(正本は
 contest project のファイル群から再構成できる)。
 
 ```text
-.ac/
+.atc/
   config.json         # 設定(チーム共有のため gitignore しない)
   bridge.json         # loopback bridge の port/service token(0600)
   credentials/
@@ -306,9 +306,9 @@ contest project のファイル群から再構成できる)。
 
 - `state.json`・グローバル問題 registry は**廃止**。join 済み問題・
   index は contest project と `problem.json` の走査から再構成する
-  derived state であり、`.ac/` が欠損・破損してもソースとケースは
+  derived state であり、`.atc/` が欠損・破損してもソースとケースは
   ネイティブツールから常に利用できる。
-- `.ac/.gitignore` は `credentials/` `bridge.json` `activities/`
+- `.atc/.gitignore` は `credentials/` `bridge.json` `activities/`
   `results/` `cache/` `workspace.lock` `submit/` を除外する。
   `config.json` は除外しない。
 - `activities/<pid>-<seq>.json`・`results/<contest>/<task>.json`・
@@ -327,10 +327,10 @@ contest project のファイル群から再構成できる)。
 
 ### 5.5 join / get の契約
 
-- `ac init [dir]` は collection(または standalone contest)直下に
-  `.ac/` を生成する。`Cargo.toml`・`src/`・`cases/` は生成しない。
-  祖先に `.ac/` がある場合は既存 workspace 内とみなし拒否する。
-- `ac join <target>` は contest package を `<root>/<contest>/` に
+- `atc init [dir]` は collection(または standalone contest)直下に
+  `.atc/` を生成する。`Cargo.toml`・`src/`・`cases/` は生成しない。
+  祖先に `.atc/` がある場合は既存 workspace 内とみなし拒否する。
+- `atc join <target>` は contest package を `<root>/<contest>/` に
   生成/更新する。全問題 join は tasks 表の公式識別子で label を
   決め、問題ごとに `src/<label>.rs`(解答雛形)と
   `cases/<label>/`(`sample_N.*` + `problem.json`)と `[[bin]]` を
@@ -353,11 +353,11 @@ contest project のファイル群から再構成できる)。
   外のコピーは対象外)。join の claim 照合はこの index に対して
   行い、ローカル走査で見落とす他 package の claimant を必ず検出
   する。
-- コンテストが**終了済み**の場合、`ac join` は参加登録
+- コンテストが**終了済み**の場合、`atc join` は参加登録
   (`/register` への POST)を一切行わず、practice 相当として文面・
   ケース取得だけを行う。開いているコンテストに限り登録フローを
   実行し、登録済みかどうかは事前に確認する。
-- `ac get [problem]` は `cases/<label>/` のサンプルと
+- `atc get [problem]` は `cases/<label>/` のサンプルと
   `problem.json` の制約・サンプル数を更新する。`src/<label>.rs` と
   ユーザー追加ケースは保持し、サンプル数が減った場合のみ余剰
   `sample_N.*` を除去する。
@@ -368,23 +368,23 @@ contest project のファイル群から再構成できる)。
 
 ### 5.6 write boundary(リンク拒否)
 
-ac が導出する全ての書き込み・削除パスは、リンク(symlink/junction)
+atc が導出する全ての書き込み・削除パスは、リンク(symlink/junction)
 を**解決せず拒否**する。対象は contest ディレクトリ・問題
-ディレクトリ・`cases/`・`.ac/` 配下の runtime エントリ
+ディレクトリ・`cases/`・`.atc/` 配下の runtime エントリ
 (config/credentials/locks/results/cache/activities/extension
-export)の全構成要素であり、`.ac/` への書き込みは ac root を
+export)の全構成要素であり、`.atc/` への書き込みは atc root を
 boundary として `check_state_path` が各構成要素を検査する。
 検査対象パスが boundary の外にある場合は暗黙に通さず明示的に
 失敗する(fail-closed)。Windows では junction を含む全ての
 reparse point をリンクとして扱う。symlink 化された
-`.ac/results` 等へ結果や資格情報を書き込むことはない。sweep 系の
+`.atc/results` 等へ結果や資格情報を書き込むことはない。sweep 系の
 削除(`activities/`・tmp orphan)もリンク先へ降りず、リンクされた
 要素はスキップする。
 
-この検査は ac が各書き込みパスを導出する時点で行われるため、
+この検査は atc が各書き込みパスを導出する時点で行われるため、
 既存の仕込まれたリンクは必ず拒否される。一方で check と write の
 間に同一ユーザの別プロセスが real directory を link へ差し替える
-TOCTOU 窓は閉じない — ac は単一ユーザのローカルツールであり、
+TOCTOU 窓は閉じない — atc は単一ユーザのローカルツールであり、
 敵対的な同時実行プロセスは防御対象外とする(§5.1 の走査側と同じ
 前提)。
 
@@ -397,21 +397,21 @@ POST body や実行入力に紛れ込むことはない。`problem.json` が
 リンク・破損・不正な problem scope は上位 scope へ拡大せず
 エラーになる(§5.3)。
 
-旧 flat レイアウト(`.ac/state.json` + root `Cargo.toml` +
+旧 flat レイアウト(`.atc/state.json` + root `Cargo.toml` +
 `src/bin`/`cases` の痕跡)を持つ root は legacy として検出し、
 join 等の新レイアウト生成コマンドは**移行も混在もせず拒否**する。
 拒否は共有エントリ `join_target` の先頭で行い、activity 記録・
 default config 生成・ネットワークアクセスのいずれの副作用よりも
 先に失敗する(commit 側でも lock 下で再検査する)。既存バイトは
 一切変更しない。ユーザーは新しい collection ディレクトリで
-`ac init` からやり直す(§5.4)。
+`atc init` からやり直す(§5.4)。
 
 置き換えられた v2.0.0 の問題レイアウト(package 直下の
 `<label>/main.rs` + `<label>/cases/` + `<label>/problem.json`)を
 持つ contest package も同じく**検出のみで拒否**する。新旧
 レイアウトの混在は認めず、一覧走査・selector 解決・join の
 いずれの経路でも同じ拒否エラーになる。package を削除して
-`ac join` をやり直す方法は解答・自作ケースを失うため推奨
+`atc join` をやり直す方法は解答・自作ケースを失うため推奨
 しない。移行はバックアップを取った上で手動で行う:各問題に
 ついて `<label>/main.rs` を `src/<label>.rs` へ、
 `<label>/cases/` の内容を `cases/<label>/` へ、
@@ -424,7 +424,7 @@ manifest の `[[bin]]` `path` を `src/<label>.rs` に更新する。
 
 - UDS・名前付きパイプ・バックグラウンド常駐プロセスを一切使わない。
   すべてのコマンドは起動 → 処理 → 終了の stateless 実行。
-- `ac submit` が Turnstile token を必要とする間だけ、プロセス内に
+- `atc submit` が Turnstile token を必要とする間だけ、プロセス内に
   `127.0.0.1` の HTTP bridge を立てる(寿命 = コマンド寿命)。
   TUI が起動する submit ジョブも同じコマンドコアを worker thread で
   走らせるため、bridge の寿命はそのジョブに限定される。
@@ -434,35 +434,35 @@ manifest の `[[bin]]` `path` を `src/<label>.rs` に更新する。
 
 配送契約は ADR-0016/0018/0020 を継承し、配送経路は first-party
 Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
-とする。ac は password・CAPTCHA・Turnstile token を受け取らず、
+とする。atc は password・CAPTCHA・Turnstile token を受け取らず、
 ブラウザ認証を代理しない。
 
-- `ac login`: bridge を起動し、`.ac/bridge.json` に port と
+- `atc login`: bridge を起動し、`.atc/bridge.json` に port と
   service token を保存。pairing fragment
-  `ac-login=<port>.<token>.<expiresAt>` 付きの AtCoder ログイン URL を
+  `atc-login=<port>.<token>.<expiresAt>` 付きの AtCoder ログイン URL を
   **必ずテキスト表示**し、既定ブラウザが検出できた場合のみ開く。
   検出できない・失敗した場合は Chrome 等への無断フォールバックをせず、
   URL を提示して手動で開くよう案内する。拡張は `chrome.storage.session`
   の pairing で `REVEL_SESSION` を bridge(`/auth/import`)へ POST し、
-  ac はそれを HTTP クライアントへ取り込んで AtCoder `/settings` で
-  verify してから `.ac/credentials/` に保存する。
-- `ac submit`: `.ac/bridge.json` の service pairing
-  (`ac-service=<port>.<token>`)を拡張が `chrome.storage.local` に
+  atc はそれを HTTP クライアントへ取り込んで AtCoder `/settings` で
+  verify してから `.atc/credentials/` に保存する。
+- `atc submit`: `.atc/bridge.json` の service pairing
+  (`atc-service=<port>.<token>`)を拡張が `chrome.storage.local` に
   保持している前提で、Turnstile が必要なときだけ token を要求する。
   port が前回と同じなら再 pairing 不要。bind 失敗で port が変わった
-  場合は service token も再生成し、`ac login` の再実行で再連携する。
+  場合は service token も再生成し、`atc login` の再実行で再連携する。
 - 拡張が未接続・browser が閉じている場合、submit は推測で進めず
   「拡張機能の接続が必要」という明確なエラーと次の一手を返す。
 - **表示してよい秘密と表示してはいけない秘密の境界**: 表示を許すのは
   loopback 限定・期限付きの pairing URL(fragment)だけである。
   一方、`REVEL_SESSION` 等の永続 credential、cookie 値、
-  `.ac/bridge.json`・`.ac/credentials/` の内容は argv・stdout・
+  `.atc/bridge.json`・`.atc/credentials/` の内容は argv・stdout・
   stderr・ログ・TUI・リポジトリのいずれにも出さない。
   bridge は loopback bind・body size 上限・Host 検査・CORS origin
   制限を行う。
 - **拡張機能側の視覚的ステータス**: 拡張は badge / popup /
   AtCoder ページ上の最小ステータス表示で「待機・接続済み・完了・
-  エラー」を常時確認できるようにする。ac 側の CLI/TUI 出力だけに
+  エラー」を常時確認できるようにする。atc 側の CLI/TUI 出力だけに
   状態を依存させない。
 - **MV3 Service Worker スリープ対策**: `http://127.0.0.1:<port>` への
   `fetch` は `host_permissions` が効く **Service Worker
@@ -470,33 +470,47 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
   `fetch` は CORS / Mixed Content / Private Network Access 制約で
   ブロックされるため使わない)。スリープ中の Service Worker を
   即時起床させるため、`atcoder.jp` 上の content script が URL
-  フラグメント(`#ac-turnstile=<port>.<token>`)またはページイベントを
+  フラグメント(`#atc-turnstile=<port>.<token>`)またはページイベントを
   受け取った瞬間に `chrome.runtime.sendMessage` を送る。
-  `ac submit` は Turnstile 要求時にまず数秒だけ拡張からの応答を
-  待ち、応答がなければ `#ac-turnstile=` 付き URL を端末に表示して
+  `atc submit` は Turnstile 要求時にまず数秒だけ拡張からの応答を
+  待ち、応答がなければ `#atc-turnstile=` 付き URL を端末に表示して
   待機する。一定時間応答がない場合はハングせず明確なエラーを返す。
 
 ### プラットフォーム差分
 
 - ファイルロック・atomic write はクロスプラットフォーム実装
   (`src/state/atomic.rs`)を使い、Unix 専用 API・シグナル・パス前提を
-  コアに持ち込まない。状態は project-local の `.ac/` に統一し、
+  コアに持ち込まない。状態は project-local の `.atc/` に統一し、
   ホームディレクトリ・`%LOCALAPPDATA%` 等のグローバル領域には
   書き込まない。
 - テスト実行は `std::env::consts::EXE_SUFFIX` でプラットフォームの
   実行ファイル名(`.exe` 等)を解決する(#595 FR-303)。
-- `ac doctor` は実行ファイルの解決パスを表示し、PATH 競合を検出して
-  「どの `ac` が実行されるか」を明示する。Windows PowerShell では
-  `ac` が `Add-Content` の alias であるため、検出時は ac 自身が
-  profile を改変せず、利用者が取れる安全な解消案を具体的に案内する。
-  プロジェクト内での裸 `ac` の正規経路は、利用者が project-local
-  `mise.toml` に追加する mise enter/leave hook(`shell = "pwsh"` +
-  `script`)であり、`ac.exe` が `mise which ac` の解決先(プロジェクト
-  pin)を指す場合に限りプロジェクト内でのみ `ac` を `ac.exe` に
-  切替え、退出時に元の alias を復元する(README「Windows PowerShell
-  で裸の `ac` を使う」)。pin 未インストール時は enter が no-op と
-  なり、利用者は `mise install` 後に `cd` し直す。`ac.exe` 明示・
-  `mise exec -- ac` は hook を使わない場合の代替経路である。
+- `atc doctor` は実行ファイルの解決パスを表示し、PATH 競合を検出して
+  「どの `atc` が実行されるか」を明示する。atc は親 shell を変更
+  できず、配布経路(mise/cargo/archive)に依存しない shell 統合
+  機構は存在しない。名称は `atc` に統一する: 先行名 `ac` は
+  Windows PowerShell 組込みの `Add-Content` alias と macOS の
+  `/usr/sbin/ac` に標準環境で衝突し、配布経路非依存の install-only
+  UX を成立させられなかった(#813)。`atc` は Windows PowerShell
+  5.1/7・cmd・macOS zsh・Linux bash の標準環境で alias/function/
+  cmdlet/executable 競合がないことを実測済みである。同名の任意導入
+  ツール(Debian `bsdgames`、`DuGlaser/atc`)との PATH 競合は
+  標準環境の問題ではなく、README のトラブルシュートで案内する。
+- 製品名・実行ファイル名・GitHub repository・製品固有の
+  名前空間は `atc` に全面統一する(3.0.0。repo rename で Issue/PR/
+  tag/Release を継続)。workspace state は `.atc/` のみを新規作成・
+  root 解決・読み書きの対象とし、旧 `.ac/` の解決・併用・fallback・
+  自動移行・alias は存在しない。code namespace は `ATC_DIR_NAME` /
+  `atc_dir` / `atc-*`、browser bridge/extension は `atc.*` storage
+  key・`atc-*` runtime message・`#atc-login`/`#atc-service`/
+  `#atc-turnstile` fragment・`atc-*` DOM id/alarm/log/thread を使う。
+  crates.io package `atcoder-cli` は旧製品名ではないため継続する。
+  単一 `[[bin]]` の改名は one-binary 不変条件(単一 crate・単一
+  バイナリ)を維持する。CLI 呼出・workspace state・拡張 protocol を
+  破壊する SemVer major 変更であり、v2.1.x 以前の `ac` バイナリと
+  `.ac/` 状態は利用者環境に残存し得るため自動削除・自動移行は
+  行わず、一回限りの明示手順は Release Notes / Issue に隔離する。
+  第 2 バイナリの同梱は行わない。
 - ブラウザ起動は OS 標準機構(`open` / `cmd start` / PowerShell
   `Start-Process`)の薄いラッパに限定し、失敗時は URL 表示に留める。
   `#`・`&` を含む fragment/query が Windows で壊れないことを
@@ -509,7 +523,7 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
   ワークスペース構成を拡張のために崩さない(§3)。着手は安定版
   以降の別 Issue で判断する。
 - TUI はコアの一部である。CLI と同一の `commands::*` コア・
-  `.ac/` 状態・`.ac/config.json` 設定を共有し、別経路・別実装を
+  `.atc/` 状態・`.atc/config.json` 設定を共有し、別経路・別実装を
   持たない(§8)。
 
 ## 8. TUI 契約(デュアルパス・opencode-grade)
@@ -523,17 +537,17 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
 - CLI と TUI は同一プロジェクト状態・処理契約を共有する対等な
   入力経路である。TUI からの `test`/`submit`/`join`/`get`/`login`/
   `logout`/`doctor` は CLI と同じ `commands::*` コアを worker
-  thread で実行し、進行は `.ac/activities/`・`.ac/results/` 経由で
+  thread で実行し、進行は `.atc/activities/`・`.atc/results/` 経由で
   双方向に同期する。別ペインの CLI 実行も同じ契約で TUI に映る。
 - 常駐状態はファイルのみ。TUI・ファイル監視・Turnstile 待機は
   必要なプロセスの生存期間に限定し、daemon を持たない。
 
 ### 8.2 Solve 画面(唯一の静止画面)
 
-- bare `ac`(TTY)が起動する常駐ダッシュボード。タブバー等の
+- bare `atc`(TTY)が起動する常駐ダッシュボード。タブバー等の
   常設ナビゲーションは置かず、操作はオーバーレイとキー/マウスに
   集約する。
-- 150ms tick で `.ac/activities/*.json`、`.ac/results/<contest>/
+- 150ms tick で `.atc/activities/*.json`、`.atc/results/<contest>/
   <task>.json`、`config.json`、`credentials/session.json`、
   contest project / 問題ディレクトリの mtime、選択問題の
   `cases/` を再読し、`nvim` 保存・別プロセスの CLI/TUI 実行・
@@ -632,14 +646,14 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
   (`aarch64-apple-darwin`、`x86_64-apple-darwin`、
   `x86_64-unknown-linux-gnu`、`x86_64-pc-windows-msvc`)を
   `--release --locked` build し、mise (`github:`/`ubi:` backend)
-  互換の `ac-<tag>-<target>.tar.gz` / `.zip` + `SHA256SUMS.txt`
+  互換の `atc-<tag>-<target>.tar.gz` / `.zip` + `SHA256SUMS.txt`
   を GitHub Release へ公開する。タグに `-` を含む prerelease は
   自動で prerelease 扱い。
 - 配布版の version/tag/README 契約の修復と alpha.2 公開・mise
   導入検証は #596 のスコープ。
 - crates.io 配布(#785): canonical package は `atcoder-cli`
   (v0.5.x 系との継続性。`cargo install atcoder-cli --locked` が
-  `ac` バイナリを入れる)。裸の `ac` という crate 名は無関係の
+  `atc` バイナリを入れる)。裸の `atc` という crate 名は無関係の
   第三者が保有しており、本プロジェクトの名前ではない。v2 は
   単一 package のみを publish し、旧 workspace の 18 個の
   `ac-*` library crate は全て retired として最終 notice release
@@ -669,7 +683,7 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
   変更しない。`retirement-source.diff` が base→最終 tree の
   provenance patch。公開順序・dry-run・公開後確認手順は同 repo
   の `RETIREMENT.md` が正本。
-- `ac` 自身はグローバル PATH/profile を改変しない。導入は
+- `atc` 自身はグローバル PATH/profile を改変しない。導入は
   `mise` 等のプロジェクトローカルツール管理に委ねる。
 
 ## 10. 開発・検証ゲートと完了状態
@@ -736,8 +750,8 @@ gate の成功と明示承認**であり、人間実機受入の扱い(実施済
   publish の順で進み、公開物は昇格前には存在しない。したがって
   昇格のゲートにせず、公開工程の完了条件として独立に記録する。
 - 実機受入の対象フロー: 空ディレクトリ → `mise install` →
-  `ac init` → `ac doctor` → `ac login` → `ac join` → `ac test` →
-  `ac submit`(実 AtCoder で AC 確認)を人間が無解説で完走。
+  `atc init` → `atc doctor` → `atc login` → `atc join` → `atc test` →
+  `atc submit`(実 AtCoder で AC 確認)を人間が無解説で完走。
   macOS / Windows ネイティブの双方を対象とする。
 
 ## 11. 昇格契約(非破壊・履歴保存)

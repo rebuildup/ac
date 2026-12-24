@@ -1,5 +1,5 @@
 //! Fail-closed manifest contract tests (#801): adoptability
-//! requires the ac manifest shape even for recognized contest
+//! requires the atc manifest shape even for recognized contest
 //! packages, and name-only `[[bin]]` targets resolve through
 //! Cargo's own path inference — valid helpers are preserved,
 //! uninferable or ambiguous ones fail closed.
@@ -10,8 +10,8 @@ use super::*;
 fn adoptable_rejects_virtual_manifest_contest_package() {
     // `[workspace]`-only virtual manifest + a valid `problem.json`
     // satisfies `is_contest_package`, but it cannot host the `[[bin]]`
-    // targets ac registers — Cargo rejects bins in a virtual
-    // manifest. The ac manifest shape is still required.
+    // targets atc registers — Cargo rejects bins in a virtual
+    // manifest. The atc manifest shape is still required.
     let dir = tempfile::tempdir().expect("tempdir");
     let pkg = dir.path().join("abc350");
     fs::create_dir_all(pkg.join("cases/a")).expect("mkdir cases/a");
@@ -33,13 +33,13 @@ fn adoptable_rejects_virtual_manifest_contest_package() {
     assert!(crate::workspace::is_contest_package(&pkg));
     assert!(ensure_adoptable(&pkg).is_err());
 
-    // The same package with the ac manifest shape is adoptable.
+    // The same package with the atc manifest shape is adoptable.
     fs::write(
         pkg.join("Cargo.toml"),
         "[package]\nname = \"abc350\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
     )
     .expect("package manifest");
-    ensure_adoptable(&pkg).expect("ac-shaped contest package is adoptable");
+    ensure_adoptable(&pkg).expect("atc-shaped contest package is adoptable");
 }
 
 /// A package holding problem `a` (explicit `path`) plus a name-only
@@ -75,7 +75,7 @@ fn name_only_bins_resolve_through_cargo_inference() {
         assert_eq!(ensure_bins(dir.path(), &["a"]).expect("ensure_bins"), ["a"]);
         assert_eq!(resolve_bin(dir.path(), "a").expect("resolve"), "a");
 
-        // The name-only entry is preserved byte-for-byte — ac adds
+        // The name-only entry is preserved byte-for-byte — atc adds
         // no `path` and does not mistake `src/bin/helper.rs` for a
         // problem source.
         let after = fs::read_to_string(&manifest).expect("read");
@@ -107,7 +107,7 @@ fn name_only_bin_matching_package_name_uses_src_main_rs() {
 fn uninferable_name_only_bin_fails_closed() {
     // No `src/bin/<name>.rs`, no `src/bin/<name>/main.rs`, and the
     // name does not match the package — Cargo itself cannot build
-    // this manifest, and ac refuses rather than guessing.
+    // this manifest, and atc refuses rather than guessing.
     let dir = tempfile::tempdir().expect("tempdir");
     ensure_package(dir.path(), "abc350").expect("package");
     fs::create_dir_all(dir.path().join("src")).expect("mkdir src");
@@ -129,7 +129,7 @@ fn uninferable_name_only_bin_fails_closed() {
 #[test]
 fn ambiguous_name_only_bin_fails_closed() {
     // Two inference candidates exist — Cargo reports "cannot infer
-    // path" and so does ac.
+    // path" and so does atc.
     let dir = tempfile::tempdir().expect("tempdir");
     ensure_package(dir.path(), "abc350").expect("package");
     fs::create_dir_all(dir.path().join("src/bin/helper")).expect("mkdir");
@@ -168,7 +168,7 @@ fn name_only_bin_with_dotted_name_uses_cargo_inference() {
 #[test]
 fn name_only_bin_with_unsafe_name_fails_closed() {
     // `/`, `\\`, `.`, `..`, or an empty name could escape `src/bin/`
-    // or alias another slot — Cargo rejects these, and so does ac,
+    // or alias another slot — Cargo rejects these, and so does atc,
     // on every entry point.
     for name in ["../a", "a/b", "a\\b", ".", ".."] {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -206,7 +206,7 @@ fn name_only_bin_with_unsafe_name_fails_closed() {
 fn linked_src_bin_name_dir_is_not_an_inference_candidate() {
     // `src/bin/<name>` as a symlink to a real directory is not a
     // Cargo inference candidate — Cargo reports "can't find" —
-    // so ac must not accept it either.
+    // so atc must not accept it either.
     let dir = tempfile::tempdir().expect("tempdir");
     ensure_package(dir.path(), "abc350").expect("package");
     fs::create_dir_all(dir.path().join("src/bin")).expect("mkdir src/bin");

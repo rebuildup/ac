@@ -1,6 +1,6 @@
 name: crates-publish
 
-# Publishes the canonical crates.io package `atcoder-cli` (binary `ac`)
+# Publishes the canonical crates.io package `atcoder-cli` (binary `atc`)
 # for an existing *stable* release tag. This is a *separate, manual*
 # lane: the GitHub Release lane (.github/workflows/release.yml) stays
 # binary-only, and crates.io mutation only ever happens through an
@@ -17,7 +17,7 @@ name: crates-publish
 #         rust-lang/crates-io-auth-action (pinned by commit SHA). The
 #         action exchanges the job's GitHub OIDC token for a
 #         short-lived crates.io token; configure the trusted publisher
-#         for `atcoder-cli` on crates.io (repository rebuildup/ac,
+#         for `atcoder-cli` on crates.io (repository rebuildup/atc,
 #         workflow publish.yml) before first use.
 #       - `token`: `CARGO_REGISTRY_TOKEN` repository secret holding a
 #         crates.io API token with publish rights on `atcoder-cli`

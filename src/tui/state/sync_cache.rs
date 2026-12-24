@@ -1,4 +1,4 @@
-//! External-data synchronization for [`AppState`]: `.ac/cache/*`
+//! External-data synchronization for [`AppState`]: `.atc/cache/*`
 //! mirrors (contests, diffs, history, submissions), contest
 //! defaults, watch-join firing, and the background fetch scheduler.
 //! Split from `sync.rs` for the 500-line cap; methods run once per
@@ -32,7 +32,7 @@ enum LoadCache {
 }
 
 impl AppState {
-    /// Mirrors `.ac/cache/contests.json` + `diffs.json`, re-parsing
+    /// Mirrors `.atc/cache/contests.json` + `diffs.json`, re-parsing
     /// only when a file's mtime changed (stale-while-revalidate:
     /// whatever is on disk is shown, fetches happen in background).
     pub(super) fn sync_cache(&mut self, project: &WorkspaceRoot) {
@@ -172,7 +172,7 @@ impl AppState {
         }
         self.sync_profile_fetches(project, now);
         // A session credential without a recorded handle (e.g. the
-        // `/settings` parse missed during `ac login`) leaves the UI
+        // `/settings` parse missed during `atc login`) leaves the UI
         // stuck on "guest"; resolve it once in the background.
         if self.session
             && self.account.is_none()

@@ -46,7 +46,7 @@ fn parse_bins_handles_comments_and_quoting() {
         }]
     );
     // A `[bin]` *table* (not `[[bin]]`) is not a bin array — cargo
-    // would reject the manifest shape, and ac must not silently
+    // would reject the manifest shape, and atc must not silently
     // read bins out of it either: malformed is an error.
     let doc = parse_manifest("[bin]\nname = \"weird\"\n").expect("toml");
     assert!(bin_entries(&doc).is_err());
@@ -199,7 +199,7 @@ fn resolve_bin_fails_closed_without_target() {
     ensure_package(dir.path(), "abc350").expect("package");
     let err = resolve_bin(dir.path(), "a").expect_err("no target");
     assert!(err.to_string().contains("no [[bin]] target"));
-    assert!(err.to_string().contains("ac join"));
+    assert!(err.to_string().contains("atc join"));
 }
 
 #[test]
@@ -209,7 +209,7 @@ fn adoptable_accepts_empty_skeleton_and_package() {
     fs::create_dir_all(&empty).expect("mkdir");
     ensure_adoptable(&empty).expect("empty dir");
 
-    // ac skeleton: manifest with [workspace], no problems yet.
+    // atc skeleton: manifest with [workspace], no problems yet.
     let skeleton = dir.path().join("abc350");
     ensure_package(&skeleton, "abc350").expect("package");
     ensure_adoptable(&skeleton).expect("skeleton");
@@ -221,7 +221,7 @@ fn adoptable_accepts_empty_skeleton_and_package() {
     fs::write(foreign.join("src/main.rs"), "fn main() {}\n").expect("write");
     assert!(ensure_adoptable(&foreign).is_err());
 
-    // Foreign: manifest without [workspace] (not ac-generated).
+    // Foreign: manifest without [workspace] (not atc-generated).
     let bare = dir.path().join("bare");
     fs::create_dir_all(&bare).expect("mkdir");
     fs::write(bare.join("Cargo.toml"), "[package]\nname=\"x\"\n").expect("write");
@@ -341,7 +341,7 @@ fn adoptable_rejects_unverified_src_and_cases_trees() {
     assert!(ensure_adoptable(&foreign_cases).is_err());
 
     // A real workspace manifest ([workspace] with members) is a
-    // foreign project even with an ac-looking skeleton around it.
+    // foreign project even with an atc-looking skeleton around it.
     let workspace = dir.path().join("workspace");
     fs::create_dir_all(workspace.join("member")).expect("mkdir member");
     fs::write(

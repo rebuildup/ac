@@ -1,6 +1,6 @@
-//! Per-problem result persistence under `.ac/results/<contest>/<task>.json`.
+//! Per-problem result persistence under `.atc/results/<contest>/<task>.json`.
 //!
-//! Written by the shared command cores (`ac test`, `ac submit`) and
+//! Written by the shared command cores (`atc test`, `atc submit`) and
 //! read by the resident TUI panel; see `activity.rs` for the sibling
 //! `activities/` live-operation records. Keys are the official
 //! `(contest, task)` pair — collision-free across contests (design
@@ -52,7 +52,7 @@ pub(crate) struct CaseResult {
     pub stderr: String,
 }
 
-/// Latest `ac test` outcome for one problem.
+/// Latest `atc test` outcome for one problem.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct TestResultFile {
     /// Every case passed.
@@ -64,7 +64,7 @@ pub(crate) struct TestResultFile {
     pub updated_at_ms: u64,
 }
 
-/// One `ac submit` record in the per-problem history.
+/// One `atc submit` record in the per-problem history.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct SubmitResultEntry {
     /// `AtCoder` submission id.
@@ -91,7 +91,7 @@ pub(crate) struct SubmitResultEntry {
     pub at_ms: u64,
 }
 
-/// `.ac/results/<contest>/<task>.json` content.
+/// `.atc/results/<contest>/<task>.json` content.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct ProblemResults {
     /// Canonical `contest/task` key (also implied by the path).
@@ -125,7 +125,7 @@ pub(crate) fn read_results(
 ///
 /// The whole read-modify-write runs under the workspace lock:
 /// `atomic_write` prevents torn files but not lost updates, and a
-/// concurrent `ac submit`/`ac test` finishing at the same time would
+/// concurrent `atc submit`/`atc test` finishing at the same time would
 /// otherwise overwrite this record with a stale copy.
 ///
 /// # Errors

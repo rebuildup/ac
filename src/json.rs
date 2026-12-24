@@ -1,4 +1,4 @@
-//! Lenient JSON decoding for `.ac/` state files.
+//! Lenient JSON decoding for `.atc/` state files.
 //!
 //! `serde_json` rejects a leading UTF-8 BOM, but Windows editors
 //! (Notepad, PowerShell `Set-Content -Encoding UTF8`) write one.

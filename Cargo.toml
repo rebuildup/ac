@@ -1,14 +1,13 @@
 [package]
 # crates.io package name stays `atcoder-cli` for continuity with the
 # v0.5.x line (`cargo install atcoder-cli` keeps working); the shipped
-# binary remains `ac`. The bare `ac` crate name is owned by an
-# unrelated third party and is not ours to claim.
+# binary is `atc` since the 3.0.0 rename.
 name = "atcoder-cli"
-version = "2.1.1"
+version = "3.0.0"
 edition = "2024"
 rust-version = "1.85.0"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/rebuildup/ac"
+repository = "https://github.com/rebuildup/atc"
 description = "CLI for an AtCoder-dedicated integrated competitive programming environment"
 keywords = ["atcoder", "contest", "cli"]
 categories = ["command-line-interface", "development-tools"]
@@ -25,7 +24,7 @@ exclude = [
 ]
 
 [[bin]]
-name = "ac"
+name = "atc"
 path = "src/main.rs"
 
 [dependencies]

@@ -1,13 +1,13 @@
 //! Inter-process lock for contest-project mutations / `credentials/session.json`
 //! read-modify-write sections.
 //!
-//! `ac join`/`ac get` rewrite contest packages (manifests, problem
-//! directories) — a sequence another `ac` process can interleave
+//! `atc join`/`atc get` rewrite contest packages (manifests, problem
+//! directories) — a sequence another `atc` process can interleave
 //! with. The same applies to every `session.json` mutation.
 //!
 //! The lock is an OS-level advisory lock (`flock(2)` on Unix,
 //! `LockFileEx` on Windows via `fs4`) on a persistent lockfile
-//! (`.ac/workspace.lock`, `.ac/credentials/session.lock`). The kernel
+//! (`.atc/workspace.lock`, `.atc/credentials/session.lock`). The kernel
 //! holds it for the owning file descriptor: it survives holder
 //! pauses and elapsed time, is released automatically on process
 //! death (even `SIGKILL`), and cannot be stolen by stale-file
@@ -59,12 +59,12 @@ pub(crate) type CredentialsLock = FileLock;
 ///
 /// I/O failures, or [`AppError::env`] when the lock stays contended.
 pub(crate) fn lock_state(root: &WorkspaceRoot) -> Result<StateLock> {
-    let path = root.ac_dir.join("workspace.lock");
+    let path = root.atc_dir.join("workspace.lock");
     root.check_state_path(&path)?;
     acquire(
         &path,
         WAIT_LIMIT,
-        "another ac command is updating workspace state; retry shortly",
+        "another atc command is updating workspace state; retry shortly",
     )
 }
 
@@ -83,7 +83,7 @@ pub(crate) fn lock_credentials(root: &WorkspaceRoot) -> Result<CredentialsLock> 
     acquire(
         &dir.join("session.lock"),
         WAIT_LIMIT,
-        "another ac command is updating credentials; retry shortly",
+        "another atc command is updating credentials; retry shortly",
     )
 }
 
@@ -124,7 +124,7 @@ fn submit_lock(
     task: &str,
     wait_limit: Duration,
 ) -> Result<FileLock> {
-    let dir = root.ac_dir.join("submit");
+    let dir = root.atc_dir.join("submit");
     let lock_path = dir.join(submit_lock_name(contest, task));
     root.check_state_path(&lock_path)?;
     fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
@@ -132,19 +132,19 @@ fn submit_lock(
     acquire(
         &lock_path,
         wait_limit,
-        &format!("another ac submit for {contest}/{task} is in progress; retry shortly"),
+        &format!("another atc submit for {contest}/{task} is in progress; retry shortly"),
     )
 }
 
-/// Keeps `.ac/submit/` out of `git status` for workspaces created
+/// Keeps `.atc/submit/` out of `git status` for workspaces created
 /// before `submit/` entered the init template (#768). Existing
-/// `.ac/.gitignore` lines — including custom entries — are
+/// `.atc/.gitignore` lines — including custom entries — are
 /// preserved; only a missing `submit/` pattern is appended. When
 /// the file itself is absent the canonical runtime ignore set is
 /// restored. Already-covered files are left untouched.
 fn ensure_submit_ignored(root: &WorkspaceRoot) -> Result<()> {
-    let ac_dir = &root.ac_dir;
-    let path = ac_dir.join(".gitignore");
+    let atc_dir = &root.atc_dir;
+    let path = atc_dir.join(".gitignore");
     root.check_state_path(&path)?;
     let existing = match fs::read_to_string(&path) {
         Ok(text) => text,
@@ -157,7 +157,7 @@ fn ensure_submit_ignored(root: &WorkspaceRoot) -> Result<()> {
     let mut text = existing;
     if text.is_empty() {
         // Canonical set already includes `submit/`.
-        text.push_str(crate::workspace::ACI_GITIGNORE);
+        text.push_str(crate::workspace::ATC_GITIGNORE);
     } else {
         if !text.ends_with('\n') {
             text.push('\n');
@@ -167,7 +167,7 @@ fn ensure_submit_ignored(root: &WorkspaceRoot) -> Result<()> {
     fs::write(&path, text).map_err(|e| io(&path, e))
 }
 
-/// Whether `.ac/.gitignore` already ignores the `submit/` runtime
+/// Whether `.atc/.gitignore` already ignores the `submit/` runtime
 /// directory. Recognizes the common pattern spellings (`submit`,
 /// `submit/`, `/submit/`, `submit/*`, `submit*`); anything else is
 /// treated as uncovered and gets the explicit entry appended.
@@ -186,7 +186,7 @@ fn gitignore_covers_submit(text: &str) -> bool {
 
 /// Lockfile name for a `(contest, task)` pair; non-filename-safe
 /// characters are folded so a tampered `problem.json` cannot escape
-/// `.ac/submit/`.
+/// `.atc/submit/`.
 fn submit_lock_name(contest: &str, task: &str) -> String {
     let clean = |value: &str| {
         value
@@ -207,9 +207,9 @@ fn submit_lock_name(contest: &str, task: &str) -> String {
 #[cfg(test)]
 fn lock_state_within(root: &WorkspaceRoot, wait_limit: Duration) -> Result<StateLock> {
     acquire(
-        &root.ac_dir.join("workspace.lock"),
+        &root.atc_dir.join("workspace.lock"),
         wait_limit,
-        "another ac command is updating workspace state; retry shortly",
+        "another atc command is updating workspace state; retry shortly",
     )
 }
 
@@ -249,16 +249,16 @@ mod tests {
     fn temp_root() -> (tempfile::TempDir, WorkspaceRoot) {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().to_path_buf();
-        let ac_dir = root.join(".ac");
-        fs::create_dir_all(&ac_dir).expect("mkdir .ac");
-        (dir, WorkspaceRoot { root, ac_dir })
+        let atc_dir = root.join(".atc");
+        fs::create_dir_all(&atc_dir).expect("mkdir .atc");
+        (dir, WorkspaceRoot { root, atc_dir })
     }
 
     #[test]
     fn lock_released_on_drop() {
         let (_dir, root) = temp_root();
         let lock = lock_state_within(&root, WAIT_LIMIT).expect("acquire");
-        let path = root.ac_dir.join("workspace.lock");
+        let path = root.atc_dir.join("workspace.lock");
         assert!(path.exists());
         drop(lock);
         // The lockfile persists by design; the OS lock is what was
@@ -269,7 +269,7 @@ mod tests {
     #[test]
     fn stale_lockfile_without_holder_is_reacquirable() {
         let (_dir, root) = temp_root();
-        let path = root.ac_dir.join("workspace.lock");
+        let path = root.atc_dir.join("workspace.lock");
         // A leftover lockfile from a dead process holds no OS lock.
         fs::write(&path, "old").expect("write lock");
         let old = SystemTime::now() - Duration::from_secs(3600);
@@ -346,7 +346,7 @@ mod tests {
     }
 
     /// Upgrade fixture (#768): a workspace initialized before
-    /// `submit/` entered the `.ac/.gitignore` template. The submit
+    /// `submit/` entered the `.atc/.gitignore` template. The submit
     /// lock must append the missing entry without disturbing
     /// existing or custom lines, and the runtime lockfile must be
     /// ignored by git.
@@ -354,37 +354,37 @@ mod tests {
     fn submit_lock_covers_pre_rc2_workspace_gitignore() {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().to_path_buf();
-        let ac_dir = root.join(".ac");
-        fs::create_dir_all(&ac_dir).expect("mkdir .ac");
+        let atc_dir = root.join(".atc");
+        fs::create_dir_all(&atc_dir).expect("mkdir .atc");
         let legacy = "credentials/\nbridge.json\nactivities/\nresults/\ncache/\nworkspace.lock\ncustom.ignore\n";
-        fs::write(ac_dir.join(".gitignore"), legacy).expect("write gitignore");
+        fs::write(atc_dir.join(".gitignore"), legacy).expect("write gitignore");
         let project = WorkspaceRoot {
             root: root.clone(),
-            ac_dir,
+            atc_dir,
         };
         let _lock =
             lock_submit_within(&project, "abc351", "abc351_a", WAIT_LIMIT).expect("acquire");
-        let updated = fs::read_to_string(project.ac_dir.join(".gitignore")).expect("read");
+        let updated = fs::read_to_string(project.atc_dir.join(".gitignore")).expect("read");
         assert!(updated.starts_with(legacy), "existing entries preserved");
         assert!(updated.lines().any(|l| l.trim() == "submit/"));
-        git_check_ignore(&root, ".ac/submit/abc351-abc351_a.lock");
+        git_check_ignore(&root, ".atc/submit/abc351-abc351_a.lock");
     }
 
     #[test]
     fn submit_lock_restores_missing_gitignore() {
         let (_dir, root) = temp_root();
         let _lock = lock_submit_within(&root, "abc351", "abc351_a", WAIT_LIMIT).expect("acquire");
-        let text = fs::read_to_string(root.ac_dir.join(".gitignore")).expect("read");
-        assert_eq!(text, crate::workspace::ACI_GITIGNORE);
+        let text = fs::read_to_string(root.atc_dir.join(".gitignore")).expect("read");
+        assert_eq!(text, crate::workspace::ATC_GITIGNORE);
     }
 
     #[test]
     fn submit_lock_leaves_covered_gitignore_untouched() {
         let (_dir, root) = temp_root();
         let custom = "# my notes\nsubmit\ncustom.ignore\n";
-        fs::write(root.ac_dir.join(".gitignore"), custom).expect("write");
+        fs::write(root.atc_dir.join(".gitignore"), custom).expect("write");
         let _lock = lock_submit_within(&root, "abc351", "abc351_a", WAIT_LIMIT).expect("acquire");
-        let text = fs::read_to_string(root.ac_dir.join(".gitignore")).expect("read");
+        let text = fs::read_to_string(root.atc_dir.join(".gitignore")).expect("read");
         assert_eq!(text, custom);
     }
 
@@ -432,11 +432,11 @@ mod tests {
     }
 
     /// Child-process half of [`lock_survives_abnormal_holder_exit`]:
-    /// acquire the lock named by `AC_LOCK_CHILD_PATH`, signal
+    /// acquire the lock named by `ATC_LOCK_CHILD_PATH`, signal
     /// readiness, then sleep until killed.
     #[test]
     fn lock_child_holder() {
-        let Ok(path) = std::env::var("AC_LOCK_CHILD_PATH") else {
+        let Ok(path) = std::env::var("ATC_LOCK_CHILD_PATH") else {
             return;
         };
         let file = OpenOptions::new()
@@ -455,14 +455,14 @@ mod tests {
     fn lock_survives_abnormal_holder_exit() {
         let exe = std::env::current_exe().expect("test exe");
         let (_dir, root) = temp_root();
-        let lock_path = root.ac_dir.join("workspace.lock");
+        let lock_path = root.atc_dir.join("workspace.lock");
         let mut child = std::process::Command::new(exe)
             .args([
                 "state::lock::tests::lock_child_holder",
                 "--exact",
                 "--nocapture",
             ])
-            .env("AC_LOCK_CHILD_PATH", &lock_path)
+            .env("ATC_LOCK_CHILD_PATH", &lock_path)
             .spawn()
             .expect("spawn child");
         // Wait for the child to report it holds the lock.

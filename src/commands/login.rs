@@ -1,4 +1,4 @@
-//! `ac login`: browser handoff via the loopback bridge + MV3
+//! `atc login`: browser handoff via the loopback bridge + MV3
 //! extension. Opens `AtCoder`'s login page with a pairing fragment; the
 //! extension delivers `REVEL_SESSION` back to the bridge.
 
@@ -21,7 +21,7 @@ const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 /// Pairing credentials do not expire (bridge reuses port+token).
 const PAIRING_TTL_SECS: u64 = 0;
 
-/// Runs `ac login`.
+/// Runs `atc login`.
 ///
 /// # Errors
 ///
@@ -38,9 +38,9 @@ pub fn run(json: bool) -> Result<()> {
                 println!("pairing URL (open in your browser):\n{}", ui.link(url, url));
                 println!("extension files: {}", extension_dir.display());
                 println!(
-                    "if the ac extension is not loaded yet: chrome://extensions → Developer mode → Load unpacked → select the directory above"
+                    "if the atc extension is not loaded yet: chrome://extensions → Developer mode → Load unpacked → select the directory above"
                 );
-                println!("sign in on AtCoder; ac picks up the session automatically…");
+                println!("sign in on AtCoder; atc picks up the session automatically…");
             }
         },
         &|phase| {
@@ -131,7 +131,7 @@ fn login_flow_inner(
     let (state, account) = atcoder::check_session(&client)?;
     if state != crate::http::AuthState::Authenticated {
         return Err(AppError::usage(
-            "session import succeeded but /settings is not authenticated; try `ac login` again",
+            "session import succeeded but /settings is not authenticated; try `atc login` again",
         ));
     }
     // Attach the resolved handle only while this login's generation

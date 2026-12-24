@@ -71,7 +71,7 @@ pub(crate) fn classify_response(response: &Response) -> Result<()> {
     }
     if is_login_redirect(response) {
         return Err(AppError::usage(
-            "AtCoder session expired; run `ac login` again",
+            "AtCoder session expired; run `atc login` again",
         ));
     }
     Ok(())

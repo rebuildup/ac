@@ -1,4 +1,4 @@
-//! `ac test`: build each selected solution and run its sample cases.
+//! `atc test`: build each selected solution and run its sample cases.
 
 pub(crate) mod cases;
 pub(crate) mod diff;
@@ -35,7 +35,7 @@ pub(crate) struct TestReport {
 /// `(targets, skipped)` pair returned by [`select_targets`].
 type TargetSelection = (Vec<ProblemRef>, Vec<SkippedTarget>);
 
-/// A problem `ac test` did not run, with the reason.
+/// A problem `atc test` did not run, with the reason.
 #[derive(Debug)]
 pub(crate) struct SkippedTarget {
     /// The skipped problem.
@@ -44,7 +44,7 @@ pub(crate) struct SkippedTarget {
     pub reason: String,
 }
 
-/// Runs `ac test [problem] [--case N] [--timeout SECS]`.
+/// Runs `atc test [problem] [--case N] [--timeout SECS]`.
 ///
 /// # Errors
 ///
@@ -105,8 +105,8 @@ pub fn run(problem: Option<&str>, case: Option<usize>, timeout: u64, json: bool)
 /// threads. `note` receives human-readable notices (result-recording
 /// warnings); it must never write to the terminal directly because
 /// TUI workers share this core (design §8.6). Progress is persisted
-/// to `.ac/activities/` and finished reports to
-/// `.ac/results/<contest>/<task>.json` so the resident TUI can follow
+/// to `.atc/activities/` and finished reports to
+/// `.atc/results/<contest>/<task>.json` so the resident TUI can follow
 /// along.
 ///
 /// # Errors
@@ -159,7 +159,7 @@ fn run_tests_inner(
     let (targets, mut skipped) = select_targets(scope, problem, phase)?;
     if targets.is_empty() {
         return Err(AppError::usage(if select_problems(scope, None).is_err() {
-            "no joined problems; run `ac join <contest-or-task>` first".to_owned()
+            "no joined problems; run `atc join <contest-or-task>` first".to_owned()
         } else {
             untestable_summary(&skipped)
         }));
@@ -189,7 +189,7 @@ fn run_tests_inner(
     })
 }
 
-/// Resolves which joined problems `ac test` runs. An explicit
+/// Resolves which joined problems `atc test` runs. An explicit
 /// selector must match; the scope-default form skips problems that
 /// cannot be tested locally (no `src/<label>.rs` scaffold or zero `.in`
 /// inputs, e.g. AHC/statement-only tasks) instead of aborting the
@@ -224,9 +224,9 @@ fn select_targets(
     Ok((usable, skipped))
 }
 
-/// Why `problem` cannot run under `ac test`, or `None` when it can:
+/// Why `problem` cannot run under `atc test`, or `None` when it can:
 /// `src/<label>.rs` and at least one `.in` input are the minimum a
-/// local run needs. Reasons name the actual gap so bare `ac test`
+/// local run needs. Reasons name the actual gap so bare `atc test`
 /// does not misreport a missing scaffold as missing test cases.
 fn untestable_reason(problem: &ProblemRef) -> Option<String> {
     // A linked package/metadata/source/case entry is untestable —

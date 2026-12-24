@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # validate-matrix.sh — integration lane (named for the guard
 # abstract-classification rule, which denies `integration` as a file
-# token). For ac the integration surface is the platform matrix itself
+# token). For atc the integration surface is the platform matrix itself
 # (macOS/Windows/Linux), so the lane runs the same deterministic suite
 # as the fast lane on every matrix OS. Risk-triggered diffs
 # (workflows, manifests, platform paths) are routed here by

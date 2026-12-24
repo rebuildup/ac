@@ -9,7 +9,7 @@
 
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 
-/// User density preference from `.ac/config.json`.
+/// User density preference from `.atc/config.json`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Density {
     /// Pick the breakpoint from terminal size.

@@ -10,8 +10,8 @@ use crate::error::{AppError, Result};
 use crate::workspace::is_safe_component;
 
 /// `cases/<label>/problem.json`: the problem's portable official
-/// identity and constraints (design doc §5.1). Written by `ac join`,
-/// refreshed by `ac get`; never required to build or run the package.
+/// identity and constraints (design doc §5.1). Written by `atc join`,
+/// refreshed by `atc get`; never required to build or run the package.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProblemInfo {
     /// Official `AtCoder` contest id.
@@ -100,7 +100,7 @@ impl ProblemRef {
     }
 
     /// Canonical identity key `contest/task`: collision-free across
-    /// contests and the key `.ac/results/`, activities, and caches
+    /// contests and the key `.atc/results/`, activities, and caches
     /// use for this problem (design doc §5.4).
     #[must_use]
     pub fn key(&self) -> String {
@@ -142,7 +142,7 @@ impl ProblemRef {
         self.package.join("cases").join(&self.label)
     }
 
-    /// Verifies the problem's on-disk boundary before ac *uses* it:
+    /// Verifies the problem's on-disk boundary before atc *uses* it:
     /// no symlink/junction may sit on the package, manifest, `cases/`
     /// tree, `problem.json`, any case file, `src/` tree, or
     /// `src/<label>.rs`. Commands that submit or execute the

@@ -13,10 +13,10 @@ use crate::workspace::{ContestProject, ProblemInfo, canonical_problem_url};
 
 fn temp_root() -> (tempfile::TempDir, WorkspaceRoot) {
     let dir = tempfile::tempdir().expect("tempdir");
-    let ac_dir = dir.path().join(".ac");
-    fs::create_dir_all(&ac_dir).expect("mkdir .ac");
+    let atc_dir = dir.path().join(".atc");
+    fs::create_dir_all(&atc_dir).expect("mkdir .atc");
     let root = dir.path().to_path_buf();
-    (dir, WorkspaceRoot { root, ac_dir })
+    (dir, WorkspaceRoot { root, atc_dir })
 }
 
 fn statement(contest: &str, task: &str) -> ProblemStatement {
@@ -110,20 +110,20 @@ fn legacy_root() -> (
 ) {
     let dir = tempfile::tempdir().expect("tempdir");
     let root_path = dir.path().to_path_buf();
-    fs::create_dir_all(root_path.join(".ac")).expect("mkdir .ac");
-    fs::write(root_path.join(".ac/state.json"), "{\"sentinel\":1}").expect("state.json");
+    fs::create_dir_all(root_path.join(".atc")).expect("mkdir .atc");
+    fs::write(root_path.join(".atc/state.json"), "{\"sentinel\":1}").expect("state.json");
     fs::write(root_path.join("Cargo.toml"), "[package]\nname=\"legacy\"\n").expect("manifest");
     fs::create_dir_all(root_path.join("src/bin")).expect("mkdir src/bin");
     fs::write(root_path.join("src/bin/a.rs"), "fn main() {}\n").expect("bin");
     fs::create_dir_all(root_path.join("cases/a")).expect("mkdir cases");
     fs::write(root_path.join("cases/a/in.txt"), "old case\n").expect("old case");
-    let state = fs::read(root_path.join(".ac/state.json")).expect("read state");
+    let state = fs::read(root_path.join(".atc/state.json")).expect("read state");
     let manifest = fs::read(root_path.join("Cargo.toml")).expect("read manifest");
     let bin = fs::read(root_path.join("src/bin/a.rs")).expect("read bin");
     let case = fs::read(root_path.join("cases/a/in.txt")).expect("read case");
     let project = WorkspaceRoot {
         root: root_path,
-        ac_dir: dir.path().join(".ac"),
+        atc_dir: dir.path().join(".atc"),
     };
     (dir, project, state, manifest, bin, case)
 }
@@ -139,7 +139,7 @@ fn legacy_flat_layout_is_refused_and_left_byte_identical() {
 
     // Nothing was created, moved, or rewritten.
     assert_eq!(
-        fs::read(root_path.join(".ac/state.json")).expect("state"),
+        fs::read(root_path.join(".atc/state.json")).expect("state"),
         state_before
     );
     assert_eq!(
@@ -155,20 +155,20 @@ fn legacy_flat_layout_is_refused_and_left_byte_identical() {
         case_before
     );
     assert!(!root_path.join("abc351").exists());
-    assert!(!root_path.join(".ac/workspace.lock").exists());
+    assert!(!root_path.join(".atc/workspace.lock").exists());
 }
 
 #[test]
 fn join_target_refuses_legacy_root_before_any_side_effect() {
     let (_dir, project, state_before, manifest_before, bin_before, case_before) = legacy_root();
     let root_path = project.root.clone();
-    // Snapshot `.ac/` contents: the shared entry must not even create
+    // Snapshot `.atc/` contents: the shared entry must not even create
     // the activity directory or default config before refusing.
-    let mut ac_entries_before: Vec<_> = fs::read_dir(&project.ac_dir)
-        .expect("read .ac")
+    let mut atc_entries_before: Vec<_> = fs::read_dir(&project.atc_dir)
+        .expect("read .atc")
         .map(|e| e.expect("entry").file_name())
         .collect();
-    ac_entries_before.sort();
+    atc_entries_before.sort();
 
     // The guard precedes target parsing, Client construction, and
     // every atcoder call — the error is the legacy refusal itself,
@@ -178,16 +178,16 @@ fn join_target_refuses_legacy_root_before_any_side_effect() {
         .expect_err("legacy layout must be refused at the entry");
     assert!(err.to_string().contains("retired flat layout"), "{err}");
 
-    let mut ac_entries_after: Vec<_> = fs::read_dir(&project.ac_dir)
-        .expect("read .ac")
+    let mut atc_entries_after: Vec<_> = fs::read_dir(&project.atc_dir)
+        .expect("read .atc")
         .map(|e| e.expect("entry").file_name())
         .collect();
-    ac_entries_after.sort();
-    assert_eq!(ac_entries_before, ac_entries_after);
-    assert!(!project.ac_dir.join("activities").exists());
-    assert!(!project.ac_dir.join("config.json").exists());
+    atc_entries_after.sort();
+    assert_eq!(atc_entries_before, atc_entries_after);
+    assert!(!project.atc_dir.join("activities").exists());
+    assert!(!project.atc_dir.join("config.json").exists());
     assert_eq!(
-        fs::read(root_path.join(".ac/state.json")).expect("state"),
+        fs::read(root_path.join(".atc/state.json")).expect("state"),
         state_before
     );
     assert_eq!(
@@ -271,11 +271,11 @@ fn rejoin_same_label_and_task_is_allowed() {
 #[test]
 fn join_refuses_symlinked_contest_dir() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let ac_dir = dir.path().join(".ac");
-    fs::create_dir_all(&ac_dir).expect("mkdir .ac");
+    let atc_dir = dir.path().join(".atc");
+    fs::create_dir_all(&atc_dir).expect("mkdir .atc");
     let project = WorkspaceRoot {
         root: dir.path().to_path_buf(),
-        ac_dir,
+        atc_dir,
     };
     let outside = dir.path().join("outside");
     fs::create_dir_all(&outside).expect("mkdir outside");
@@ -299,7 +299,7 @@ fn join_refuses_symlinked_cases_dir() {
     let (_dir, project) = temp_root();
     let contest_dir = package_dir(&project.root, "abc351");
     // The package must already be a recognizable contest package —
-    // a stray non-ac directory would make the contest dir itself
+    // a stray non-atc directory would make the contest dir itself
     // foreign (covered by `ensure_adoptable`).
     write_problem(&contest_dir.join("cases/z"), "abc351", "abc351_z");
     fs::create_dir_all(contest_dir.join("cases")).expect("mkdir cases");
@@ -368,8 +368,8 @@ fn join_refuses_nonempty_unrecognized_case_slot() {
 #[test]
 fn standalone_root_rejects_foreign_contest_join() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let ac_dir = dir.path().join(".ac");
-    fs::create_dir_all(&ac_dir).expect("mkdir .ac");
+    let atc_dir = dir.path().join(".atc");
+    fs::create_dir_all(&atc_dir).expect("mkdir .atc");
     // Standalone contest package at the root itself.
     fs::write(
         dir.path().join("Cargo.toml"),
@@ -379,7 +379,7 @@ fn standalone_root_rejects_foreign_contest_join() {
     write_problem(&dir.path().join("cases/a"), "abc351", "abc351_a");
     let project = WorkspaceRoot {
         root: dir.path().to_path_buf(),
-        ac_dir,
+        atc_dir,
     };
 
     let err = commit_joins(&project, pending_problem("abc352", "abc352_a", "a"))

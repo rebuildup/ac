@@ -2,9 +2,9 @@
 //!
 //! Every job calls the same `commands::*` cores as the CLI on a named
 //! `std::thread`; `set_op_source("tui")` marks the resulting
-//! `.ac/activities/<pid>-<seq>.json` records so the dashboard can
+//! `.atc/activities/<pid>-<seq>.json` records so the dashboard can
 //! distinguish TUI-spawned work. Progress/results flow back through
-//! the shared `.ac/` files — no duplicated business logic, no
+//! the shared `.atc/` files — no duplicated business logic, no
 //! channels for job state. Completion toasts arrive via `UiMsg`.
 
 use std::sync::mpsc::Sender;
@@ -25,53 +25,53 @@ pub enum UiMsg {
         /// Message text.
         text: String,
     },
-    /// `ac doctor` rows for the diagnostics modal.
+    /// `atc doctor` rows for the diagnostics modal.
     DoctorDone(Vec<commands::doctor::Check>),
 }
 
 /// A unit of work the UI thread hands to a worker.
 #[derive(Clone, Debug)]
 pub enum Job {
-    /// `ac test [problem]` (None = all joined). `problem` is a
+    /// `atc test [problem]` (None = all joined). `problem` is a
     /// selector string — the official task id is used for
     /// dashboard-spawned jobs since it is unique workspace-wide.
     Test {
         /// Problem selector.
         problem: Option<String>,
     },
-    /// `ac submit <problem>` (language from config when `None`).
+    /// `atc submit <problem>` (language from config when `None`).
     Submit {
         /// Problem selector.
         problem: String,
         /// Language override.
         language: Option<String>,
     },
-    /// `ac join <target>`.
+    /// `atc join <target>`.
     Join {
         /// Contest id or problem reference.
         target: String,
     },
-    /// `ac get [problem]` (refresh cases).
+    /// `atc get [problem]` (refresh cases).
     Get {
         /// Problem selector.
         problem: Option<String>,
     },
-    /// `ac login` (bridge pairing + Turnstile).
+    /// `atc login` (bridge pairing + Turnstile).
     Login,
-    /// `ac logout`.
+    /// `atc logout`.
     Logout,
-    /// `ac doctor` diagnostics.
+    /// `atc doctor` diagnostics.
     Doctor,
-    /// Refresh `.ac/cache/contests.json` from atcoder.jp (silent).
+    /// Refresh `.atc/cache/contests.json` from atcoder.jp (silent).
     FetchContests,
-    /// Refresh `.ac/cache/diffs.json` from kenkoooo (silent).
+    /// Refresh `.atc/cache/diffs.json` from kenkoooo (silent).
     FetchDiffs,
-    /// Refresh `.ac/cache/history_<handle>.json` (silent).
+    /// Refresh `.atc/cache/history_<handle>.json` (silent).
     FetchHistory {
         /// `AtCoder` handle to fetch.
         handle: String,
     },
-    /// Refresh `.ac/cache/submissions_<handle>.json` (silent).
+    /// Refresh `.atc/cache/submissions_<handle>.json` (silent).
     FetchSubmissions {
         /// `AtCoder` handle to fetch.
         handle: String,
@@ -121,11 +121,11 @@ impl Job {
 
 /// Spawns `job` on a named worker thread. Completion/failure is
 /// reported through `tx` as a toast; job progress lands in
-/// `.ac/activities/` via the shared command cores.
+/// `.atc/activities/` via the shared command cores.
 pub fn spawn(project: WorkspaceRoot, job: Job, tx: Sender<UiMsg>) {
     let label = job.label();
     thread::Builder::new()
-        .name(format!("ac-tui-{label}"))
+        .name(format!("atc-tui-{label}"))
         .spawn(move || {
             crate::activity::set_op_source("tui");
             let silent = job.silent();
@@ -166,7 +166,7 @@ fn send(tx: &Sender<UiMsg>, msg: UiMsg) {
 }
 
 /// Routes a command-core notice to the UI: route explanations and
-/// the `#ac-turnstile=` wake URL also land in the activity notice,
+/// the `#atc-turnstile=` wake URL also land in the activity notice,
 /// which clears on finish — surface pairing URLs and warnings as
 /// toasts so the TUI user actually sees them.
 fn forward_note(tx: &Sender<UiMsg>, note: &str) {
@@ -188,7 +188,7 @@ fn forward_note(tx: &Sender<UiMsg>, note: &str) {
 /// Executes one job through the shared command core. Jobs always
 /// resolve against the whole workspace (collection scope): the
 /// dashboard shows every joined problem regardless of the directory
-/// `ac` was launched from.
+/// `atc` was launched from.
 fn run_job(project: &WorkspaceRoot, job: &Job, tx: &Sender<UiMsg>) -> crate::error::Result<()> {
     let noop = &|_: &str| {};
     let scope = crate::workspace::Scope {
@@ -275,7 +275,7 @@ fn run_job(project: &WorkspaceRoot, job: &Job, tx: &Sender<UiMsg>) -> crate::err
 
 /// Fills in `session.json`'s `handle` when a session credential
 /// exists but the account name was never recorded (e.g. `/settings`
-/// parse miss during `ac login`). The dashboard re-reads the file
+/// parse miss during `atc login`). The dashboard re-reads the file
 /// every tick, so persisting is enough — no message needed.
 fn resolve_handle(project: &WorkspaceRoot) {
     let Some(info) = crate::state::load_session_info(project) else {
@@ -292,7 +292,7 @@ fn resolve_handle(project: &WorkspaceRoot) {
     // error) — means the credential is dead: drop it so the UI stops
     // claiming "signed in". Both the handle write and the delete are
     // generation-conditional under the credentials lock: a session
-    // imported by a concurrent `ac login`, a logout, or a cookie
+    // imported by a concurrent `atc login`, a logout, or a cookie
     // rotation mid-request can never be clobbered. The generation —
     // not the cookie — is the staleness key because AtCoder rotates
     // `REVEL_SESSION` within one login.

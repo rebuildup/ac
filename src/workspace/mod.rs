@@ -1,7 +1,7 @@
-//! Workspace layout: ac root discovery, contest packages, and
+//! Workspace layout: atc root discovery, contest packages, and
 //! problem entries (design doc §5).
 //!
-//! An ac root is either a user-owned **collection** directory or a
+//! An atc root is either a user-owned **collection** directory or a
 //! standalone **contest project**. Contest projects are independent
 //! Rust packages (`<root>/<contest>/Cargo.toml` + explicit `[[bin]]`
 //! targets); each problem is identified by `<contest>/cases/<label>/`
@@ -28,11 +28,11 @@ pub(crate) use order::compare_case_inputs;
 pub use problem::{ProblemInfo, ProblemRef, canonical_problem_url};
 pub use scope::{Scope, ScopeKind, find_root, require_root, scope_here};
 
-/// `.ac/.gitignore` content: runtime state that must never be
+/// `.atc/.gitignore` content: runtime state that must never be
 /// tracked. Written by [`init_project`] and re-applied by runtime
 /// code when missing so roots created before an entry was added
 /// still keep new runtime files untracked (#768).
-pub(crate) const ACI_GITIGNORE: &str =
+pub(crate) const ATC_GITIGNORE: &str =
     "credentials/\nbridge.json\nactivities/\nresults/\ncache/\nworkspace.lock\nsubmit/\n";
 
 /// Contest-package `.gitignore` content: only Cargo build output.
@@ -44,7 +44,7 @@ const MAX_LABEL_LEN: usize = 32;
 /// Result of [`init_project`].
 #[derive(Debug)]
 pub struct InitOutcome {
-    /// Ac root that was initialized.
+    /// Atc root that was initialized.
     pub root: PathBuf,
     /// `true` when files were created; `false` when already present
     /// and left untouched.
@@ -65,7 +65,7 @@ pub fn is_safe_component(value: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
-/// `true` when `path` is a symlink (or junction on Windows). ac
+/// `true` when `path` is a symlink (or junction on Windows). atc
 /// never writes through symlinked workspace entries: a link could
 /// point outside the collection/contest boundary. Re-exported from
 /// [`boundary`], the single implementation.
@@ -125,7 +125,7 @@ impl ContestProject {
 /// layout here keeps old packages visible to the index so
 /// [`list_problems`] can refuse them with migration guidance instead
 /// of silently hiding them. A bare `Cargo.toml` (e.g. a fresh
-/// `ac init` root that also happens to be a Rust project) does not
+/// `atc init` root that also happens to be a Rust project) does not
 /// qualify.
 #[must_use]
 pub fn is_contest_package(dir: &Path) -> bool {
@@ -229,7 +229,7 @@ fn contest_dirs(dir: &Path) -> impl Iterator<Item = PathBuf> {
 ///
 /// I/O or JSON failures, unsafe directory names, and metadata that
 /// fails [`ProblemInfo::validate`] — callers scanning a workspace
-/// skip such entries (derived state; `ac join`/`ac get` repair them),
+/// skip such entries (derived state; `atc join`/`atc get` repair them),
 /// while scope resolution surfaces the error instead of silently
 /// escalating to the parent contest.
 pub fn read_problem(dir: &Path) -> Result<ProblemRef> {
@@ -271,12 +271,12 @@ pub fn read_problem(dir: &Path) -> Result<ProblemRef> {
 /// A contest package is single-contest and single-identity: every
 /// valid problem must claim the *same* official contest, and no two
 /// directories may claim the same `(contest, task)`. Either violation
-/// is a collision error — ac never guesses which identity a corrupt
+/// is a collision error — atc never guesses which identity a corrupt
 /// package "really" has, drops foreign entries silently, or rewrites
 /// metadata to force coherence.
 ///
 /// Top-level `<label>/` problem directories left by the replaced
-/// v2.0.0 layout are refused outright with migration guidance — ac
+/// v2.0.0 layout are refused outright with migration guidance — atc
 /// never mixes the two layouts inside one package.
 ///
 /// # Errors
@@ -405,12 +405,12 @@ pub fn normalize_label(raw: &str) -> Result<String> {
     Ok(out)
 }
 
-/// `ac init [dir]`: creates `.ac/` auxiliary state at `dir`. No
+/// `atc init [dir]`: creates `.atc/` auxiliary state at `dir`. No
 /// `Cargo.toml`, `src/`, or `cases/` is generated — contest packages
-/// are created by `ac join` (design doc §5.5).
+/// are created by `atc join` (design doc §5.5).
 ///
-/// Fails when an ancestor of `dir` already owns `.ac/` (the directory
-/// is inside an existing ac workspace). Initializing the same
+/// Fails when an ancestor of `dir` already owns `.atc/` (the directory
+/// is inside an existing atc workspace). Initializing the same
 /// directory twice is idempotent.
 ///
 /// # Errors
@@ -418,31 +418,31 @@ pub fn normalize_label(raw: &str) -> Result<String> {
 /// Existing ancestor workspace, or I/O failures.
 pub fn init_project(dir: &Path) -> Result<InitOutcome> {
     let root = dir.to_path_buf();
-    if root.join(crate::state::AC_DIR_NAME).exists() {
+    if root.join(crate::state::ATC_DIR_NAME).exists() {
         return Ok(InitOutcome {
             root,
             created: false,
         });
     }
     for ancestor in root.ancestors().skip(1) {
-        if ancestor.join(crate::state::AC_DIR_NAME).is_dir() {
+        if ancestor.join(crate::state::ATC_DIR_NAME).is_dir() {
             return Err(AppError::usage(format!(
-                "{} is inside an existing ac workspace at {}; run `ac init` at the collection root instead",
+                "{} is inside an existing atc workspace at {}; run `atc init` at the collection root instead",
                 root.display(),
                 ancestor.display()
             )));
         }
     }
     fs::create_dir_all(&root).map_err(|e| io(&root, e))?;
-    let ac_dir = root.join(crate::state::AC_DIR_NAME);
-    // `.ac` (or an ancestor component below `root`) must not be a
-    // link — `ac init` would otherwise write runtime state outside
+    let atc_dir = root.join(crate::state::ATC_DIR_NAME);
+    // `.atc` (or an ancestor component below `root`) must not be a
+    // link — `atc init` would otherwise write runtime state outside
     // the directory the user pointed at.
-    let gitignore = ac_dir.join(".gitignore");
+    let gitignore = atc_dir.join(".gitignore");
     boundary::reject_symlinked_components(&root, &gitignore)?;
-    fs::create_dir_all(&ac_dir).map_err(|e| io(&ac_dir, e))?;
+    fs::create_dir_all(&atc_dir).map_err(|e| io(&atc_dir, e))?;
     if !gitignore.exists() {
-        fs::write(&gitignore, ACI_GITIGNORE).map_err(|e| io(&gitignore, e))?;
+        fs::write(&gitignore, ATC_GITIGNORE).map_err(|e| io(&gitignore, e))?;
     }
     Ok(InitOutcome {
         root,

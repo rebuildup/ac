@@ -33,7 +33,7 @@ fn join_refuses_previous_layout_package() {
 #[test]
 fn previous_layout_package_moved_outside_root_stops_blocking_join() {
     // README evacuation contract: the backup must live *outside*
-    // the ac root. Renaming the package inside the collection keeps
+    // the atc root. Renaming the package inside the collection keeps
     // the old layout detected and join refused; moving the same
     // directory out makes it a plain backup join cannot see.
     let (dir, project) = temp_root();
@@ -66,8 +66,8 @@ fn join_target_refuses_previous_layout_before_side_effects() {
     let err = crate::commands::join::join_target(&project, "abc351_b", &|_| {}, &|_| {})
         .expect_err("entry must refuse previous layout");
     assert!(err.to_string().contains("replaced v2.0.0 layout"), "{err}");
-    assert!(!project.ac_dir.join("activities").exists());
-    assert!(!project.ac_dir.join("config.json").exists());
+    assert!(!project.atc_dir.join("activities").exists());
+    assert!(!project.atc_dir.join("config.json").exists());
     assert!(contest_dir.join("a/main.rs").is_file());
 }
 
@@ -155,7 +155,7 @@ fn join_refuses_unverified_source_without_recognized_problem() {
 fn join_adopts_empty_slots_and_manual_migration() {
     let (_dir, project) = temp_root();
     let contest_dir = recognized_package(&project);
-    // An empty `cases/<label>/` is an unused slot ac may fill.
+    // An empty `cases/<label>/` is an unused slot atc may fill.
     fs::create_dir_all(contest_dir.join("cases/a")).expect("mkdir a");
     commit_joins(&project, pending_problem("abc351", "abc351_a", "a")).expect("empty slot adopts");
     assert!(contest_dir.join("cases/a/problem.json").is_file());

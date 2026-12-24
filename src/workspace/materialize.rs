@@ -1,5 +1,5 @@
 //! Problem materialization: `cases/<label>/` + `src/<label>.rs`
-//! written by `ac join` (never clobbers) and refreshed by `ac get`.
+//! written by `atc join` (never clobbers) and refreshed by `atc get`.
 //!
 //! A problem's case directory `cases/<label>/` holds the sample and
 //! user `.in`/`.out` files plus `problem.json` (official identity and
@@ -32,7 +32,7 @@ pub struct Materialized {
 /// Writes `cases/<label>/` and `src/<label>.rs` for one problem:
 /// `cases/` samples, `problem.json`, and (unless `scaffold` is false)
 /// the solution template. Existing files are kept (reported in
-/// [`Materialized::kept`]); use [`refresh_problem`] via `ac get` to
+/// [`Materialized::kept`]); use [`refresh_problem`] via `atc get` to
 /// overwrite statement-derived files.
 ///
 /// # Errors
@@ -70,7 +70,7 @@ pub fn materialize_problem(
     }
     // Join never prunes: `sample_<n>` files beyond the current
     // statement may be user cases or leftovers the user wants;
-    // `ac get` ([`refresh_problem`]) owns surplus removal.
+    // `atc get` ([`refresh_problem`]) owns surplus removal.
 
     let info = ProblemInfo {
         contest: statement.contest.clone(),
@@ -107,7 +107,7 @@ pub fn materialize_problem(
 }
 
 /// Overwrites `cases/<label>/` samples and `problem.json` with fresh
-/// statement data (`ac get`). `src/<label>.rs` and user-added case
+/// statement data (`atc get`). `src/<label>.rs` and user-added case
 /// files are never touched; surplus `sample_N.*` beyond the new
 /// sample count are removed. Returns the list of changed paths
 /// relative to the contest directory.
@@ -166,7 +166,7 @@ pub fn refresh_problem(
 
 /// Deletes `sample_<n>.{in,out}` files numbered beyond `keep` so a
 /// statement that shrank its sample set cannot leave phantom cases
-/// for `ac test` to run. Files with any other name — including
+/// for `atc test` to run. Files with any other name — including
 /// user-added cases — are untouched.
 fn remove_stale_samples(case_dir: &Path, keep: usize) -> Result<()> {
     let Ok(entries) = fs::read_dir(case_dir) else {
@@ -197,7 +197,7 @@ fn remove_stale_samples(case_dir: &Path, keep: usize) -> Result<()> {
     Ok(())
 }
 
-/// Writes via sibling tmp + rename so a concurrent `ac test` or
+/// Writes via sibling tmp + rename so a concurrent `atc test` or
 /// detail view never reads a torn file mid-refresh.
 fn write_or_keep(base: &Path, path: &Path, bytes: &[u8], out: &mut Materialized) -> Result<()> {
     if path.exists() {

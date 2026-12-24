@@ -1,4 +1,4 @@
-//! `ac get`: re-fetch statement and samples for joined problems.
+//! `atc get`: re-fetch statement and samples for joined problems.
 
 use serde_json::json;
 
@@ -21,7 +21,7 @@ pub(crate) struct Refreshed {
     pub changed: usize,
 }
 
-/// Runs `ac get [problem]`.
+/// Runs `atc get [problem]`.
 ///
 /// # Errors
 ///
@@ -71,7 +71,7 @@ pub(crate) fn refresh_targets(
     phase: &(dyn Fn(&str) + Sync),
 ) -> Result<Vec<Refreshed>> {
     let targets = select_problems(scope, problem)?;
-    // Activity key: single target only, same convention as `ac test`.
+    // Activity key: single target only, same convention as `atc test`.
     let problem_key = (targets.len() == 1).then(|| targets[0].key());
     let writer = crate::activity::ActivityWriter::begin(root, "get", problem_key.as_deref());
     let result = refresh_targets_inner(root, &targets, &|text| {
@@ -93,7 +93,7 @@ fn refresh_targets_inner(
 ) -> Result<Vec<Refreshed>> {
     if targets.is_empty() {
         return Err(AppError::usage(
-            "no joined problems; run `ac join <contest-or-task>` first",
+            "no joined problems; run `atc join <contest-or-task>` first",
         ));
     }
     let client = Client::new(root.clone());
