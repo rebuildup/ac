@@ -151,7 +151,7 @@ fn test_and_submit_results_persist_per_contest_task() {
         problem: a.clone(),
         submission_id: "42".to_owned(),
         language: "rust".to_owned(),
-        route: "ac CLI direct POST".to_owned(),
+        route: "atc CLI direct POST".to_owned(),
         verdict: "AC".to_owned(),
         exec_ms: Some(15),
         url: "https://atcoder.jp/contests/abc350/submissions/42".to_owned(),

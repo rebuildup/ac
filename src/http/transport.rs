@@ -149,7 +149,7 @@ impl Client {
     /// compare-and-write runs under the credentials lock only while
     /// the stored file still belongs to this client's login
     /// generation *and* still holds the cookie that was sent: a
-    /// client loaded before `ac logout`/`ac login`, or a delayed
+    /// client loaded before `atc logout`/`atc login`, or a delayed
     /// response carrying an older cookie inside the same generation,
     /// can never resurrect, overwrite, or roll back newer state.
     /// Anonymous first-contact cookies never clobber storage.

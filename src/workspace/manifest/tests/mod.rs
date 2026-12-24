@@ -46,7 +46,7 @@ fn parse_bins_handles_comments_and_quoting() {
         }]
     );
     // A `[bin]` *table* (not `[[bin]]`) is not a bin array — cargo
-    // would reject the manifest shape, and ac must not silently
+    // would reject the manifest shape, and atc must not silently
     // read bins out of it either: malformed is an error.
     let doc = parse_manifest("[bin]\nname = \"weird\"\n").expect("toml");
     assert!(bin_entries(&doc).is_err());
@@ -199,7 +199,7 @@ fn resolve_bin_fails_closed_without_target() {
     ensure_package(dir.path(), "abc350").expect("package");
     let err = resolve_bin(dir.path(), "a").expect_err("no target");
     assert!(err.to_string().contains("no [[bin]] target"));
-    assert!(err.to_string().contains("ac join"));
+    assert!(err.to_string().contains("atc join"));
 }
 
 #[test]
@@ -209,7 +209,7 @@ fn adoptable_accepts_empty_skeleton_and_package() {
     fs::create_dir_all(&empty).expect("mkdir");
     ensure_adoptable(&empty).expect("empty dir");
 
-    // ac skeleton: manifest with [workspace], no problems yet.
+    // atc skeleton: manifest with [workspace], no problems yet.
     let skeleton = dir.path().join("abc350");
     ensure_package(&skeleton, "abc350").expect("package");
     ensure_adoptable(&skeleton).expect("skeleton");

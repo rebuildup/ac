@@ -1,4 +1,4 @@
-//! `ac logout`: discard the stored `AtCoder` session.
+//! `atc logout`: discard the stored `AtCoder` session.
 
 use serde_json::json;
 
@@ -6,7 +6,7 @@ use crate::commands::emit;
 use crate::error::Result;
 use crate::http::Client;
 
-/// Runs `ac logout`.
+/// Runs `atc logout`.
 ///
 /// # Errors
 ///

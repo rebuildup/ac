@@ -33,7 +33,7 @@ pub(super) fn resolve(
     }
     if contests.iter().all(|(_, p)| p.is_empty()) {
         return Err(AppError::usage(
-            "no joined problems; run `ac join <contest-or-task>` first",
+            "no joined problems; run `atc join <contest-or-task>` first",
         ));
     }
 

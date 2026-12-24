@@ -97,7 +97,7 @@ pub(super) fn classify_bin_path(path: &str, want: &[String]) -> BinPathClass {
     }
 }
 
-/// Parses manifest text as TOML. Invalid TOML is an error — ac
+/// Parses manifest text as TOML. Invalid TOML is an error — atc
 /// never edits a manifest it cannot fully understand.
 pub(super) fn parse_manifest(text: &str) -> Result<DocumentMut> {
     text.parse::<DocumentMut>()
@@ -161,7 +161,7 @@ fn malformed_bin(table: &Table) -> AppError {
 /// `src/main.rs` when `name` equals the package name verbatim
 /// (dashes are *not* folded to underscores). Cargo requires exactly
 /// one existing candidate — zero means the manifest cannot build
-/// and several is ambiguous — and ac fails closed on both rather
+/// and several is ambiguous — and atc fails closed on both rather
 /// than guessing which file a target compiles. Inferred paths can
 /// never spell `src/<label>.rs` (`main`/`lib` labels are reserved
 /// and `src/bin/…` has the wrong shape), so a name-only bin can
@@ -261,7 +261,7 @@ pub(super) fn check_bin_name(name: &str) -> Result<()> {
 /// Effective `[[bin]]` target names must be pairwise distinct under
 /// ASCII case-fold across the whole manifest: Cargo rejects
 /// duplicate target names outright, and artifact file names collide
-/// on case-insensitive filesystems. `planned` carries names ac is
+/// on case-insensitive filesystems. `planned` carries names atc is
 /// about to register that are not yet present in `bins`; names
 /// already in `bins` — including user-renamed adopted targets — are
 /// checked as-is, so a collision the per-label checks cannot see
@@ -290,7 +290,7 @@ pub(super) fn check_unique_target_names(bins: &[BinTarget], planned: &[&str]) ->
 /// # Errors
 ///
 /// Missing/unreadable/invalid manifest, no matching target
-/// (re-run `ac join` to register), ambiguous duplicate targets, or
+/// (re-run `atc join` to register), ambiguous duplicate targets, or
 /// a duplicate effective target name.
 pub fn resolve_bin(dir: &Path, label: &str) -> Result<String> {
     let manifest = dir.join("Cargo.toml");
@@ -333,7 +333,7 @@ pub fn resolve_bin(dir: &Path, label: &str) -> Result<String> {
             Ok(name.clone())
         }
         [] => Err(AppError::usage(format!(
-            "no [[bin]] target for `src/{label}.rs` in {}; run `ac join` for this problem to register it",
+            "no [[bin]] target for `src/{label}.rs` in {}; run `atc join` for this problem to register it",
             manifest.display()
         ))),
         _ => Err(AppError::usage(format!(

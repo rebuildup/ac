@@ -1,17 +1,17 @@
 //! Write-boundary enforcement for the workspace (design doc §5.6).
 //!
-//! ac never writes or deletes through a symlink/junction: a linked
+//! atc never writes or deletes through a symlink/junction: a linked
 //! contest directory, problem directory, `cases/` folder, or `.ac/`
-//! runtime entry could redirect the write outside the ac root. The
+//! runtime entry could redirect the write outside the atc root. The
 //! policy is *reject*, not *resolve* — [`reject_symlinked_components`]
 //! fails loudly on the first linked component instead of canonicalizing
 //! and comparing targets.
 //!
-//! Verification limits, stated honestly: the check runs when ac
+//! Verification limits, stated honestly: the check runs when atc
 //! derives each write/delete path, so a *pre-existing* planted link is
 //! always refused. It cannot close the check-then-write (TOCTOU)
 //! window against a same-user process that swaps a real directory for
-//! a link between the check and the write; ac is a single-user local
+//! a link between the check and the write; atc is a single-user local
 //! tool and does not defend against a hostile concurrent process.
 //! `std::fs::rename`-based [`crate::state::atomic_write`] never writes
 //! *through* a linked file either — it replaces the directory entry —
@@ -69,11 +69,11 @@ pub(crate) fn reject_linked_components(base: &Path, path: &Path) -> Result<()> {
 /// Rejects `path` when `base` itself or any existing component of
 /// `path` below `base` is a symlink/junction.
 ///
-/// `base` is the boundary anchor — the ac root for `.ac/` runtime
+/// `base` is the boundary anchor — the atc root for `.ac/` runtime
 /// state ([`crate::state::WorkspaceRoot::check_state_path`]) or the
 /// contest package directory for problem materialization. Components
 /// above `base` are the user's own environment and are not inspected
-/// (e.g. `/tmp` being a link on macOS is none of ac's business).
+/// (e.g. `/tmp` being a link on macOS is none of atc's business).
 /// Non-existent components pass: they cannot be links yet, and the
 /// subsequent `create_dir_all` makes real directories.
 ///

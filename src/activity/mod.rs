@@ -1,6 +1,6 @@
 //! Live-sync persistence under `.ac/` for the resident TUI panel.
 //!
-//! Two file families let a separate-pane `ac` TUI (or any watcher)
+//! Two file families let a separate-pane `atc` TUI (or any watcher)
 //! follow CLI/TUI progress without a daemon:
 //!
 //! - `activities/<pid>-<seq>.json` — one record per running job.
@@ -9,8 +9,8 @@
 //!   `kind`/`problem` (`contest/task`)/`phase`/timestamps/`pid`/
 //!   `source`/`route`/`notice`/`error`, are atomically rewritten on
 //!   every phase change plus a heartbeat, and stale files are swept.
-//! - `results/<contest>/<task>.json` — the latest `ac test` report
-//!   and recent `ac submit` history per problem, written by the
+//! - `results/<contest>/<task>.json` — the latest `atc test` report
+//!   and recent `atc submit` history per problem, written by the
 //!   shared command cores so CLI and TUI see identical data.
 //!
 //! `source`/`route` are injected through thread-locals: TUI worker

@@ -1,4 +1,4 @@
-//! `ac init`: scaffold the single-package workspace.
+//! `atc init`: scaffold the single-package workspace.
 
 use std::path::PathBuf;
 
@@ -8,7 +8,7 @@ use crate::commands::emit;
 use crate::error::Result;
 use crate::workspace::init_project;
 
-/// Runs `ac init [dir]`.
+/// Runs `atc init [dir]`.
 ///
 /// # Errors
 ///
@@ -30,10 +30,13 @@ pub fn run(dir: Option<PathBuf>, json: bool) -> Result<()> {
     });
     emit(json, &value, || {
         if outcome.created {
-            println!("initialized ac workspace at {}", outcome.root.display());
-            println!("next: ac doctor && ac login");
+            println!("initialized atc workspace at {}", outcome.root.display());
+            println!("next: atc doctor && atc login");
         } else {
-            println!("ac workspace already present at {}", outcome.root.display());
+            println!(
+                "atc workspace already present at {}",
+                outcome.root.display()
+            );
         }
     });
     Ok(())

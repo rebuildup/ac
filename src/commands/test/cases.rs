@@ -1,4 +1,4 @@
-//! Sample-case collection for `ac test`: locating `.in`/`.out` pairs,
+//! Sample-case collection for `atc test`: locating `.in`/`.out` pairs,
 //! natural ordering, and per-problem skip accounting. Split from
 //! `engine.rs` to keep each file focused and under the line gate.
 //!
@@ -50,7 +50,7 @@ fn collect_cases(problem: &ProblemRef, only: Option<usize>) -> Result<Vec<(PathB
     let dir = problem.cases_dir();
     if !dir.is_dir() {
         return Err(AppError::usage(format!(
-            "no cases for `{}`; run `ac join` first",
+            "no cases for `{}`; run `atc join` first",
             problem.display()
         )));
     }

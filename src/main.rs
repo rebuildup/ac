@@ -27,7 +27,7 @@ fn main() {
     let cli = Cli::parse();
     let json = cli.json;
     let Some(command) = cli.command else {
-        // Bare `ac`: the minimal TUI on a TTY, help otherwise.
+        // Bare `atc`: the minimal TUI on a TTY, help otherwise.
         if tui::launchable(json) {
             exit_on(tui::run());
             return;

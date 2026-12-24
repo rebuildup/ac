@@ -31,11 +31,11 @@ pub(crate) fn mtime_ms(mtime: SystemTime) -> u64 {
 const ACTIVITY_SWEEP_MS: u64 = 10_000;
 
 /// Stat-only signature of the joined-problem set: every immediate
-/// subdirectory of the ac root (except `.ac/` and `target/`) mapped
+/// subdirectory of the atc root (except `.ac/` and `target/`) mapped
 /// to its mtime, plus every discovered `problem.json` mapped to its
 /// mtime. Directory mtimes catch problem/contest package
 /// add/remove/rename; `problem.json` mtimes catch content refreshes
-/// (`ac get`) and in-place edits. Equal signatures imply
+/// (`atc get`) and in-place edits. Equal signatures imply
 /// [`list_all_problems`] would return the same set, so callers can
 /// skip re-parsing every problem file on each tick.
 pub(super) fn workspace_signature(project: &WorkspaceRoot) -> BTreeMap<PathBuf, SystemTime> {

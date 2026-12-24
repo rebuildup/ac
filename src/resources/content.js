@@ -1,11 +1,11 @@
-// ac bridge content script (runs on https://atcoder.jp/*).
+// atc bridge content script (runs on https://atcoder.jp/*).
 //
 // Relays URL fragments to the service worker, which owns cookies,
 // bridge fetches, and Turnstile minting:
 //
 //  - `ac-login=<port>.<token>.<expiresAtMs>`  one-time session pairing
 //  - `ac-service=<port>.<token>`             persistent Turnstile pairing
-//  - `ac-turnstile=<port>.<token>`            wake-up ping for `ac submit`
+//  - `ac-turnstile=<port>.<token>`            wake-up ping for `atc submit`
 //
 // Also renders a minimal in-page status pill (待機 / 連携済み / 完了 /
 // エラー) driven by `ac-status` messages from the service worker.
@@ -37,7 +37,7 @@ function ensurePill() {
 function setStatus(state) {
     const el = ensurePill();
     if (!el) return;
-    el.textContent = `ac: ${STATUS_LABELS[state] || state}`;
+    el.textContent = `atc: ${STATUS_LABELS[state] || state}`;
     el.style.background =
         state === 'error' ? '#cf222e' : state === 'done' ? '#1a7f37' : '#1f2328';
 }

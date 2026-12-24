@@ -12,11 +12,11 @@ fn stale_at_ttl_boundaries() {
 #[test]
 fn diffs_roundtrip_compact() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let ac = dir.path().join(".ac");
-    fs::create_dir_all(&ac).expect("mkdir");
+    let atc = dir.path().join(".ac");
+    fs::create_dir_all(&atc).expect("mkdir");
     let project = WorkspaceRoot {
         root: dir.path().to_path_buf(),
-        ac_dir: ac,
+        ac_dir: atc,
     };
     assert!(diffs_stale(&project));
     let path = diffs_file(&project);

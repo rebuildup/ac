@@ -174,7 +174,7 @@ fn welcome(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             format!(
                 " {} ",
                 if state.root.is_empty() {
-                    "ac"
+                    "atc"
                 } else {
                     &state.root
                 }

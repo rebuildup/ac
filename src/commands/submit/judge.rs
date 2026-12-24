@@ -1,4 +1,4 @@
-//! Submission discovery and judge polling for `ac submit`.
+//! Submission discovery and judge polling for `atc submit`.
 //!
 //! Split from `mod.rs` to keep both files under the 500-line cap.
 
@@ -383,7 +383,7 @@ mod tests {
 
     #[test]
     fn pick_narrows_multiple_new_rows_by_language() {
-        // Concurrent same-task submits (e.g. browser + ac): the row
+        // Concurrent same-task submits (e.g. browser + atc): the row
         // whose language matches the submitted one is provable.
         let rows = vec![
             rich_row("102", "abc351_a", "C++", 100),

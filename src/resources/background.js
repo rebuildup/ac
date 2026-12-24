@@ -1,4 +1,4 @@
-// ac bridge service worker.
+// atc bridge service worker.
 //
 // Owns everything that content scripts cannot do:
 // - `chrome.cookies` read of `REVEL_SESSION` and POST /auth/import
@@ -161,7 +161,7 @@ async function deliver(cookie, pairing) {
         // consumed and must not deliver again on later cookie changes.
         await clearPairing();
         broadcastStatus('connected');
-        console.info('[ac-login] session accepted by ac');
+        console.info('[ac-login] session accepted by atc');
     } catch (error) {
         // Bridge unreachable: the login attempt has ended, so pairing
         // stops handling the cookie instead of lingering until expiry.
@@ -275,7 +275,7 @@ async function pollLoop(pairing) {
                 } else if (response.status === 401) {
                     // Bridge rotated its service token; this pairing is
                     // stale and can never succeed — drop it so a fresh
-                    // `ac submit` re-pairs.
+                    // `atc submit` re-pairs.
                     await removeServicePairing(pairing.port);
                     return;
                 } else if (response.status !== 204) {

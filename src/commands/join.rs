@@ -1,4 +1,4 @@
-//! `ac join`: materialize a contest's problems or a single problem
+//! `atc join`: materialize a contest's problems or a single problem
 //! into `src/<label>.rs` + `cases/<label>/` (design doc §5.2).
 
 use serde_json::{Value, json};
@@ -36,7 +36,7 @@ pub(crate) struct JoinedProblem {
     pub scaffold: bool,
 }
 
-/// Runs `ac join <target>`.
+/// Runs `atc join <target>`.
 ///
 /// # Errors
 ///
@@ -78,7 +78,7 @@ pub fn run(target: &str, json: bool) -> Result<()> {
             );
         }
         println!("{} problem(s) ready", joined.len());
-        println!("{}", ui.dim("next: cd <contest> && ac test <label>"));
+        println!("{}", ui.dim("next: cd <contest> && atc test <label>"));
     });
     Ok(())
 }

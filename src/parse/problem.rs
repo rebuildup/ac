@@ -53,7 +53,7 @@ pub fn parse_task_list(html: &str) -> Result<Vec<TaskSummary>> {
         } else {
             // The row links a task but the 問題 column carries no
             // label link: keep the screen name with an empty label so
-            // `ac join` fails loudly on the missing official
+            // `atc join` fails loudly on the missing official
             // identifier instead of silently dropping the problem.
             let Some(link) = row.select(&link_selector).find(|link| {
                 task_screen_name(link.value().attr("href").unwrap_or_default()).is_some()

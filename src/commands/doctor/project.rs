@@ -1,4 +1,4 @@
-//! WorkspaceRoot-scoped `ac doctor` checks: workspace, config, session,
+//! WorkspaceRoot-scoped `atc doctor` checks: workspace, config, session,
 //! bridge, extension, state dir, and the live `AtCoder` probe.
 //! Split from `doctor.rs` to keep each file under the line gate.
 
@@ -15,7 +15,7 @@ pub(super) fn project_checks() -> Vec<Check> {
         Some(project) => project_detail_checks(&project),
         None => vec![Check::fail(
             "project",
-            "not inside an ac workspace; run `ac init` first".to_owned(),
+            "not inside an atc workspace; run `atc init` first".to_owned(),
         )],
     }
 }
@@ -28,7 +28,7 @@ fn project_detail_checks(project: &WorkspaceRoot) -> Vec<Check> {
         if load_session(project).is_some() {
             Check::ok("session", "credential stored".to_owned())
         } else {
-            Check::warn("session", "not logged in (run `ac login`)".to_owned())
+            Check::warn("session", "not logged in (run `atc login`)".to_owned())
         },
         match load_bridge(project) {
             Some(info) => Check::ok("bridge", format!("127.0.0.1:{} configured", info.port)),
@@ -43,15 +43,15 @@ fn project_detail_checks(project: &WorkspaceRoot) -> Vec<Check> {
     checks
 }
 
-/// Contest-package sanity: `ac` no longer owns a root `Cargo.toml` —
+/// Contest-package sanity: `atc` no longer owns a root `Cargo.toml` —
 /// each contest directory is its own package. Warn when none exist
-/// yet (fresh `ac init`) and when a package manifest is missing.
+/// yet (fresh `atc init`) and when a package manifest is missing.
 fn contest_checks(project: &WorkspaceRoot) -> Check {
     let contests = crate::workspace::list_contests(project);
     if contests.is_empty() {
         return Check::warn(
             "workspace",
-            "no contest packages yet; run `ac join <contest>`".to_owned(),
+            "no contest packages yet; run `atc join <contest>`".to_owned(),
         );
     }
     let missing: Vec<String> = contests
@@ -133,7 +133,10 @@ fn extension_check(project: &WorkspaceRoot) -> Check {
             "exported under .ac/browser-extension".to_owned(),
         )
     } else {
-        Check::warn("extension", "not exported (run `ac login` once)".to_owned())
+        Check::warn(
+            "extension",
+            "not exported (run `atc login` once)".to_owned(),
+        )
     }
 }
 
@@ -164,7 +167,7 @@ fn atcoder_check(project: &WorkspaceRoot) -> Check {
     let client = Client::new(project.clone());
     match client.check_session() {
         Ok((AuthState::Authenticated, _)) => Check::ok("atcoder", "session live".to_owned()),
-        Ok(_) => Check::warn("atcoder", "session rejected; run `ac login`".to_owned()),
+        Ok(_) => Check::warn("atcoder", "session rejected; run `atc login`".to_owned()),
         Err(e) => Check::warn("atcoder", format!("check failed: {e}")),
     }
 }

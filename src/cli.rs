@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand};
 
 /// AtCoder-dedicated CLI for competitive programming.
 #[derive(Debug, Parser)]
-#[command(name = "ac", version, about, long_about = None)]
+#[command(name = "atc", version, about, long_about = None)]
 pub struct Cli {
     /// Emit machine-readable JSON instead of text.
     #[arg(long, global = true)]
@@ -19,7 +19,7 @@ pub struct Cli {
 /// The eight M1 commands — one system, no aliases.
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Initialize an ac workspace in a directory.
+    /// Initialize an atc workspace in a directory.
     Init {
         /// Target directory (default: current directory).
         dir: Option<PathBuf>,

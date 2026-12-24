@@ -1,9 +1,9 @@
 name: release
 
-# Publishes `ac` binaries to GitHub Releases in the archive layout
+# Publishes `atc` binaries to GitHub Releases in the archive layout
 # `mise` (github:/ubi: backends) understands:
-#   ac-<tag>-<target-triple>.tar.gz  (macOS/Linux, contains `ac`)
-#   ac-<tag>-<target-triple>.zip     (Windows, contains `ac.exe`)
+#   atc-<tag>-<target-triple>.tar.gz  (macOS/Linux, contains `atc`)
+#   atc-<tag>-<target-triple>.zip     (Windows, contains `atc.exe`)
 # plus SHA256SUMS.txt. Tags containing `-` (pre-releases) are marked
 # as prereleases automatically.
 
@@ -105,21 +105,21 @@ jobs:
         shell: bash
         run: |
           mkdir -p stage
-          cp "target/${{ matrix.target }}/release/ac" stage/ac
-          chmod +x stage/ac
-          tar -czf "ac-${TAG}-${{ matrix.target }}.tar.gz" -C stage ac
+          cp "target/${{ matrix.target }}/release/atc" stage/atc
+          chmod +x stage/atc
+          tar -czf "atc-${TAG}-${{ matrix.target }}.tar.gz" -C stage atc
       - name: package (windows)
         if: matrix.kind == 'zip'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force stage | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/ac.exe" stage/ac.exe
-          Compress-Archive -Path stage/ac.exe `
-            -DestinationPath "ac-${env:TAG}-${{ matrix.target }}.zip"
+          Copy-Item "target/${{ matrix.target }}/release/atc.exe" stage/atc.exe
+          Compress-Archive -Path stage/atc.exe `
+            -DestinationPath "atc-${env:TAG}-${{ matrix.target }}.zip"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: ac-${{ env.TAG }}-${{ matrix.target }}
-          path: ac-${{ env.TAG }}-${{ matrix.target }}.${{ matrix.kind }}
+          name: atc-${{ env.TAG }}-${{ matrix.target }}
+          path: atc-${{ env.TAG }}-${{ matrix.target }}.${{ matrix.kind }}
           if-no-files-found: error
 
   release:
@@ -135,12 +135,12 @@ jobs:
           ref: ${{ env.TAG }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          pattern: ac-${{ env.TAG }}-*
+          pattern: atc-${{ env.TAG }}-*
           path: dist
           merge-multiple: true
       - name: checksums
         working-directory: dist
-        run: sha256sum ac-* > SHA256SUMS.txt
+        run: sha256sum atc-* > SHA256SUMS.txt
       - name: publish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -167,7 +167,7 @@ jobs:
           else
             gh release create "$TAG" dist/* \
               --verify-tag \
-              --title "ac $TAG" \
-              --notes "ac $TAG — see README.md for install and usage." \
+              --title "atc $TAG" \
+              --notes "atc $TAG — see README.md for install and usage." \
               "${flags[@]}"
           fi

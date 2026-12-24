@@ -1,4 +1,4 @@
-//! Case execution engine for `ac test`: cargo build inside each
+//! Case execution engine for `atc test`: cargo build inside each
 //! contest package, parallel case runs, verdict evaluation. Shared
 //! by the CLI renderer and the TUI worker — no printing happens here;
 //! progress goes through `phase`.
@@ -114,7 +114,7 @@ pub(crate) fn execute(
 
     // With several targets a single uncompilable solution becomes a
     // `CE` report and the rest still run; a lone target keeps the
-    // immediate build error (explicit `ac test <problem>`).
+    // immediate build error (explicit `atc test <problem>`).
     let mut built = Vec::with_capacity(case_sets.len());
     let mut build_errors: Vec<(ProblemRef, String)> = Vec::new();
     for (problem, _) in &case_sets {
@@ -378,7 +378,7 @@ fn verdict_of(run: &CaseRun, expected: &str, actual: &str) -> Verdict {
 
 /// Judge-equivalent normalization: `AtCoder` ignores trailing
 /// whitespace at the end of each line and the presence of a final
-/// newline, so local verdicts must too — otherwise `ac test` reports
+/// newline, so local verdicts must too — otherwise `atc test` reports
 /// WA for output the real judge accepts.
 fn normalize(text: &str) -> String {
     text.lines()
@@ -408,7 +408,7 @@ mod tests {
         let stdout = concat!(
             r#"{"reason":"compiler-artifact","target":{"kind":["custom-build"],"name":"build-script-build"},"executable":"/x/build_script_build"}"#,
             "\n",
-            r#"{"reason":"compiler-artifact","target":{"kind":["lib"],"name":"ac"}}"#,
+            r#"{"reason":"compiler-artifact","target":{"kind":["lib"],"name":"atc"}}"#,
             "\n",
             r#"{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"a-2"},"executable":"/custom/dir/debug/a-2"}"#,
             "\n",
