@@ -27,6 +27,15 @@
 //        minimal script's scope without its usLibs dependencies.
 //  - Config persists in page localStorage ("ac-predictor-config"),
 //    same key as upstream.
+//  - History spec (estimator): the side-menu Estimator always works
+//    on the PUBLIC rating history of the profile being viewed —
+//    /users/<name>/history/json?contestType=algorithm — never on
+//    private or other-account data. It is only meaningful on
+//    /users/<name> pages; anywhere else, or when the history is
+//    missing/empty/unfetchable, the estimator shows a notice and
+//    its inputs stay disabled instead of computing on an empty
+//    history. Standings predictions use each listed user's public
+//    history, fetched per user, exactly like upstream.
 //  - destroy() removes every injected node (standings cells, side
 //    menu + its stylesheet, settings modal + dropdown entries),
 //    disconnects every tracked MutationObserver, and removes every
@@ -1197,18 +1206,42 @@ class EstimatorElement {
     async afterOpen() {
         const estimatorInputSelector = document.getElementById("estimator-input");
         const estimatorResultSelector = document.getElementById("estimator-res");
-        // Upstream read the page-global `userScreenName`, which isolated
-        // content scripts cannot see. Derive the handle from the
-        // /users/<name> path instead; off user pages the estimator
-        // works with an empty history.
+        // History spec: the estimator works on the PUBLIC rating
+        // history of the profile being viewed (/users/<name>), never
+        // on private data. Upstream read the page-global
+        // `userScreenName`, which isolated content scripts cannot
+        // see; the handle is derived from the /users/<name> path.
+        // Off user pages, or when the history is missing/empty/
+        // unfetchable, the estimator shows a notice and its inputs
+        // stay disabled instead of computing on an empty history.
         const selfName = (() => {
             const m = /^\/users\/([^/?]+)/.exec(window.location.pathname || '');
             return m ? decodeURIComponent(m[1]) : '';
         })();
-        const historyData = selfName
-            ? (await getHistory(selfName)).data
-            : [];
-        let model = GetModelFromStateCode(getLS("sidemenu_estimator_state"), getLS("sidemenu_estimator_value"), getPerformanceHistories(historyData));
+        let historyData = [];
+        let historyError = '';
+        if (!selfName) {
+            historyError = 'ユーザーページ (/users/<name>) でのみ利用できます';
+        } else {
+            try {
+                historyData = (await getHistory(selfName)).data;
+            } catch (error) {
+                historyError = `履歴の取得に失敗しました: ${error.message}`;
+            }
+        }
+        const perfHistory = getPerformanceHistories(historyData);
+        if (!historyError && perfHistory.length === 0) {
+            historyError = 'パフォーマンス履歴がありません';
+        }
+        if (historyError) {
+            const alertBox = document.getElementById('estimator-alert');
+            if (alertBox) alertBox.textContent = historyError;
+            estimatorInputSelector.disabled = true;
+            document.getElementById('estimator-toggle').disabled = true;
+            document.getElementById('estimator-res').value = '—';
+            return;
+        }
+        let model = GetModelFromStateCode(getLS("sidemenu_estimator_state"), getLS("sidemenu_estimator_value"), perfHistory);
         updateView();
         document.getElementById("estimator-toggle").addEventListener("click", () => {
             model = model.toggle();
@@ -1255,6 +1288,17 @@ class EstimatorElement {
     }
 }
 const estimator = new EstimatorElement();
+// Read-only verification hook for the CDP acceptance probes: exposes
+// the pure rating/performance math so tests can compare the estimator
+// UI against the same engine on real fetched history. Holds no
+// state and cannot mutate the page.
+globalThis.__atcPredictorCalc = {
+    calcAlgRatingFromHistory,
+    calcRequiredPerformance,
+    positivizeRating,
+    unpositivizeRating,
+    getPerformanceHistories,
+};
 const sidemenuHtml = "<style data-atc-predictor>\n    #menu-wrap {\n        pointer-events: none;\n        display: block;\n        position: fixed;\n        top: 0;\n        z-index: 20;\n        width: 400px;\n        right: -350px;\n        transition: all 150ms 0ms ease;\n        margin-top: 50px;\n    }\n\n    #sidemenu {\n        pointer-events: auto;\n        background: #000;\n        opacity: 0.85;\n    }\n    #sidemenu-key {\n        pointer-events: auto;\n        border-radius: 5px 0px 0px 5px;\n        background: #000;\n        opacity: 0.85;\n        color: #FFF;\n        padding: 30px 0;\n        cursor: pointer;\n        margin-top: 100px;\n        text-align: center;\n    }\n\n    #sidemenu {\n        display: inline-block;\n        width: 350px;\n        float: right;\n    }\n\n    #sidemenu-key {\n        display: inline-block;\n        width: 50px;\n        float: right;\n    }\n\n    .sidemenu-active {\n        transform: translateX(-350px);\n    }\n\n    .sidemenu-txt {\n        color: #DDD;\n    }\n\n    .menu-wrapper {\n        border-bottom: 1px solid #FFF;\n    }\n\n    .menu-header {\n        margin: 10px 20px 10px 20px;\n        user-select: none;\n    }\n\n    .menu-box {\n        overflow: hidden;\n        transition: all 300ms 0s ease;\n    }\n    .menu-box-collapse {\n        height: 0px !important;\n    }\n    .menu-box-collapse .menu-content {\n        transform: translateY(-100%);\n    }\n    .menu-content {\n        padding: 10px 20px 10px 20px;\n        transition: all 300ms 0s ease;\n    }\n    .cnvtb-fixed {\n        z-index: 19;\n    }\n</style>\n<div id=\"menu-wrap\">\n    <div id=\"sidemenu\" class=\"container\"></div>\n    <div id=\"sidemenu-key\" class=\"glyphicon glyphicon-menu-left\"></div>\n</div>";
 class SideMenu {
     pendingElements;
@@ -1860,6 +1904,7 @@ if (mode === "full" && isExtendedStandingsPage()) {
         },
         destroy() {
             globalThis.__atcPredictorActive = false;
+            delete globalThis.__atcPredictorCalc;
             for (const observer of trackedObservers) observer.disconnect();
             trackedObservers.clear();
             for (const { target, type, fn, options } of trackedListeners.splice(0)) {

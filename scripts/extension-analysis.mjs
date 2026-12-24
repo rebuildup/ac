@@ -129,8 +129,18 @@ async function waitFor(client, expression, contextId, timeoutMs = 30000) {
 
 const results = {};
 const verdicts = []; // { section, probe, ok, value }
+// Registered probes that never reach judge() are reported MISSING
+// and fail — an unexecuted probe can never silently PASS.
+const expectedProbes = new Set();
+const judgedProbes = new Set();
+
+function expectProbe(section, probe) {
+    expectedProbes.add(`${section}.${probe}`);
+}
 
 function judge(section, probe, value) {
+    expectProbe(section, probe);
+    judgedProbes.add(`${section}.${probe}`);
     const ok =
         !(typeof value === 'string' && value.startsWith('ERROR:')) &&
         value !== null &&
@@ -159,6 +169,8 @@ async function openAndReload(url) {
     );
     const ctxId = await isolatedContext(client);
     const out = { url: target.url, contextFound: ctxId !== null };
+    expectProbe('tasks', 'notifierContainer');
+    expectProbe('tasks', 'predictorActive');
     for (const [name, expr] of [
         ['notifierContainer', `!!document.getElementById('atc-result-notifier-container')`],
         ['predictorActive', `globalThis.__atcPredictorActive === true`],
@@ -185,6 +197,9 @@ async function openAndReload(url) {
     await sleep(5000);
     const defId = await mainContext(client);
     const out = { url: target.url, mainContextFound: defId !== null };
+    expectProbe('standingsAnalysis', 'moduleRegistered');
+    expectProbe('standingsAnalysis', 'acsaTable');
+    expectProbe('standingsAnalysis', 'acsaRows');
     if (defId !== null) {
         try {
             await evaluate(
@@ -264,6 +279,15 @@ async function openAndReload(url) {
     const ctxId = await isolatedContext(client);
     const defId = await mainContext(client);
     const out = { url: target.url, contextFound: ctxId !== null };
+    for (const name of [
+        'moduleLoaded',
+        'onoffButton',
+        'downloadButton',
+        'perfStageDrawn',
+        'predictorElems',
+    ]) {
+        expectProbe('perfgraph', name);
+    }
     const probes = [
         ['moduleLoaded', `!!(window.__atcMainModules && window.__atcMainModules['perf-graph'] && window.__atcMainModules['perf-graph'].loaded)`, 'main', 30000],
         ['onoffButton', `!!document.getElementById('onoffButton')`, 'main', 90000],
@@ -307,6 +331,13 @@ async function openAndReload(url) {
     );
     const ctxId = await isolatedContext(client);
     const out = {};
+    for (const name of [
+        'moduleConfigDisabled',
+        'moduleNotInjected',
+        'onoffAbsent',
+    ]) {
+        expectProbe('perfgraphOff', name);
+    }
     if (ctxId !== null) {
         try {
             await evaluate(
@@ -359,6 +390,235 @@ async function openAndReload(url) {
     console.log(JSON.stringify(out, null, 2));
     client.ws.close();
     await fetch(`http://127.0.0.1:${PORT}/json/close/${target.id}`).catch(() => {});
+}
+
+// 5. ac-predictor estimator (isolated world): on a public user page,
+//    open the side menu, drive the estimator with a real input, and
+//    compare the displayed result against the same rating engine
+//    run on the real fetched history. Also anchors the engine
+//    against the profile's own last NewRating (known data).
+{
+    const { target, client } = await openAndReload(
+        'https://atcoder.jp/users/tourist'
+    );
+    const ctxId = await isolatedContext(client);
+    const out = { url: target.url, contextFound: ctxId !== null };
+    for (const name of [
+        'estimatorEnabled',
+        'uiMatchesEngine',
+        'ratingAnchor',
+    ]) {
+        expectProbe('estimator', name);
+    }
+    if (ctxId !== null) {
+        try {
+            // Ensure full mode so the side menu exists regardless of
+            // persisted settings.
+            await evaluate(
+                client,
+                `atcSettings.setModule('ac-predictor', { enabled: true, mode: 'full' })`,
+                ctxId
+            );
+            const menuReady = await waitFor(
+                client,
+                `!!document.getElementById('sidemenu-key')`,
+                ctxId,
+                60000
+            );
+            out.menuReady = menuReady === true;
+            if (menuReady) {
+                await evaluate(
+                    client,
+                    `document.getElementById('sidemenu-key').click(); true`,
+                    ctxId
+                );
+                // afterOpen fetches the profile's public history. It
+                // settles either with estimator-alert text (failure /
+                // out of scope) or a populated input-desc (model ready).
+                const settled = await waitFor(
+                    client,
+                    `(() => {
+                        const a = document.getElementById('estimator-alert');
+                        const d = document.getElementById('estimator-input-desc');
+                        return (a && a.textContent.trim()) ||
+                               (d && d.textContent.trim()) ? true : null;
+                    })()`,
+                    ctxId,
+                    90000
+                );
+                const alertText = await evaluate(
+                    client,
+                    `document.getElementById('estimator-alert').textContent`,
+                    ctxId
+                );
+                out.alertText = alertText;
+                // Enabled means: no alert AND the input is not disabled.
+                out.estimatorEnabled =
+                    settled === true &&
+                    !(typeof alertText === 'string' && alertText.trim()) &&
+                    (await evaluate(
+                        client,
+                        `document.getElementById('estimator-input')?.disabled === false`,
+                        ctxId
+                    )) === true;
+                if (out.estimatorEnabled) {
+                    // Drive a real input event, then read the result.
+                    await evaluate(
+                        client,
+                        `(() => {
+                            const i = document.getElementById('estimator-input');
+                            i.value = '2000';
+                            i.dispatchEvent(new Event('keyup', { bubbles: true }));
+                            return true;
+                        })()`,
+                        ctxId
+                    );
+                    await sleep(500);
+                    const ui = await evaluate(
+                        client,
+                        `Number(document.getElementById('estimator-res').value)`,
+                        ctxId
+                    );
+                    const desc = await evaluate(
+                        client,
+                        `document.getElementById('estimator-input-desc').textContent`,
+                        ctxId
+                    );
+                    out.uiResult = ui;
+                    out.modelDesc = desc;
+                    // Expected value from the same engine on the same
+                    // real history data, fetched independently here.
+                    const expected = await evaluate(
+                        client,
+                        `(async () => {
+                            const res = await fetch('/users/tourist/history/json?contestType=algorithm');
+                            if (!res.ok) return 'ERROR: history ' + res.status;
+                            const data = await res.json();
+                            const hist = globalThis.__atcPredictorCalc
+                                .getPerformanceHistories(data);
+                            if (hist.length === 0) return 'ERROR: empty history';
+                            const calc = globalThis.__atcPredictorCalc;
+                            const desc = document.getElementById('estimator-input-desc').textContent;
+                            let expected;
+                            if (desc.includes('目標レーティング')) {
+                                expected = calc.calcRequiredPerformance(
+                                    calc.unpositivizeRating(2000), hist);
+                            } else {
+                                expected = calc.positivizeRating(
+                                    calc.calcAlgRatingFromHistory(hist.concat([2000])));
+                            }
+                            const anchor = calc.calcAlgRatingFromHistory(hist);
+                            const lastRated = data.filter(x => x.IsRated)
+                                .sort((a, b) => new Date(a.EndTime) - new Date(b.EndTime))
+                                .pop();
+                            return { expected, anchor, lastNewRating: lastRated ? lastRated.NewRating : null, histLen: hist.length };
+                        })()`,
+                        ctxId
+                    );
+                    out.engine = expected;
+                    if (expected && typeof expected === 'object') {
+                        out.uiMatchesEngine =
+                            typeof ui === 'number' &&
+                            Math.abs(ui - expected.expected) <= 0.02;
+                        out.ratingAnchor =
+                            expected.lastNewRating !== null &&
+                            Math.abs(expected.anchor - expected.lastNewRating) <= 1;
+                    } else {
+                        out.uiMatchesEngine = expected;
+                        out.ratingAnchor = expected;
+                    }
+                }
+            }
+        } catch (error) {
+            out.error = error.message;
+        }
+    }
+    results.estimator = out;
+    judge('estimator', 'estimatorEnabled', out.estimatorEnabled === true ? true : out.estimatorEnabled);
+    judge('estimator', 'uiMatchesEngine', out.uiMatchesEngine);
+    judge('estimator', 'ratingAnchor', out.ratingAnchor);
+    console.log('--- estimator ---');
+    console.log(JSON.stringify(out, null, 2));
+    client.ws.close();
+    await fetch(`http://127.0.0.1:${PORT}/json/close/${target.id}`).catch(() => {});
+}
+
+// 6. Estimator scope negative: off /users/<name> pages the estimator
+//    must show its notice and keep inputs disabled (no empty-history
+//    computation).
+{
+    const { target, client } = await openAndReload(
+        'https://atcoder.jp/contests/abc350/tasks'
+    );
+    const ctxId = await isolatedContext(client);
+    const out = { url: target.url, contextFound: ctxId !== null };
+    for (const name of ['noticeShown', 'inputDisabled']) {
+        expectProbe('estimatorScope', name);
+    }
+    if (ctxId !== null) {
+        try {
+            await evaluate(
+                client,
+                `atcSettings.setModule('ac-predictor', { enabled: true, mode: 'full' })`,
+                ctxId
+            );
+            const menuReady = await waitFor(
+                client,
+                `!!document.getElementById('sidemenu-key')`,
+                ctxId,
+                60000
+            );
+            out.menuReady = menuReady === true;
+            if (menuReady) {
+                await evaluate(
+                    client,
+                    `document.getElementById('sidemenu-key').click(); true`,
+                    ctxId
+                );
+                const alertText = await waitFor(
+                    client,
+                    `(() => { const a = document.getElementById('estimator-alert'); return a && a.textContent.trim() ? a.textContent.trim() : null; })()`,
+                    ctxId,
+                    30000
+                );
+                out.alertText = alertText;
+                out.noticeShown = typeof alertText === 'string' && alertText.length > 0;
+                out.inputDisabled = await evaluate(
+                    client,
+                    `document.getElementById('estimator-input')?.disabled === true`,
+                    ctxId
+                ).catch((e) => `ERROR: ${e.message}`);
+            }
+        } catch (error) {
+            out.error = error.message;
+        }
+    }
+    results.estimatorScope = out;
+    judge('estimatorScope', 'noticeShown', out.noticeShown === true ? true : out.noticeShown);
+    judge('estimatorScope', 'inputDisabled', out.inputDisabled);
+    console.log('--- estimatorScope ---');
+    console.log(JSON.stringify(out, null, 2));
+    client.ws.close();
+    await fetch(`http://127.0.0.1:${PORT}/json/close/${target.id}`).catch(() => {});
+}
+
+// Negative control: ATC_CDP_NEGATIVE=1 forces one guaranteed-FAIL
+// verdict so the nonzero exit path can be exercised on demand.
+if (process.env.ATC_CDP_NEGATIVE === '1') {
+    judge('selftest', 'negativeControl', false);
+}
+
+// Any expected probe that never reached judge() is a failure.
+for (const key of expectedProbes) {
+    if (!judgedProbes.has(key)) {
+        const dot = key.lastIndexOf('.');
+        verdicts.push({
+            section: key.slice(0, dot),
+            probe: key.slice(dot + 1),
+            ok: false,
+            value: 'MISSING: probe never executed',
+        });
+    }
 }
 
 console.log(JSON.stringify(results, null, 2));

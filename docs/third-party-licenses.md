@@ -29,6 +29,15 @@ atcoder-problems-api (Greasy Fork #437862) declares no license.
 Only its public API endpoints (kenkoooo.com) are used; no code from
 that dependency is included.
 
+## Bundled renderer
+
+| Asset | Source | License |
+|---|---|---|
+| `vendor/katex/katex.min.js`, `auto-render.min.js`, `katex.min.css`, `fonts/*.woff2` | KaTeX (katex.org) — the same release files AtCoder serves from `img.atcoder.jp` for its own editorial pages | MIT, Copyright (c) 2013-2020 Khan Academy and other contributors |
+
+Used by `modules/all-editorials.js` to render editorial math
+client-side; no remote script loading.
+
 ## CC0-1.0 ports
 
 | Module | Upstream | Author | Version |

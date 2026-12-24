@@ -19,7 +19,7 @@ const SRC = readFileSync(
 );
 
 function makeHarness(fetchImpl) {
-    const calls = { executeScript: [], fetch: [] };
+    const calls = { executeScript: [], fetch: [], tabsCreate: [] };
     let listener = null;
     const tabUrls = new Map();
     const sandbox = {
@@ -57,7 +57,10 @@ function makeHarness(fetchImpl) {
                 onActivated: { addListener() {} },
                 query: async () => [],
                 get: async (id) => ({ id, url: tabUrls.get(id) || '' }),
-                create: async () => ({ id: 1 }),
+                create: async (opts) => {
+                    calls.tabsCreate.push(opts);
+                    return { id: 1 };
+                },
                 sendMessage: () => {},
             },
             action: {
@@ -235,4 +238,57 @@ test('atc-main-module injects only into atcoder.jp top frame', async () => {
     );
     await new Promise((r) => setImmediate(r));
     assert.equal(h.calls.executeScript.length, 2);
+});
+
+test('atc-open-tabs opens only strict task URLs, capped at 20', async () => {
+    const h = makeHarness(OK_FETCH);
+    const good = 'https://atcoder.jp/contests/abc350/tasks/abc350_a';
+    const res = await h.send(
+        {
+            type: 'atc-open-tabs',
+            urls: [
+                good,
+                good, // duplicate dropped
+                'https://atcoder.jp/contests/abc350/tasks', // no label
+                'https://atcoder.jp/contests/abc350/submissions',
+                'https://evil.example/contests/abc350/tasks/x',
+                'http://atcoder.jp/contests/abc350/tasks/x',
+                'https://atcoder.jp/contests/abc350/tasks/x?y=1',
+                'not a url',
+                42,
+                ...Array.from(
+                    { length: 25 },
+                    (_, i) =>
+                        `https://atcoder.jp/contests/abc350/tasks/t${String(i).padStart(2, '0')}`
+                ),
+            ],
+        },
+        ATC_SENDER
+    );
+    assert.equal(res.ok, true);
+    assert.equal(res.opened, 20);
+    assert.equal(res.requested, 20);
+    assert.equal(h.calls.tabsCreate.length, 20);
+    for (const call of h.calls.tabsCreate) {
+        assert.equal(call.active, false);
+        assert.match(call.url, /^https:\/\/atcoder\.jp\/contests\/abc350\/tasks\//);
+    }
+    // The good URL and the generated t00..t24 survive; query string
+    // and non-task URLs never reach tabs.create.
+    assert.ok(h.calls.tabsCreate.some((c) => c.url === good));
+    assert.ok(!h.calls.tabsCreate.some((c) => c.url.includes('?')));
+});
+
+test('atc-open-tabs rejects non-AtCoder and sub-frame senders', async () => {
+    const h = makeHarness(OK_FETCH);
+    const urls = ['https://atcoder.jp/contests/abc350/tasks/abc350_a'];
+    for (const sender of [
+        { tab: { id: 7 }, frameId: 0, url: 'https://evil.example/' },
+        { tab: { id: 7 }, frameId: 1, url: ATC_SENDER.url },
+        { frameId: 0, url: ATC_SENDER.url },
+    ]) {
+        const res = await h.send({ type: 'atc-open-tabs', urls }, sender);
+        assert.equal(res.ok, false);
+    }
+    assert.equal(h.calls.tabsCreate.length, 0);
 });
