@@ -493,18 +493,110 @@ async function handleChallenge(pairing, job) {
 // --- restricted read-only fetch proxy -----------------------------------
 //
 // Page-assist modules may need public data that the page's CSP
-// connect-src would block (e.g. kenkoooo.com). This handler allows
-// GET requests to an explicit allowlist only — it is not a generic
-// proxy and never forwards cookies or credentials.
+// connect-src would block (e.g. kenkoooo.com). This handler is not a
+// generic proxy: it accepts GET requests to an explicit route table
+// only, never forwards cookies or credentials, refuses redirects,
+// bounds the response size, and only answers senders that are our
+// content script running in the top frame of an atcoder.jp page.
 
-const FETCH_PROXY_ALLOWLIST = [
-    'https://kenkoooo.com/',
-    'https://data.ac-predictor.com/',
+const FETCH_PROXY_TIMEOUT_MS = 15000;
+const FETCH_PROXY_MAX_BYTES = 32 * 1024 * 1024;
+
+// Each route pins host + exact path shape + the only query keys the
+// modules legitimately send. Anything else is rejected before fetch.
+const FETCH_PROXY_ROUTES = [
+    {
+        host: 'kenkoooo.com',
+        routes: [
+            {
+                path: /^\/atcoder\/resources\/(?:contests|problems|problem-models)\.json$/,
+                params: [],
+            },
+            {
+                path: /^\/atcoder\/atcoder-api\/v3\/user\/submission_count$/,
+                params: ['user', 'from_second', 'to_second'],
+            },
+            {
+                path: /^\/atcoder\/atcoder-api\/v3\/user\/submissions$/,
+                params: ['user', 'from_second'],
+            },
+        ],
+    },
+    {
+        host: 'data.ac-predictor.com',
+        routes: [
+            { path: /^\/contest-details\.json$/, params: [] },
+            { path: /^\/aperfs\/[A-Za-z0-9_-]+\.json$/, params: [] },
+        ],
+    },
 ];
 
-function fetchProxy(message, sendResponse) {
-    const url = typeof message.url === 'string' ? message.url : '';
-    if (!FETCH_PROXY_ALLOWLIST.some((prefix) => url.startsWith(prefix))) {
+function atcoderTopFrameSender(sender) {
+    return (
+        sender &&
+        sender.tab &&
+        typeof sender.tab.id === 'number' &&
+        sender.frameId === 0 &&
+        typeof sender.url === 'string' &&
+        sender.url.startsWith('https://atcoder.jp/')
+    );
+}
+
+async function readBodyCapped(response) {
+    if (!response.body) {
+        const text = await response.text();
+        if (text.length > FETCH_PROXY_MAX_BYTES) {
+            throw new Error('response too large');
+        }
+        return text;
+    }
+    const reader = response.body.getReader();
+    const chunks = [];
+    let total = 0;
+    for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > FETCH_PROXY_MAX_BYTES) {
+            await reader.cancel();
+            throw new Error('response too large');
+        }
+        chunks.push(value);
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+        merged.set(chunk, offset);
+        offset += chunk.byteLength;
+    }
+    return new TextDecoder().decode(merged);
+}
+
+function fetchProxy(message, sender, sendResponse) {
+    if (!atcoderTopFrameSender(sender)) {
+        sendResponse({ ok: false, error: 'sender not allowed' });
+        return false;
+    }
+    let url;
+    try {
+        url = new URL(typeof message.url === 'string' ? message.url : '');
+    } catch {
+        sendResponse({ ok: false, error: 'invalid url' });
+        return false;
+    }
+    if (url.protocol !== 'https:' || url.username || url.password) {
+        sendResponse({ ok: false, error: 'url not allowed' });
+        return false;
+    }
+    const host = FETCH_PROXY_ROUTES.find((r) => r.host === url.hostname);
+    const route =
+        host &&
+        host.routes.find(
+            (r) =>
+                r.path.test(url.pathname) &&
+                [...url.searchParams.keys()].every((k) => r.params.includes(k))
+        );
+    if (!route) {
         sendResponse({ ok: false, error: 'url not allowed' });
         return false;
     }
@@ -515,15 +607,25 @@ function fetchProxy(message, sendResponse) {
             if (typeof value === 'string') headers[key] = value;
         }
     }
-    fetch(url, { method: 'GET', headers })
+    fetch(url.href, {
+        method: 'GET',
+        headers,
+        credentials: 'omit',
+        redirect: 'error',
+        signal: AbortSignal.timeout(FETCH_PROXY_TIMEOUT_MS),
+    })
         .then(async (res) => {
+            const isRevalidate = res.status === 304;
             sendResponse({
                 // ok = transport succeeded; callers interpret status
                 // (304 revalidation is a success, not an HTTP error).
                 ok: true,
                 status: res.status,
                 etag: res.headers.get('etag') || '',
-                body: res.ok || res.status === 304 ? await res.text() : '',
+                body:
+                    res.ok || isRevalidate
+                        ? await readBodyCapped(res)
+                        : '',
             });
         })
         .catch((error) => sendResponse({ ok: false, error: String(error) }));
@@ -556,17 +658,38 @@ function atcMainConfigure(id, config) {
     }
 }
 
+// The only catalog entries allowed to run in the MAIN world. Kept in
+// sync with catalog.js `world: 'main'` entries by contract test.
+const MAIN_MODULE_IDS = new Set(['perf-graph', 'standings-analysis']);
+
+async function atcoderTabUrl(tabId) {
+    try {
+        const tab = await chrome.tabs.get(tabId);
+        return tab && typeof tab.url === 'string' ? tab.url : '';
+    } catch {
+        return '';
+    }
+}
+
 async function syncMainModule(sender, message) {
     const tabId = sender.tab && sender.tab.id;
     const id = typeof message.id === 'string' ? message.id : '';
-    if (tabId === null || tabId === undefined || !/^[a-z0-9-]+$/.test(id)) {
+    if (
+        !atcoderTopFrameSender(sender) ||
+        !MAIN_MODULE_IDS.has(id)
+    ) {
         return;
     }
     const config = {
         enabled: message.enabled === true,
         mode: typeof message.mode === 'string' ? message.mode : undefined,
     };
-    const target = { tabId };
+    // The tab may have navigated between the content script's message
+    // and this handler; never inject into a non-AtCoder document.
+    if (!(await atcoderTabUrl(tabId)).startsWith('https://atcoder.jp/')) {
+        return;
+    }
+    const target = { tabId, frameIds: [0] };
     try {
         await chrome.scripting.executeScript({
             target,
@@ -580,6 +703,11 @@ async function syncMainModule(sender, message) {
         return;
     }
     if (!config.enabled) {
+        return;
+    }
+    // Re-check the document identity immediately before injecting the
+    // module file so a same-tab navigation cannot receive it.
+    if (!(await atcoderTabUrl(tabId)).startsWith('https://atcoder.jp/')) {
         return;
     }
     try {
@@ -623,7 +751,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         return false;
     }
     if (message.type === 'atc-fetch') {
-        return fetchProxy(message, sendResponse);
+        return fetchProxy(message, _sender, sendResponse);
     }
     if (message.type === 'atc-main-module') {
         syncMainModule(_sender, message).catch((error) =>

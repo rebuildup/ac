@@ -120,16 +120,29 @@ test('manifest content_scripts covers isolated modules only', () => {
             `manifest content_scripts must not include MAIN-world ${file}`
         );
     }
-    // MAIN-world files must be reachable via web_accessible_resources
-    // so chrome.scripting.executeScript can inject them.
+    // MAIN-world files are injected via chrome.scripting.executeScript,
+    // which does not require web_accessible_resources (that is only for
+    // page-initiated loads). They must stay out of WAR.
     const war = manifest.web_accessible_resources || [];
     const warFiles = war.flatMap((entry) => entry.resources || []);
     for (const file of mainFiles) {
         assert.ok(
-            warFiles.includes(file),
-            `web_accessible_resources missing ${file}`
+            !warFiles.includes(file),
+            `web_accessible_resources must not list MAIN-world ${file}`
         );
     }
+});
+
+test('background MAIN_MODULE_IDS matches catalog world:main entries', () => {
+    const ctx = makeContext();
+    const mainIds = Array.from(ctx.atcCatalog, (e) => String(e.id))
+        .filter((_, i) => ctx.atcCatalog[i].world === 'main')
+        .sort();
+    const bg = load('background.js');
+    const m = bg.match(/MAIN_MODULE_IDS\s*=\s*new Set\(\[([^\]]*)\]\)/);
+    assert.ok(m, 'background.js must declare MAIN_MODULE_IDS');
+    const allowed = [...m[1].matchAll(/'([^']+)'/g)].map((x) => x[1]).sort();
+    assert.deepEqual(allowed, mainIds);
 });
 
 test('every behavior file registers or stays side-effect free at load', () => {
