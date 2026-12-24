@@ -17,6 +17,6 @@ find src -name '*.rs' -print0 |
 find src/resources -name '*.js' -print0 |
   xargs -0 node --check
 
-if [ -d tests/extension ]; then
-  node --test tests/extension/
+if ls tests/extension/*.test.mjs >/dev/null 2>&1; then
+  node --test tests/extension/*.test.mjs
 fi
