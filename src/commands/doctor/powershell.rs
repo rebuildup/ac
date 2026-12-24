@@ -1,9 +1,12 @@
 //! Windows PowerShell `ac` alias diagnostics.
 //!
 //! PowerShell ships a built-in `ac` alias for `Add-Content` that
-//! shadows `ac.exe` in `powershell`/`pwsh`. ac cannot change the
-//! parent shell, so the check only reports the fact and the
-//! distribution-agnostic remedies (`ac.exe`, a profile alias).
+//! shadows `ac.exe` in `powershell`/`pwsh`. The check probes a fresh
+//! `-NoProfile` process only: it reports what a new session would
+//! resolve, not the state of the session ac was launched from, which
+//! ac cannot inspect. ac never modifies the parent shell, so the
+//! check only reports the fact and names provisional workarounds
+//! (`ac.exe`, a user-owned profile alias).
 
 use super::Check;
 #[cfg(windows)]
@@ -41,16 +44,19 @@ pub(super) fn check() -> Check {
 }
 
 /// Maps a `Get-Alias ac` definition to a check row; `None` means no
-/// alias. Split from the probe so the verdict is unit-testable.
+/// alias. The verdict always states the probe is a fresh `-NoProfile`
+/// session and that the parent session was not inspected. Split from
+/// the probe so the verdict is unit-testable.
 #[cfg(any(windows, test))]
 pub(super) fn alias_check_from_definition(definition: Option<&str>) -> Check {
+    const SCOPE: &str = "fresh PowerShell (-NoProfile) probe; the session ac runs in is unchecked";
     match definition {
-        None => Check::ok("ps-alias", "no PowerShell `ac` alias".to_owned()),
+        None => Check::ok("ps-alias", format!("no `ac` alias in a {SCOPE}")),
         Some(def) => Check::warn(
             "ps-alias",
             format!(
-                "PowerShell alias `ac` = {def} shadows `ac.exe`; \
-                 invoke `ac.exe`, or add `Set-Alias ac ac.exe` to your PowerShell profile"
+                "fresh PowerShell maps `ac` to {def}, shadowing `ac.exe` \
+                 ({SCOPE}); invoke `ac.exe`, or set a profile alias yourself"
             ),
         ),
     }
@@ -62,11 +68,15 @@ mod tests {
 
     #[test]
     fn alias_verdicts() {
-        assert!(alias_check_from_definition(None).ok);
+        let ok = alias_check_from_definition(None);
+        assert!(ok.ok);
+        assert!(ok.detail.contains("fresh PowerShell"));
+        assert!(ok.detail.contains("unchecked"));
         let warn = alias_check_from_definition(Some("Add-Content"));
         assert!(!warn.ok && warn.warn);
+        assert!(warn.detail.contains("Add-Content"));
         assert!(warn.detail.contains("ac.exe"));
-        assert!(warn.detail.contains("profile"));
+        assert!(warn.detail.contains("unchecked"));
         // A user-defined alias warns the same way — it still shadows
         // `ac.exe` resolution.
         assert!(alias_check_from_definition(Some("my-ac")).warn);

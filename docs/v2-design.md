@@ -486,15 +486,22 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
 - テスト実行は `std::env::consts::EXE_SUFFIX` でプラットフォームの
   実行ファイル名(`.exe` 等)を解決する(#595 FR-303)。
 - `ac doctor` は実行ファイルの解決パスを表示し、PATH 競合を検出して
-  「どの `ac` が実行されるか」を明示する。Windows PowerShell では
-  `ac` が `Add-Content` の alias であるため、検出時は ac 自身が
-  profile を改変せず、利用者が取れる安全な解消案を具体的に案内する。
-  ac は親 shell を変更できず、配布経路(mise/cargo/archive)に依存
-  しない shell 統合機構は存在しないため、PowerShell での裸 `ac` は
-  `ac.exe` 明示または利用者自身の profile alias
-  (`Set-Alias ac ac.exe`)を正式な回避策とする。実行ファイル名は
-  全導入経路で `ac`(`Windows` では `ac.exe`)に統一し、改名や
-  第 2 バイナリの同梱は行わない(one binary 不変条件)。
+  「どの `ac` が実行されるか」を明示する。Windows PowerShell の
+  `ps-alias` 検査は `-NoProfile` の新規プロセスを probe するため、
+  観測対象が fresh session であり親 session は未検査であることを
+  出力に明記する。ac は親 shell を変更できず、配布経路
+  (mise/cargo/archive)に依存しない shell 統合機構は存在しない。
+  Windows PowerShell の `ac`→`Add-Content` 組込み alias や
+  macOS の `/usr/sbin/ac` との競合は環境側の事実であり、
+  `ac.exe` 明示起動や利用者自身の profile alias は暫定的な
+  回避策であって ac が推奨・自動適用する正式経路ではない。
+- 実行ファイル名は現行契約では全導入経路で `ac`
+  (`Windows` では `ac.exe`)に統一する。単一 `[[bin]]` の改名は
+  one-binary 不変条件(単一 crate・単一バイナリ)を維持しうるが、
+  CLI 呼出・導入済みバイナリ・スクリプトを破壊する SemVer
+  major 級の変更であり、採否はオーナー判断事項として #813 で
+  検討中である。本設計は改名を決定せず、現行名を暫定維持する。
+  第 2 バイナリの同梱は行わない。
 - ブラウザ起動は OS 標準機構(`open` / `cmd start` / PowerShell
   `Start-Process`)の薄いラッパに限定し、失敗時は URL 表示に留める。
   `#`・`&` を含む fragment/query が Windows で壊れないことを
