@@ -490,6 +490,43 @@ async function handleChallenge(pairing, job) {
     }
 }
 
+// --- restricted read-only fetch proxy -----------------------------------
+//
+// Page-assist modules may need public data that the page's CSP
+// connect-src would block (e.g. kenkoooo.com). This handler allows
+// GET requests to an explicit allowlist only — it is not a generic
+// proxy and never forwards cookies or credentials.
+
+const FETCH_PROXY_ALLOWLIST = ['https://kenkoooo.com/'];
+
+function fetchProxy(message, sendResponse) {
+    const url = typeof message.url === 'string' ? message.url : '';
+    if (!FETCH_PROXY_ALLOWLIST.some((prefix) => url.startsWith(prefix))) {
+        sendResponse({ ok: false, error: 'url not allowed' });
+        return false;
+    }
+    const headers = {};
+    if (message.headers && typeof message.headers === 'object') {
+        for (const key of ['if-none-match', 'accept']) {
+            const value = message.headers[key];
+            if (typeof value === 'string') headers[key] = value;
+        }
+    }
+    fetch(url, { method: 'GET', headers })
+        .then(async (res) => {
+            sendResponse({
+                // ok = transport succeeded; callers interpret status
+                // (304 revalidation is a success, not an HTTP error).
+                ok: true,
+                status: res.status,
+                etag: res.headers.get('etag') || '',
+                body: res.ok || res.status === 304 ? await res.text() : '',
+            });
+        })
+        .catch((error) => sendResponse({ ok: false, error: String(error) }));
+    return true;
+}
+
 // --- messages ------------------------------------------------------------
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
@@ -518,6 +555,9 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         attemptDelivery();
         sendResponse({ ok: true });
         return false;
+    }
+    if (message.type === 'atc-fetch') {
+        return fetchProxy(message, sendResponse);
     }
     if (message.type === 'atc-service-pairing') {
         const port = Number(message.port);

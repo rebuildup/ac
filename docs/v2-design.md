@@ -511,6 +511,16 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
   `EXTENSION_FILES` に含め、manifest/html からの参照と
   ファイル集合の一致をテストで強制する。manifest version は
   crate version と一致させる。
+- release-3.1.0 時点の搭載モジュール(#826): `dropdown-tasks`、
+  `all-open`、`language-buttons`、`user-colorizer`、
+  `performance-colorizer`、`difficulty-display`、
+  `all-editorials`。各モジュール冒頭コメントに upstream の
+  出典(Greasy Fork ID・作者・版・ライセンス)と移植時の相違を記録し、
+  機能対応表は Issue #37 の移行表が正本。`difficulty-display` のみ
+  kenkoooo.com(AtCoder Problems)の公開 GET API/JSON を読み、
+  Cache API + ETag で再検証する。上流が CDN から読んでいた
+  KaTeX/prettify/timeago は同梱せず、`all-editorials` では
+  数式が TeX ソース表示・コード非ハイライトの既知の相違がある。
 
 ### プラットフォーム差分
 
