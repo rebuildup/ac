@@ -63,3 +63,30 @@ pub enum Command {
         language: Option<String>,
     },
 }
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    use super::Cli;
+
+    /// One binary identity: the `[[bin]]` name in Cargo.toml, the
+    /// clap command name, and the reported version must agree —
+    /// release.yml packages `target/*/release/<bin>` under this name.
+    #[test]
+    fn bin_identity_matches_manifest() {
+        let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
+            .expect("read Cargo.toml");
+        let doc = manifest
+            .parse::<toml_edit::DocumentMut>()
+            .expect("parse Cargo.toml");
+        let bin = doc["bin"]
+            .as_array_of_tables()
+            .and_then(|bins| bins.iter().next())
+            .and_then(|t| t["name"].as_str())
+            .expect("[[bin]] name");
+        let cmd = Cli::command();
+        assert_eq!(bin, cmd.get_name());
+        assert_eq!(cmd.get_version(), Some(env!("CARGO_PKG_VERSION")));
+    }
+}
