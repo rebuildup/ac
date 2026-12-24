@@ -56,15 +56,50 @@ globalThis.atcModules = (() => {
         }, id, 'destroy');
     }
 
+    // Catalog entries with `world: 'main'` run in the page MAIN world
+    // (they need page globals such as Vue instances or CreateJS). The
+    // content script cannot host them, so it only reports the desired
+    // state; background.js injects main/<id>.js via
+    // chrome.scripting.executeScript and pushes config updates.
+    function notifyMainModule(id, enabled, mode) {
+        try {
+            const pending = chrome.runtime.sendMessage({
+                type: 'atc-main-module',
+                id,
+                enabled,
+                mode,
+            });
+            if (pending && typeof pending.catch === 'function') {
+                pending.catch(() => {});
+            }
+        } catch {
+            // Service worker unreachable (e.g. torn down mid-navigation);
+            // the next reconcile or page load retries.
+        }
+    }
+
     async function reconcile() {
         const settings = await atcSettings.load();
         const wanted = new Set();
         for (const entry of catalog()) {
-            if (!entry || typeof entry.id !== 'string' || !registry.has(entry.id)) {
+            if (!entry || typeof entry.id !== 'string') {
                 continue;
             }
             const state = settings.modules[entry.id];
-            if (state && state.enabled === true && urlAllowed(entry)) {
+            const allowed =
+                state && state.enabled === true && urlAllowed(entry);
+            if (entry.world === 'main') {
+                notifyMainModule(
+                    entry.id,
+                    allowed === true,
+                    state && state.mode
+                );
+                continue;
+            }
+            if (!registry.has(entry.id)) {
+                continue;
+            }
+            if (allowed) {
                 wanted.add(entry.id);
             }
         }

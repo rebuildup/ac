@@ -1,10 +1,11 @@
-// Contract tests for the shipped page-assist modules (#826).
+// Contract tests for the shipped page-assist modules (#826, #827).
 //
 // Loads the real catalog.js plus every modules/<id>.js into a vm
-// context and verifies: every catalog entry registers a module with
-// init/destroy, the manifest content_scripts list covers each module
-// file, and module files stay side-effect free at load time (no DOM
-// access before init).
+// context and verifies: every catalog entry maps to a behavior file
+// (modules/ for isolated-world, main/ for MAIN-world), the manifest
+// content_scripts list covers each isolated module file, MAIN-world
+// files stay out of content_scripts, and module files stay
+// side-effect free at load time (no DOM access before init/boot).
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -19,6 +20,12 @@ const RESOURCES = path.resolve(
 );
 const load = (name) => readFileSync(path.join(RESOURCES, name), 'utf8');
 
+function entryFile(entry) {
+    return entry.world === 'main'
+        ? `main/${entry.id}.js`
+        : `modules/${entry.id}.js`;
+}
+
 function makeContext(pathname = '/contests/abc351/tasks/abc351_a') {
     const sandbox = {
         chrome: {
@@ -29,6 +36,7 @@ function makeContext(pathname = '/contests/abc351/tasks/abc351_a') {
                 },
                 onChanged: { addListener() {} },
             },
+            runtime: { sendMessage: async () => ({}) },
         },
         console,
         window: {
@@ -36,9 +44,24 @@ function makeContext(pathname = '/contests/abc351/tasks/abc351_a') {
                 pathname,
                 href: `https://atcoder.jp${pathname}`,
                 origin: 'https://atcoder.jp',
+                search: '',
             },
+            addEventListener() {},
+            removeEventListener() {},
         },
-        document: { readyState: 'complete', addEventListener() {} },
+        document: {
+            readyState: 'complete',
+            addEventListener() {},
+            getElementById: () => null,
+            querySelector: () => null,
+            querySelectorAll: () => [],
+        },
+        setTimeout,
+        clearTimeout,
+        setInterval,
+        clearInterval,
+        URLSearchParams,
+        localStorage: { getItem: () => null, setItem() {} },
     };
     const ctx = vm.createContext(sandbox);
     for (const name of ['catalog.js', 'settings.js', 'modules.js']) {
@@ -47,47 +70,122 @@ function makeContext(pathname = '/contests/abc351/tasks/abc351_a') {
     return ctx;
 }
 
-test('every catalog entry has a modules/<id>.js file on disk', () => {
+test('every catalog entry has a behavior file on disk', () => {
     const ctx = makeContext();
     const ids = ctx.atcCatalog.map((entry) => entry.id);
     assert.ok(ids.length > 0, 'catalog must not be empty');
-    for (const id of ids) {
-        const file = path.join(RESOURCES, 'modules', `${id}.js`);
+    for (const entry of ctx.atcCatalog) {
+        const file = path.join(RESOURCES, entryFile(entry));
         assert.doesNotThrow(() => readFileSync(file), `missing ${file}`);
     }
 });
 
-test('every catalog entry registers init/destroy when its file loads', () => {
+test('catalog ids and behavior files correspond 1:1', () => {
     const ctx = makeContext();
+    const diskIds = [
+        ...readdirSync(path.join(RESOURCES, 'modules'))
+            .filter((f) => f.endsWith('.js'))
+            .map((f) => `modules/${f}`),
+        ...readdirSync(path.join(RESOURCES, 'main'))
+            .filter((f) => f.endsWith('.js'))
+            .map((f) => `main/${f}`),
+    ]
+        .map((f) => path.basename(f, '.js'))
+        .sort();
+    const catalogIds = Array.from(ctx.atcCatalog, (e) => e.id).sort();
+    assert.deepEqual(diskIds, catalogIds);
+});
+
+test('manifest content_scripts covers isolated modules only', () => {
     const manifest = JSON.parse(load('manifest.json'));
     const scriptList = manifest.content_scripts[0].js;
-    const moduleFiles = readdirSync(path.join(RESOURCES, 'modules'))
+    const isolatedFiles = readdirSync(path.join(RESOURCES, 'modules'))
         .filter((f) => f.endsWith('.js'))
         .map((f) => `modules/${f}`);
+    const mainFiles = readdirSync(path.join(RESOURCES, 'main'))
+        .filter((f) => f.endsWith('.js'))
+        .map((f) => `main/${f}`);
 
-    // Manifest must list every module file (so it ships and loads).
-    for (const file of moduleFiles) {
+    for (const file of isolatedFiles) {
         assert.ok(
             scriptList.includes(file),
             `manifest content_scripts missing ${file}`
         );
     }
+    // MAIN-world files are injected by background.js, never listed
+    // as content scripts (they would run in the wrong world).
+    for (const file of mainFiles) {
+        assert.ok(
+            !scriptList.includes(file),
+            `manifest content_scripts must not include MAIN-world ${file}`
+        );
+    }
+    // MAIN-world files must be reachable via web_accessible_resources
+    // so chrome.scripting.executeScript can inject them.
+    const war = manifest.web_accessible_resources || [];
+    const warFiles = war.flatMap((entry) => entry.resources || []);
+    for (const file of mainFiles) {
+        assert.ok(
+            warFiles.includes(file),
+            `web_accessible_resources missing ${file}`
+        );
+    }
+});
 
-    // Load each module file; registration itself must not throw and
-    // must not touch the DOM (init is deferred to boot/reconcile).
-    for (const file of moduleFiles) {
+test('every behavior file registers or stays side-effect free at load', () => {
+    const ctx = makeContext();
+    const manifest = JSON.parse(load('manifest.json'));
+    const files = [
+        ...manifest.content_scripts[0].js.filter((f) => f.startsWith('modules/')),
+        ...readdirSync(path.join(RESOURCES, 'main'))
+            .filter((f) => f.endsWith('.js'))
+            .map((f) => `main/${f}`),
+    ];
+    for (const file of files) {
         assert.doesNotThrow(
             () => vm.runInContext(load(file), ctx, { filename: file }),
             `${file} threw at load time`
         );
     }
 
-    // Catalog ids and module files must correspond 1:1.
-    const diskIds = moduleFiles.map((f) =>
-        path.basename(f, '.js')
-    );
-    const catalogIds = [...ctx.atcCatalog].map((e) => e.id).sort();
-    assert.deepEqual(diskIds.sort(), catalogIds);
+    // Isolated-world modules must register via atcModules; MAIN-world
+    // files must register via window.__atcMainModules and must not
+    // touch atcModules or chrome.* APIs.
+    const registry = new Set();
+    const origRegister = ctx.atcModules.register;
+    ctx.atcModules.register = (id, def) => {
+        registry.add(id);
+        return origRegister(id, def);
+    };
+    for (const file of files) {
+        if (file.startsWith('modules/')) {
+            vm.runInContext(load(file), ctx, { filename: file });
+        }
+    }
+    const catalogIds = ctx.atcCatalog.map((e) => e.id);
+    for (const id of catalogIds) {
+        const entry = ctx.atcCatalog.find((e) => e.id === id);
+        if (entry.world === 'main') {
+            assert.ok(
+                !registry.has(id),
+                `MAIN-world module ${id} must not use atcModules`
+            );
+            const src = load(entryFile(entry));
+            assert.ok(
+                src.includes('__atcMainModules'),
+                `MAIN-world module ${id} must register __atcMainModules`
+            );
+            assert.ok(
+                !/chrome\.(runtime|storage|scripting)/.test(src),
+                `MAIN-world module ${id} must not use chrome.* APIs`
+            );
+        } else {
+            assert.ok(
+                registry.has(id),
+                `isolated module ${id} did not call atcModules.register`
+            );
+        }
+    }
 });
 
 test('module init on a contest task page is isolated per module', async () => {
