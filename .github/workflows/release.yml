@@ -16,6 +16,11 @@ on:
         description: "Existing release tag to publish (e.g. v2.0.0-alpha.1)"
         required: true
 
+# Least privilege: verify/build only read; the release job widens to
+# contents:write for `gh release create`.
+permissions:
+  contents: read
+
 env:
   TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
 
