@@ -93,7 +93,7 @@ fn auto_follow_tracks_bin_saves() {
 #[test]
 fn auto_follow_tracks_cli_activity_key() {
     let (_dir, project) = temp_project();
-    // No real problems on disk beyond the fixture: a CLI `ac test b`
+    // No real problems on disk beyond the fixture: a CLI `atc test b`
     // must still pull focus via its `contest/task` activity key.
     let mut s = fixture_state(&["a", "b"]);
     s.sync(&project);

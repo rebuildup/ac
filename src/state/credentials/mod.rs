@@ -145,7 +145,7 @@ pub fn load_session_handle(project: &WorkspaceRoot) -> Option<String> {
 /// importing client observed: it applies only while the store still
 /// holds that same credential (same generation; cookie may have
 /// rotated within it) or is still empty when nothing was stored.
-/// An intervening `ac login`, `ac logout`, or credential expiry
+/// An intervening `atc login`, `atc logout`, or credential expiry
 /// makes the commit a no-op (`Ok(None)`) so a delayed import can
 /// never resurrect or overwrite newer state — the caller retries.
 /// Among concurrent imports the last commit over an unchanged base
@@ -243,7 +243,7 @@ pub(crate) fn save_session_handle_for_generation(
 }
 
 /// Deletes the stored credential unconditionally (explicit
-/// `ac logout`). Missing file is success. Runs under the
+/// `atc logout`). Missing file is success. Runs under the
 /// credentials lock.
 ///
 /// # Errors
@@ -257,7 +257,7 @@ pub fn clear_session(project: &WorkspaceRoot) -> Result<()> {
 /// Deletes the stored credential only while its generation still
 /// matches `expected_generation` — the compare and the delete are
 /// one atomic section, so a credential imported by a concurrent
-/// `ac login` can never be removed by a stale check. A missing file
+/// `atc login` can never be removed by a stale check. A missing file
 /// already satisfies the postcondition and returns `true`; a
 /// different generation returns `false`.
 ///

@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand};
 
 /// AtCoder-dedicated CLI for competitive programming.
 #[derive(Debug, Parser)]
-#[command(name = "ac", version, about, long_about = None)]
+#[command(name = "atc", version, about, long_about = None)]
 pub struct Cli {
     /// Emit machine-readable JSON instead of text.
     #[arg(long, global = true)]
@@ -19,7 +19,7 @@ pub struct Cli {
 /// The eight M1 commands — one system, no aliases.
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Initialize an ac workspace in a directory.
+    /// Initialize an atc workspace in a directory.
     Init {
         /// Target directory (default: current directory).
         dir: Option<PathBuf>,
@@ -62,4 +62,31 @@ pub enum Command {
         #[arg(long)]
         language: Option<String>,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    use super::Cli;
+
+    /// One binary identity: the `[[bin]]` name in Cargo.toml, the
+    /// clap command name, and the reported version must agree —
+    /// release.yml packages `target/*/release/<bin>` under this name.
+    #[test]
+    fn bin_identity_matches_manifest() {
+        let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
+            .expect("read Cargo.toml");
+        let doc = manifest
+            .parse::<toml_edit::DocumentMut>()
+            .expect("parse Cargo.toml");
+        let bin = doc["bin"]
+            .as_array_of_tables()
+            .and_then(|bins| bins.iter().next())
+            .and_then(|t| t["name"].as_str())
+            .expect("[[bin]] name");
+        let cmd = Cli::command();
+        assert_eq!(bin, cmd.get_name());
+        assert_eq!(cmd.get_version(), Some(env!("CARGO_PKG_VERSION")));
+    }
 }

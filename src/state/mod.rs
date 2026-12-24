@@ -1,6 +1,6 @@
-//! Local `ac` state under `.ac/` (design doc §5.4).
+//! Local `atc` state under `.ac/` (design doc §5.4).
 //!
-//! `.ac/` belongs to the ac root — a user-owned collection directory
+//! `.ac/` belongs to the atc root — a user-owned collection directory
 //! or a standalone contest project — and holds only auxiliary state:
 //! settings, the loopback bridge coordinates, the `AtCoder` session
 //! credential, activities, per-problem results, submit locks, and
@@ -38,7 +38,7 @@ pub struct BridgeInfo {
     pub service_token: String,
 }
 
-/// An ac root located on disk: the directory owning `.ac/`.
+/// An atc root located on disk: the directory owning `.ac/`.
 ///
 /// The root is either a collection directory (contest projects are
 /// its children) or a standalone contest project (it is itself a

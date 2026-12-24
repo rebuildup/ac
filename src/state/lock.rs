@@ -1,8 +1,8 @@
 //! Inter-process lock for contest-project mutations / `credentials/session.json`
 //! read-modify-write sections.
 //!
-//! `ac join`/`ac get` rewrite contest packages (manifests, problem
-//! directories) — a sequence another `ac` process can interleave
+//! `atc join`/`atc get` rewrite contest packages (manifests, problem
+//! directories) — a sequence another `atc` process can interleave
 //! with. The same applies to every `session.json` mutation.
 //!
 //! The lock is an OS-level advisory lock (`flock(2)` on Unix,
@@ -64,7 +64,7 @@ pub(crate) fn lock_state(root: &WorkspaceRoot) -> Result<StateLock> {
     acquire(
         &path,
         WAIT_LIMIT,
-        "another ac command is updating workspace state; retry shortly",
+        "another atc command is updating workspace state; retry shortly",
     )
 }
 
@@ -83,7 +83,7 @@ pub(crate) fn lock_credentials(root: &WorkspaceRoot) -> Result<CredentialsLock> 
     acquire(
         &dir.join("session.lock"),
         WAIT_LIMIT,
-        "another ac command is updating credentials; retry shortly",
+        "another atc command is updating credentials; retry shortly",
     )
 }
 
@@ -132,7 +132,7 @@ fn submit_lock(
     acquire(
         &lock_path,
         wait_limit,
-        &format!("another ac submit for {contest}/{task} is in progress; retry shortly"),
+        &format!("another atc submit for {contest}/{task} is in progress; retry shortly"),
     )
 }
 
@@ -209,7 +209,7 @@ fn lock_state_within(root: &WorkspaceRoot, wait_limit: Duration) -> Result<State
     acquire(
         &root.ac_dir.join("workspace.lock"),
         wait_limit,
-        "another ac command is updating workspace state; retry shortly",
+        "another atc command is updating workspace state; retry shortly",
     )
 }
 

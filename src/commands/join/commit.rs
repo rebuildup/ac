@@ -1,4 +1,4 @@
-//! Locked commit phase of `ac join`: collision pre-validation and
+//! Locked commit phase of `atc join`: collision pre-validation and
 //! materialization under the workspace lock (design doc §5.2).
 //!
 //! Split from `join.rs` for the 500-line cap.
@@ -354,8 +354,8 @@ fn existing_entry_names(contest_dir: &std::path::Path) -> Vec<String> {
 
 /// Scans `contest_dir/cases/` for recognized problem directories and
 /// returns the set of contests they claim. Unreadable `problem.json`
-/// entries are not problems ac recognizes; they neither block nor
-/// satisfy a claim (a later `ac get`/manual fix repairs them).
+/// entries are not problems atc recognizes; they neither block nor
+/// satisfy a claim (a later `atc get`/manual fix repairs them).
 fn existing_contests(contest_dir: &std::path::Path) -> std::collections::BTreeSet<String> {
     let mut contests = std::collections::BTreeSet::new();
     let cases_dir = contest_dir.join("cases");

@@ -28,7 +28,7 @@ use jar::{CookieJar, normalize_cookie};
 pub const ATCODER_BASE: &str = "https://atcoder.jp";
 
 /// `User-Agent` sent on every request.
-pub const USER_AGENT: &str = concat!("ac/", env!("CARGO_PKG_VERSION"));
+pub const USER_AGENT: &str = concat!("atc/", env!("CARGO_PKG_VERSION"));
 
 /// Session cookie name managed by the jar.
 pub(crate) const SESSION_COOKIE: &str = "REVEL_SESSION";
@@ -246,7 +246,7 @@ impl Client {
     }
 
     /// Ensures an authenticated session; `Anonymous` maps to a
-    /// user-fixable "run ac login" error.
+    /// user-fixable "run atc login" error.
     ///
     /// # Errors
     ///
@@ -257,7 +257,7 @@ impl Client {
             AuthState::Unknown | AuthState::Anonymous => match self.check_session() {
                 Ok((AuthState::Authenticated, _)) => Ok(()),
                 Ok(_) => Err(AppError::usage(
-                    "not logged in to AtCoder; run `ac login` first",
+                    "not logged in to AtCoder; run `atc login` first",
                 )),
                 Err(err) => Err(err),
             },
@@ -273,8 +273,8 @@ impl Client {
     /// store writes are suppressed while `verifying` is set, so a
     /// rejected candidate cannot clobber the current credential
     /// mid-check. The commit itself is conditional on the credential
-    /// state this client last observed — an intervening `ac login`,
-    /// `ac logout`, or credential expiry fails it instead of
+    /// state this client last observed — an intervening `atc login`,
+    /// `atc logout`, or credential expiry fails it instead of
     /// resurrecting stale state.
     ///
     /// # Errors
@@ -337,7 +337,7 @@ impl Client {
             Some(Ok(None)) => {
                 self.restore_session(previous.as_deref());
                 Err(AppError::usage(
-                    "credential changed while logging in; run `ac login` again",
+                    "credential changed while logging in; run `atc login` again",
                 ))
             }
             // Verified with no cookie in the jar (cannot happen for
@@ -379,7 +379,7 @@ impl Client {
 }
 
 /// Bounded plain-text `GET` for public endpoints outside [`Client`]
-/// (cache fetches, `ac doctor`'s reachability probe): the shared DNS
+/// (cache fetches, `atc doctor`'s reachability probe): the shared DNS
 /// pool, per-operation timeouts, and a total body deadline — the
 /// same guarantees client requests get, without cookies or retries.
 ///

@@ -59,7 +59,7 @@ fn render_left(
     theme: &Theme,
 ) {
     let mut spans = vec![
-        Span::styled(" ac ", theme.primary().add_modifier(Modifier::BOLD)),
+        Span::styled(" atc ", theme.primary().add_modifier(Modifier::BOLD)),
         Span::styled(format!(" {} ", state.root), theme.secondary()),
     ];
     if !state.problems.is_empty() {
@@ -317,7 +317,7 @@ mod tests {
         let mut state = crate::tui::state::fixture_state(&["a"]);
         state.active_contest = Some("abc351".to_owned());
         let theme = Theme::resolve("dark");
-        let backend = TestBackend::new(44, 1);
+        let backend = TestBackend::new(46, 1);
         let mut terminal = Terminal::new(backend).expect("terminal");
         let mut rects = Rects::empty();
         terminal
@@ -327,6 +327,6 @@ mod tests {
             .expect("draw");
         let expected = ratatui::text::Line::from("[abc351 ▾] ").width();
         assert_eq!(usize::from(rects.contest_chip.width), expected);
-        assert_eq!(usize::from(rects.contest_chip.x), 11);
+        assert_eq!(usize::from(rects.contest_chip.x), 12);
     }
 }

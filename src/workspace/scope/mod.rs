@@ -2,7 +2,7 @@
 //! refers to, and how a user-supplied selector maps onto them
 //! (design doc §5.3).
 //!
-//! The boundary is the nearest ancestor owning `.ac/` (the ac root —
+//! The boundary is the nearest ancestor owning `.ac/` (the atc root —
 //! a collection directory or a standalone contest project) plus the
 //! contest packages and problem directories below it. CLI and TUI
 //! share [`scope_here`]; neither has a fallback or alias rule of its
@@ -16,10 +16,10 @@ use crate::state::{AC_DIR_NAME, WorkspaceRoot};
 
 use super::{ContestProject, ProblemRef, is_contest_package, is_symlink, read_problem};
 
-/// What the current directory resolves to inside an ac root.
+/// What the current directory resolves to inside an atc root.
 #[derive(Clone, Debug)]
 pub struct Scope {
-    /// The ac root (`.ac/` owner) found from the cwd.
+    /// The atc root (`.ac/` owner) found from the cwd.
     pub root: WorkspaceRoot,
     /// Resolved scope kind.
     pub kind: ScopeKind,
@@ -28,7 +28,7 @@ pub struct Scope {
 /// Scope kinds, from widest to narrowest.
 #[derive(Clone, Debug)]
 pub enum ScopeKind {
-    /// The ac root itself or a non-package subdirectory of a
+    /// The atc root itself or a non-package subdirectory of a
     /// collection: commands apply across every contest package.
     Collection,
     /// Inside a contest package but outside any problem case
@@ -59,7 +59,7 @@ pub fn find_root(cwd: &Path) -> Option<WorkspaceRoot> {
     None
 }
 
-/// [`find_root`] for the process cwd; errors outside any ac root.
+/// [`find_root`] for the process cwd; errors outside any atc root.
 ///
 /// # Errors
 ///
@@ -69,7 +69,7 @@ pub fn require_root() -> Result<WorkspaceRoot> {
         .map_err(|e| AppError::env(format!("cannot determine current directory: {e}")))?;
     find_root(&cwd).ok_or_else(|| {
         AppError::usage(format!(
-            "not inside an ac workspace ({}); run `ac init` first",
+            "not inside an atc workspace ({}); run `atc init` first",
             cwd.display()
         ))
     })
@@ -300,7 +300,7 @@ fn default_problems(scope: &Scope) -> Result<Vec<ProblemRef>> {
     };
     if problems.is_empty() {
         return Err(AppError::usage(
-            "no joined problems; run `ac join <contest-or-task>` first",
+            "no joined problems; run `atc join <contest-or-task>` first",
         ));
     }
     Ok(problems)
@@ -308,7 +308,7 @@ fn default_problems(scope: &Scope) -> Result<Vec<ProblemRef>> {
 
 /// The collection-wide validated identity index grouped by package
 /// directory — the single deduplicated view shared by scope
-/// resolution, selectors, and `ac join`.
+/// resolution, selectors, and `atc join`.
 /// [`super::list_all_problems`] refuses duplicate `(contest, task)`
 /// claims, so no two problems in one collection can ever share a
 /// `results/`/`submit/` key.

@@ -172,7 +172,7 @@ impl AppState {
         }
         self.sync_profile_fetches(project, now);
         // A session credential without a recorded handle (e.g. the
-        // `/settings` parse missed during `ac login`) leaves the UI
+        // `/settings` parse missed during `atc login`) leaves the UI
         // stuck on "guest"; resolve it once in the background.
         if self.session
             && self.account.is_none()

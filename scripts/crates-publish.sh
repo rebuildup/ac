@@ -42,7 +42,7 @@ fi
 echo "publishing ${pkg} ${ver} (tag ${tag})"
 
 # crates.io rejects requests without a descriptive User-Agent.
-ua="ac-crates-publish (https://github.com/rebuildup/ac; release automation)"
+ua="atc-crates-publish (https://github.com/rebuildup/atc; release automation)"
 
 api="https://crates.io/api/v1/crates/${pkg}/${ver}"
 body="$(mktemp)"

@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "ac bridge",
+  "name": "atc bridge",
   "version": "0.1.0",
-  "description": "AtCoder session bridge for the ac CLI",
+  "description": "AtCoder session bridge for the atc CLI",
   "permissions": ["alarms", "cookies", "scripting", "storage"],
   "host_permissions": [
     "https://atcoder.jp/*",

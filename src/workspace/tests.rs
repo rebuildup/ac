@@ -91,7 +91,7 @@ fn init_rejects_inside_existing_workspace() {
     init_project(&root).expect("init");
     let nested = root.join("abc350");
     let err = init_project(&nested).expect_err("must reject");
-    assert!(err.to_string().contains("existing ac workspace"));
+    assert!(err.to_string().contains("existing atc workspace"));
 }
 
 #[test]
@@ -242,7 +242,7 @@ fn list_problems_rejects_duplicate_task_claims() {
     contest_package(dir.path(), "abc350");
     let contest_dir = dir.path().join("abc350");
     // Two directories claiming the same official task is a collision;
-    // ac never picks one by guess.
+    // atc never picks one by guess.
     write_problem(&contest_dir.join("cases/b"), "abc350", "abc350_a");
     let error = list_problems(&contest_dir).expect_err("duplicate claim must fail");
     assert!(error.to_string().contains("both claiming"), "{error}");
@@ -289,7 +289,7 @@ fn list_problems_refuses_previous_layout_package() {
 fn list_all_problems_refuses_cross_package_identity_collision() {
     let dir = tempfile::tempdir().expect("tempdir");
     // Two contest packages claiming the same official (contest, task)
-    // — e.g. a copied package — is ambiguous; ac refuses rather than
+    // — e.g. a copied package — is ambiguous; atc refuses rather than
     // deduplicating by directory order.
     for name in ["pkg-a", "pkg-b"] {
         let pkg = dir.path().join(name);

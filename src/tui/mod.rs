@@ -1,4 +1,4 @@
-//! Resident interactive dashboard launched by bare `ac` on a TTY.
+//! Resident interactive dashboard launched by bare `atc` on a TTY.
 //!
 //! Dual-path live monitor: every tick the panel re-reads
 //! `.ac/activities/<pid>-<seq>.json` (parallel CLI *and* TUI jobs),
@@ -48,7 +48,7 @@ use crate::workspace::{require_root, scope_here};
 /// Poll interval: file sync + input latency stay under ~150 ms.
 const TICK: Duration = Duration::from_millis(150);
 
-/// Whether bare `ac` may launch the panel: never under `--json`, and
+/// Whether bare `atc` may launch the panel: never under `--json`, and
 /// only when both stdin and stdout are terminals.
 #[must_use]
 pub fn launchable(json: bool) -> bool {

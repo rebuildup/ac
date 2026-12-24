@@ -299,7 +299,7 @@ fn join_refuses_symlinked_cases_dir() {
     let (_dir, project) = temp_root();
     let contest_dir = package_dir(&project.root, "abc351");
     // The package must already be a recognizable contest package —
-    // a stray non-ac directory would make the contest dir itself
+    // a stray non-atc directory would make the contest dir itself
     // foreign (covered by `ensure_adoptable`).
     write_problem(&contest_dir.join("cases/z"), "abc351", "abc351_z");
     fs::create_dir_all(contest_dir.join("cases")).expect("mkdir cases");

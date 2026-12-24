@@ -1,4 +1,4 @@
-//! `ac submit`: POST the solution to `AtCoder` and poll the judge.
+//! `atc submit`: POST the solution to `AtCoder` and poll the judge.
 
 mod judge;
 
@@ -47,7 +47,7 @@ pub(crate) struct SubmitReport {
     pub elapsed: Duration,
 }
 
-/// Runs `ac submit [problem] [--language PATTERN]`.
+/// Runs `atc submit [problem] [--language PATTERN]`.
 ///
 /// # Errors
 ///
@@ -206,15 +206,15 @@ fn submit_solution_inner(
     ];
 
     let route = if form.turnstile_sitekey.is_some() {
-        "Chrome extension (Turnstile) → ac CLI direct POST"
+        "Chrome extension (Turnstile) → atc CLI direct POST"
     } else {
-        "ac CLI direct POST"
+        "atc CLI direct POST"
     }
     .to_owned();
     crate::activity::publish_route(&route);
     if let Some(sitekey) = form.turnstile_sitekey.clone() {
         note(
-            "submit route: Chrome extension mints the Turnstile token; ac posts the submission directly",
+            "submit route: Chrome extension mints the Turnstile token; atc posts the submission directly",
         );
         let token = acquire_turnstile(root, &problem, &sitekey, phase, note)?;
         fields.push(("cf-turnstile-response".to_owned(), token));
@@ -317,7 +317,7 @@ fn await_turnstile(
         if !woken && started.elapsed() >= WAKE_GRACE {
             woken = true;
             note(&format!(
-                "opening the problem page to wake the MV3 extension for Turnstile — the submission itself is posted directly by ac; you can close that tab once authentication completes\n{wake_url}"
+                "opening the problem page to wake the MV3 extension for Turnstile — the submission itself is posted directly by atc; you can close that tab once authentication completes\n{wake_url}"
             ));
             if let Err(err) = crate::browser::open_url(wake_url) {
                 note(&format!(
@@ -327,7 +327,7 @@ fn await_turnstile(
         }
         if Instant::now() >= deadline {
             return Err(AppError::env(format!(
-                "timed out waiting for the browser Turnstile token; the ac extension must be loaded (chrome://extensions → Load unpacked → {}) and an atcoder.jp tab open\nif the extension is installed, open this URL in that browser and retry:\n{wake_url}",
+                "timed out waiting for the browser Turnstile token; the atc extension must be loaded (chrome://extensions → Load unpacked → {}) and an atcoder.jp tab open\nif the extension is installed, open this URL in that browser and retry:\n{wake_url}",
                 extension_dir.display()
             )));
         }
