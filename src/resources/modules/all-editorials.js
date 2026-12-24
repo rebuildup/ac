@@ -30,6 +30,9 @@
     let observer = null;
     let queueTimer = null;
     let active = false;
+    // Incremented on every init/destroy so an in-flight fetch from a
+    // previous generation can never render into the new one.
+    let generation = 0;
     const pending = new Set();
     const injected = [];
     let styleEl = null;
@@ -71,9 +74,9 @@
         injected.push(div);
     }
 
-    async function loadEditorial(link) {
+    async function loadEditorial(link, gen) {
         const [content, history] = await fetchEditorial(link);
-        if (!active) return;
+        if (!active || gen !== generation) return;
         renderEditorial(link, content, history);
     }
 
@@ -83,7 +86,8 @@
         if (next.done) return;
         const link = next.value;
         pending.delete(link);
-        loadEditorial(link)
+        const gen = generation;
+        loadEditorial(link, gen)
             .catch((ex) =>
                 console.warn(`[atc-module:${ID}] editorial load failed`, link.href, ex)
             )
@@ -113,6 +117,7 @@
     atcModules.register(ID, {
         init() {
             active = true;
+            generation += 1;
             const path = window.location.pathname || '';
             if (!/^\/contests\/[^/]+\/editorial\/?(\?.*)?$/.test(path)) return;
             ensureStyle();
@@ -127,6 +132,7 @@
         },
         destroy() {
             active = false;
+            generation += 1;
             if (observer) {
                 observer.disconnect();
                 observer = null;

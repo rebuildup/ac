@@ -21,16 +21,18 @@
 //    ?graph=rank / ?graph=dist / /history / /json is replicated in
 //    shouldRun(); AtCoder's default profile page is now the rank
 //    graph, so the module effectively activates on ?graph=rating.
-//  - Upstream ran at document-start; injection here happens shortly
-//    after DOMContentLoaded via the service worker, still ahead of
-//    the window load event the official graph binds to. The
-//    official-init blocking hooks are kept verbatim.
-//  - destroy() removes the ticker listener, injected buttons,
-//    published stages and window globals, stops the data watcher,
-//    and restores the patched window.addEventListener / jQuery
-//    hooks. The official rating graph cannot be redrawn in-place
-//    (its init was deliberately blocked, as upstream did); it
-//    returns on the next page load — upstream had no disable path.
+//  - Upstream replaced the official canvases with clones and blocked
+//    the official graph init so its combined graph could take over.
+//    This port is non-destructive instead: the official init hooks
+//    are NOT installed, the official #ratingGraph/#ratingStatus
+//    canvases and their easeljs stage are never touched, and the
+//    module draws on its own canvas pair inserted next to them.
+//    Ticker listeners are removed by identity only — the shared
+//    createjs.Ticker 'tick' list is never cleared — so other page
+//    listeners keep running. destroy() removes only module-owned
+//    nodes, listeners and globals; the official graph and any other
+//    listeners keep working in the same document (OFF -> ON -> OFF
+//    needs no reload).
 
 'use strict';
 
@@ -100,77 +102,6 @@
         try {
             window.localStorage.setItem(key, JSON.stringify(value));
         } catch {}
-    }
-
-    // --- official-init blocking hooks (verbatim from upstream) ---------
-
-    function disableOfficialInit() {
-        const jq = window.$ || window.jQuery;
-
-        if (jq && jq.fn) {
-            if (jq.fn.load && !jq.fn.load.__perfGraphHooked) {
-                const originalLoad = jq.fn.load;
-                const hooked = function (url) {
-                    if (this[0] === window && typeof url === 'function') {
-                        return this;
-                    }
-                    return originalLoad.apply(this, arguments);
-                };
-                hooked.__perfGraphHooked = true;
-                hooked.__perfGraphOriginal = originalLoad;
-                jq.fn.load = hooked;
-            }
-
-            if (jq.fn.on && !jq.fn.on.__perfGraphHooked) {
-                const originalOn = jq.fn.on;
-                const hooked = function (types) {
-                    if (
-                        this[0] === window &&
-                        typeof types === 'string' &&
-                        types.includes('load')
-                    ) {
-                        return this;
-                    }
-                    return originalOn.apply(this, arguments);
-                };
-                hooked.__perfGraphHooked = true;
-                hooked.__perfGraphOriginal = originalOn;
-                jq.fn.on = hooked;
-            }
-        }
-
-        if (!window.__nativeLoadHooked) {
-            const originalAddEventListener = window.addEventListener;
-            window.addEventListener = function (type, listener, _options) {
-                if (
-                    type === 'load' &&
-                    listener &&
-                    typeof listener === 'function'
-                ) {
-                    if (
-                        listener.toString().includes('init') ||
-                        listener.name === 'init'
-                    ) {
-                        return;
-                    }
-                }
-                return originalAddEventListener.apply(this, arguments);
-            };
-            window.__nativeLoadHooked = true;
-            window.__atcOriginalAddEventListener = originalAddEventListener;
-        }
-
-        return !!(jq && jq.fn && jq.fn.load && jq.fn.load.__perfGraphHooked);
-    }
-
-    function armOfficialInitBlock() {
-        const timer = setInterval(() => {
-            disableOfficialInit();
-            if (document.readyState === 'complete') {
-                setTimeout(() => clearInterval(timer), 1000);
-            }
-        }, 1);
-        track(() => clearInterval(timer));
     }
 
     // Page-embedded rating_history may not be parsed yet; poll for it.
@@ -272,6 +203,10 @@
         const LIFE_MAX = 30;
 
         let stageGraph, stageStatus;
+        // Module-owned canvas pair; the official #ratingGraph /
+        // #ratingStatus elements are never modified.
+        let canvasGraphEl = null;
+        let canvasStatusEl = null;
 
         let panelShape, borderShape;
         let chartContainer, lineShape, vertexShapes, highestShape;
@@ -312,6 +247,40 @@
             btnOff: currentLang === 'EN' ? 'Performance Graph: OFF' : 'パフォーマンスグラフ: OFF',
             btnDownload: currentLang === 'EN' ? 'Download Image' : '画像をダウンロード',
         };
+
+        // Lazily creates the module-owned canvas pair next to the
+        // official canvases. The official elements stay untouched so
+        // the page's own graph keeps rendering; our canvases are the
+        // only nodes this module adds to the graph area.
+        function ensureModuleCanvases() {
+            const officialGraph = document.getElementById('ratingGraph');
+            const officialStatus = document.getElementById('ratingStatus');
+            if (
+                !officialGraph ||
+                !officialStatus ||
+                !officialGraph.parentNode ||
+                !officialStatus.parentNode
+            ) {
+                return false;
+            }
+            if (!canvasGraphEl || !canvasGraphEl.isConnected) {
+                canvasGraphEl = document.createElement('canvas');
+                canvasGraphEl.id = 'atcPerfGraphCanvas';
+                officialGraph.parentNode.insertBefore(
+                    canvasGraphEl,
+                    officialGraph.nextSibling
+                );
+            }
+            if (!canvasStatusEl || !canvasStatusEl.isConnected) {
+                canvasStatusEl = document.createElement('canvas');
+                canvasStatusEl.id = 'atcPerfStatusCanvas';
+                officialStatus.parentNode.insertBefore(
+                    canvasStatusEl,
+                    officialStatus.nextSibling
+                );
+            }
+            return true;
+        }
 
         function initStage(stage, canvas, baseWidth, baseHeight) {
             const dpr = window.devicePixelRatio || 1;
@@ -995,19 +964,12 @@
                 return;
             }
 
-            const oldGraph = document.getElementById('ratingGraph');
-            const oldStatus = document.getElementById('ratingStatus');
-            let canvasGraph = oldGraph;
-            let canvasStatus = oldStatus;
-            if (oldGraph && oldStatus) {
-                const newGraph = oldGraph.cloneNode(true);
-                const newStatus = oldStatus.cloneNode(true);
-                oldGraph.parentNode.replaceChild(newGraph, oldGraph);
-                oldStatus.parentNode.replaceChild(newStatus, oldStatus);
-                canvasGraph = newGraph;
-                canvasStatus = newStatus;
-            }
-            if (!canvasGraph || !canvasStatus) return;
+            // Draw on the module-owned canvas pair; the official
+            // #ratingGraph/#ratingStatus elements are never cloned,
+            // replaced or cleared.
+            if (!ensureModuleCanvases()) return;
+            const canvasGraph = canvasGraphEl;
+            const canvasStatus = canvasStatusEl;
 
             const graphCtx = canvasGraph.getContext('2d');
             if (graphCtx) graphCtx.clearRect(0, 0, canvasGraph.width, canvasGraph.height);
@@ -1043,8 +1005,8 @@
 
             stageGraph = new cj.Stage(canvasGraph);
             stageStatus = new cj.Stage(canvasStatus);
-            window.stageGraph = stageGraph;
-            window.stageStatus = stageStatus;
+            window.__atcPerfStageGraph = stageGraph;
+            window.__atcPerfStageStatus = stageStatus;
 
             initStage(stageGraph, canvasGraph, BASE_WIDTH_GRAPH, BASE_HEIGHT_GRAPH);
             initStage(stageStatus, canvasStatus, BASE_WIDTH_STATUS, BASE_HEIGHT_STATUS);
@@ -1088,7 +1050,9 @@
             stageStatus.update();
 
             cj.Ticker.setFPS(60);
-            cj.Ticker.removeAllEventListeners('tick');
+            // Never clear the shared ticker: only our own listener is
+            // removed (above, by identity) so page/other-extension
+            // listeners survive.
             function handleTick() {
                 updateParticles();
                 if (stageStatus) stageStatus.update();
@@ -1147,8 +1111,8 @@
                     newDownloadBtn.textContent = LOCALIZED_TEXT.btnDownload;
 
                     newDownloadBtn.addEventListener('click', function () {
-                        const canvasStatus = document.getElementById('ratingStatus');
-                        const canvasGraph = document.getElementById('ratingGraph');
+                        const canvasStatus = canvasStatusEl;
+                        const canvasGraph = canvasGraphEl;
 
                         if (canvasStatus && canvasGraph) {
                             const combinedCanvas = document.createElement('canvas');
@@ -1289,7 +1253,6 @@
             if (active || !shouldRun()) return;
             active = true;
             teardownFns = [];
-            armOfficialInitBlock();
             main().catch((error) =>
                 console.warn('[atc-main:perf-graph] init failed', error)
             );
@@ -1314,11 +1277,10 @@
                 } catch {}
                 window.__atcPerfGraphTicker = null;
             }
-            // Clear our render so the (cloned) canvases go blank; the
-            // official graph cannot be redrawn in-place because its
-            // init was deliberately blocked — it comes back on the
-            // next page load, same as upstream's no-disable design.
-            for (const key of ['stageGraph', 'stageStatus']) {
+            // Drop our stages and canvas pair; the official
+            // #ratingGraph/#ratingStatus elements were never modified,
+            // so the page's own graph keeps rendering untouched.
+            for (const key of ['__atcPerfStageGraph', '__atcPerfStageStatus']) {
                 const stage = window[key];
                 if (stage) {
                     try {
@@ -1330,23 +1292,18 @@
                     window[key] = null;
                 }
             }
+            for (const el of [canvasGraphEl, canvasStatusEl]) {
+                if (el) {
+                    try {
+                        el.remove();
+                    } catch {}
+                }
+            }
+            canvasGraphEl = null;
+            canvasStatusEl = null;
+            stageGraph = null;
+            stageStatus = null;
             delete window.__customInit;
-            // Restore the page globals we patched so a disabled module
-            // leaves no trace; re-enable re-arms the hooks.
-            if (window.__atcOriginalAddEventListener) {
-                window.addEventListener = window.__atcOriginalAddEventListener;
-                window.__atcOriginalAddEventListener = null;
-                delete window.__nativeLoadHooked;
-            }
-            const jq = window.$ || window.jQuery;
-            if (jq && jq.fn) {
-                if (jq.fn.load && jq.fn.load.__perfGraphOriginal) {
-                    jq.fn.load = jq.fn.load.__perfGraphOriginal;
-                }
-                if (jq.fn.on && jq.fn.on.__perfGraphOriginal) {
-                    jq.fn.on = jq.fn.on.__perfGraphOriginal;
-                }
-            }
         }
 
         // Publish the lifecycle hooks so onConfig can drive boot /

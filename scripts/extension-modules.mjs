@@ -273,33 +273,29 @@ await checkPage(
         results.offCheck = { error: 'no isolated context' };
     }
     if (disabled) {
+        // The module framework tears the module down synchronously via
+        // destroy(); no reload needed to observe OFF state.
         await sleep(500);
-        await client.send('Page.reload', { ignoreCache: true });
-        const ctxId2 = await isolatedContext(client);
-        if (ctxId2 !== null) {
-            results.offCheck = {
-                dropdownAbsent: await evaluate(
-                    client,
-                    `!document.querySelector('.atcoder-dropdown-tasks')`,
-                    ctxId2
-                ).catch((e) => `ERROR: ${e.message}`),
-                allOpenStillThere: await evaluate(
-                    client,
-                    `[...document.querySelectorAll('.nav.nav-tabs a')].some(a => a.textContent.includes('全ての問題'))`,
-                    ctxId2
-                ).catch((e) => `ERROR: ${e.message}`),
-            };
-            judge('offCheck', 'dropdownAbsent', results.offCheck.dropdownAbsent, {});
-            judge('offCheck', 'allOpenStillThere', results.offCheck.allOpenStillThere, {});
-            // Re-enable for cleanliness.
-            await evaluate(
+        results.offCheck = {
+            dropdownAbsent: await evaluate(
                 client,
-                `atcSettings.setModule('dropdown-tasks', { enabled: true })`,
-                ctxId2
-            ).catch(() => {});
-        } else {
-            results.offCheck = { error: 'no isolated context after reload' };
-        }
+                `!document.querySelector('.atcoder-dropdown-tasks')`,
+                ctxId
+            ).catch((e) => `ERROR: ${e.message}`),
+            allOpenStillThere: await evaluate(
+                client,
+                `[...document.querySelectorAll('.nav.nav-tabs a')].some(a => a.textContent.includes('全ての問題'))`,
+                ctxId
+            ).catch((e) => `ERROR: ${e.message}`),
+        };
+        judge('offCheck', 'dropdownAbsent', results.offCheck.dropdownAbsent, {});
+        judge('offCheck', 'allOpenStillThere', results.offCheck.allOpenStillThere, {});
+        // Re-enable for cleanliness.
+        await evaluate(
+            client,
+            `atcSettings.setModule('dropdown-tasks', { enabled: true })`,
+            ctxId
+        ).catch(() => {});
     }
     console.log('--- offCheck ---');
     console.log(JSON.stringify(results.offCheck, null, 2));

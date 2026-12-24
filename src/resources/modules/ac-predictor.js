@@ -44,6 +44,10 @@
     // the page.
     const trackedObservers = new Set();
     const trackedListeners = [];
+    // Bumped on every module init/destroy; async continuations capture
+    // the generation they started in and must not write to the DOM
+    // once it changes (OFF -> ON cannot be polluted by stale work).
+    let generation = 0;
     function trackObserver(observer) {
         trackedObservers.add(observer);
         return observer;
@@ -952,8 +956,9 @@ async function modifyStandingsRow(row, results) {
         ratingCell.append("-");
     }
     else {
+        const gen = generation;
         const result = await results(userScreenName);
-        if (!globalThis.__atcPredictorActive) return;
+        if (!globalThis.__atcPredictorActive || gen !== generation) return;
         perfCell.append(getPerfElem(result));
         ratingCell.append(getRatingElem(result));
     }
@@ -1852,6 +1857,7 @@ if (mode === "full" && isExtendedStandingsPage()) {
                     ? 'minimal'
                     : 'full';
             globalThis.__atcPredictorActive = true;
+            generation += 1;
             try {
                 runAcPredictor(mode);
             } catch (error) {
@@ -1860,6 +1866,7 @@ if (mode === "full" && isExtendedStandingsPage()) {
         },
         destroy() {
             globalThis.__atcPredictorActive = false;
+            generation += 1;
             for (const observer of trackedObservers) observer.disconnect();
             trackedObservers.clear();
             for (const { target, type, fn, options } of trackedListeners.splice(0)) {

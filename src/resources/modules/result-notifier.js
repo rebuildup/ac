@@ -35,6 +35,11 @@
     let timer = null;
     let focusTimer = null;
     let active = false;
+    // Bumped on init/destroy: an in-flight reloadAllWJ from a previous
+    // generation must not reschedule the poll timer or notify into
+    // the new generation's container.
+    let generation = 0;
+    let pollGeneration = 0;
     let lastNotifiedAt = null;
     let lastFocusedAt = INF;
     let container = null;
@@ -108,7 +113,7 @@
     }
 
     function notify(problemNameHtml, contestName, id, resultStatus, label, execTime, usedMemory) {
-        if (!active || !container) return;
+        if (!active || !container || pollGeneration !== generation) return;
         const div = document.createElement('div');
         div.className = 'atc-result-notification';
         div.innerHTML =
@@ -185,7 +190,9 @@
 
     async function reloadAllWJ() {
         timer = null;
-        if (!active) return;
+        const gen = generation;
+        pollGeneration = gen;
+        if (!active || gen !== generation) return;
         if (
             !lastNotifiedAt ||
             Date.now() > lastNotifiedAt + CONTAINER_TTL_MS
@@ -211,9 +218,12 @@
                 continue;
             }
             await reloadWJOnContest(contestName, entry);
+            if (gen !== generation) return;
         }
         saveWJ();
-        if (timer === null) timer = setTimeout(reloadAllWJ, POLL_MS);
+        if (gen === generation && timer === null) {
+            timer = setTimeout(reloadAllWJ, POLL_MS);
+        }
     }
 
     function collectWJ() {
@@ -268,6 +278,8 @@
     atcModules.register(ID, {
         init() {
             active = true;
+            generation += 1;
+            pollGeneration = generation;
             ensureStyle();
             collectWJ();
             container = document.createElement('div');
@@ -283,6 +295,7 @@
         },
         destroy() {
             active = false;
+            generation += 1;
             clearTimeout(timer);
             timer = null;
             clearTimeout(focusTimer);
