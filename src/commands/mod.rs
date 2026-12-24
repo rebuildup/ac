@@ -3,6 +3,7 @@
 //! stdout.
 
 pub mod doctor;
+pub mod extension;
 pub mod get;
 pub mod init;
 pub mod join;

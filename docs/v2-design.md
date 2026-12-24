@@ -31,7 +31,7 @@ TUI は非目標ではない。CLI と対等な操作経路として実装済み
 | v0.5.0 の敗因(実測) | v2 での構造的排除 |
 | --- | --- |
 | `daemon.rs` 550 KB + UDS IPC + 常駐プロセス | 常駐デーモンを廃止。loopback bridge はコマンド実行中だけ存在する in-process サーバ(§6)。TUI の並列ジョブもプロセス内スレッド + `.atc/` ファイル契約で、daemon/IPC を持たない(§8) |
-| `cli.rs` 7,520 行 / 18 enum、`tui/interaction.rs` 279 KB、TUI 計 778 KB | CLI は 8 コマンド・単一 enum。1 ファイル 500 行上限を CI で強制(§10)。TUI は責務ごとのモジュール分割(`tui/{layout,theme,input,worker,overlays,widgets,render,state}`)で同上限を守る(§8) |
+| `cli.rs` 7,520 行 / 18 enum、`tui/interaction.rs` 279 KB、TUI 計 778 KB | CLI は 9 コマンド・単一 enum。1 ファイル 500 行上限を CI で強制(§10)。TUI は責務ごとのモジュール分割(`tui/{layout,theme,input,worker,overlays,widgets,render,state}`)で同上限を守る(§8) |
 | 旧階層 CLI と新 CLI、`PerProblem`/`SinglePackage` の二重レイアウト併存 | コマンド体系 1 系統・ワークスペース構造 1 種類のみ。旧経路・互換層・移行コードを持たない(§4, §5, §10) |
 | Charon 8 クレート等の過剰インフラがコアを密結合 | 拡張はコアと完全分離し、別パッケージ/別リポジトリとしてのみ扱う(§7) |
 | `docs/verification/` 565 ファイルの自動証跡、実機未検証 | 完了状態を独立に記録し、人間実機受入を合格扱いしない。自動証跡の量産を禁止(§10) |
@@ -56,8 +56,8 @@ TUI は非目標ではない。CLI と対等な操作経路として実装済み
   ```text
   src/
     main.rs            # エントリのみ(引数解釈・dispatch・exit code)
-    cli.rs             # clap 定義(8 コマンド + global --json)
-    commands/          # init/doctor/login/logout/join/get/test/submit
+    cli.rs             # clap 定義(9 コマンド + global --json)
+    commands/          # init/doctor/login/extension/logout/join/get/test/submit
     atcoder.rs         # AtCoder ページ取得・提出・結果 polling
     parse/             # problem/site/submit の HTML・JSON 解析
     http/              # ureq ラッパ・cookie jar・応答分類
@@ -101,6 +101,7 @@ help を表示する。
 | `atc init [dir]` | collection/contest の atc 状態初期化 | `.atc/`(config/credentials/activities/results/cache/locks)のみ生成。`Cargo.toml`・`src/`・`cases/` は作らない。祖先に `.atc/` があれば拒否。次は `atc join` と案内 |
 | `atc doctor` | 環境診断 | 実行中バイナリのフルパスと PATH 上の解決結果、同名 `atc*` 実行ファイルの競合(PATHEXT sibling を含む)、ブラウザ検出、`.atc/` 書込可否、拡張状態を一覧 |
 | `atc login` | AtCoder ログイン | ペアリング URL を必ず表示。ブラウザを開けた場合も同 URL を表示。未検出時は URL のみ提示し待機。完了時はアカウント名を表示 |
+| `atc extension` | 拡張 export | 同梱 MV3 拡張を `.atc/browser-extension/` へ書き出しパスを表示。login・ネットワーク不要。`atc login` と同一の export 処理。`--json` は `{path, files}` |
 | `atc logout` | 資格情報破棄 | 削除した credential の種別のみ表示 |
 | `atc join <target>` | 問題準備 | target はコンテスト ID(`abc350`)・問題参照(`abc350_a`)・task URL・問題 URL。collection cwd で実行し `<root>/<contest>/` の独立パッケージを生成/更新(§5)。コンテスト指定で配下全問題を一括準備。終了済みコンテストは `/register` POST を投げず practice として扱う(§5)。次は `atc test` と案内 |
 | `atc get [problem]` | 再取得 | `cases/` サンプルと `problem.json` 制約の更新。`src/<label>.rs`・ユーザーケースは保持。差分があれば変更ファイル一覧 |
@@ -476,6 +477,41 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
   待ち、応答がなければ `#atc-turnstile=` 付き URL を端末に表示して
   待機する。一定時間応答がない場合はハングせず明確なエラーを返す。
 
+### ページ補助モジュール(#37 / release-3.1.0)
+
+同一の単一 MV3 拡張に、bridge とは独立した AtCoder ページ補助
+機能をモジュールとして載せる。bridge(login/submit)の pairing・
+認証・`chrome.storage.session` の契約は変更しない。
+
+- 配布は `atc extension` が書き出す `.atc/browser-extension/`
+  のみ。利用者は chrome://extensions で 1 回 load unpacked し、
+  更新時は同じディレクトリを reload する。プロジェクトごとの
+  個別拡張や Tampermonkey の併用を要求しない。
+- 構成: `catalog.js`(モジュール metadata の唯一の一覧)、
+  `settings.js`(`chrome.storage.local` の `atc.settings` への
+  読み書きと既定値 merge)、`modules.js`(content script 内の
+  registry/lifecycle)、`modules/<id>.js`(機能本体)、
+  `options.html`/`options.js`(拡張の options ページ)。
+- 各モジュールは catalog entry(id/title/description/
+  defaultEnabled/requiresPermission/urlPrefixes/排他 modes)
+  と behavior 登録の組で定義し、URL scope・初期化/解除・設定を
+  独立に持つ。既存有効項目は基本 ON、権限同意が必要なものは
+  明示 opt-in(既定 OFF)。設定は extension-local に保存され
+  reload 後も保全され、別タブの options 変更は
+  `storage.onChanged` 経由で実行中ページへ再適用される。
+- モジュールは login/bridge/CLI 実行中でなくても独立稼働し、
+  init/destroy の失敗はモジュール単位で隔離して bridge と他
+  モジュールを阻害しない。
+- remote JS の取得・eval・汎用 userscript 実行機構、広域な
+  host permission、cookie/session/token のモジュールへの受け渡し、
+  任意 URL/localhost 宛ての通信 proxy は導入しない。外部接続が
+  必要な機能は catalog で接続先を明示し、公式ページが公開する
+  情報の範囲に限定する(#37 安全契約)。
+- `src/resources/` 配下の全ファイルは `browser.rs` の
+  `EXTENSION_FILES` に含め、manifest/html からの参照と
+  ファイル集合の一致をテストで強制する。manifest version は
+  crate version と一致させる。
+
 ### プラットフォーム差分
 
 - ファイルロック・atomic write はクロスプラットフォーム実装
@@ -708,8 +744,8 @@ quality-gate スキルの worker / integration / release の責務分離に
 
 - **Worker gate(高速 feedback)**: `cargo fmt --all -- --check`、
   `cargo clippy --all-targets -- -D warnings`、`cargo test`、
-  500 行上限。拡張 JS(`src/resources/*.js`)を触れた変更は
-  `node --check` も対象。
+  500 行上限。拡張 JS(`src/resources/` 配下)を触れた変更は
+  `node --check` と `node --test tests/extension/` も対象。
 - **Ticket integration gate**: clean candidate で上記に加え、
   変更 surface に応じた最小限の追加検証(ブラウザ/bridge/拡張・
   配布 packaging・プラットフォーム固有経路に触れる場合は該当
@@ -835,8 +871,9 @@ synthetic merge commit を `release-2-0-0` に作り、そこから
 
 - bridge port: `bridge.json` へ永続化、bind 失敗時のみ ephemeral
   退避(§5, §6)。
-- 拡張配布: project-local 自動 export + load unpacked を通常
-  経路とし、ストア公開は非目標(§1, §6)。
+- 拡張配布: `atc extension` / `atc login` による project-local
+  export + load unpacked を通常経路とし、ストア公開は非目標
+  (#37 の単一拡張モジュール統合を含む。§6)(§1, §6)。
 - join のデータ源: `atcoder.jp/contests/` HTML、問題ページ、
   kenkoooo の problem-models / submissions API(§5, §8)。
 - crate `version` = tag = GitHub Release version の一致契約と

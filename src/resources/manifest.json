@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "atc bridge",
-  "version": "0.1.0",
-  "description": "AtCoder session bridge for the atc CLI",
+  "name": "atc",
+  "version": "3.0.0",
+  "description": "AtCoder companion for the atc CLI: session bridge and page-assist modules",
   "permissions": ["alarms", "cookies", "scripting", "storage"],
   "host_permissions": [
     "https://atcoder.jp/*",
@@ -12,10 +12,14 @@
     "service_worker": "background.js"
   },
   "action": {},
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
+  },
   "content_scripts": [
     {
       "matches": ["https://atcoder.jp/*"],
-      "js": ["content.js"],
+      "js": ["catalog.js", "settings.js", "modules.js", "content.js"],
       "run_at": "document_start",
       "all_frames": false
     }

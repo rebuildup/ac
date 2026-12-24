@@ -31,9 +31,9 @@ silently tolerating drift.
 - Synchronous HTTP only (`ureq`). No async runtime, no resident
   daemon, no UDS/named-pipe IPC. The loopback bridge lives only for
   the duration of a command that needs it.
-- One CLI system: `init`, `doctor`, `login`, `logout`, `join`, `get`,
-  `test`, `submit`, plus bare `atc` launching the TUI on a TTY.
-  No compatibility layers or deprecated aliases.
+- One CLI system: `init`, `doctor`, `login`, `extension`, `logout`,
+  `join`, `get`, `test`, `submit`, plus bare `atc` launching the TUI
+  on a TTY. No compatibility layers or deprecated aliases.
 - CLI and TUI are equal, bidirectional paths over the same
   `commands::*` cores and `.atc/` state — never fork behavior between
   them (design doc §8).

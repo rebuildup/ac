@@ -133,10 +133,7 @@ fn extension_check(project: &WorkspaceRoot) -> Check {
             "exported under .atc/browser-extension".to_owned(),
         )
     } else {
-        Check::warn(
-            "extension",
-            "not exported (run `atc login` once)".to_owned(),
-        )
+        Check::warn("extension", "not exported (run `atc extension`)".to_owned())
     }
 }
 

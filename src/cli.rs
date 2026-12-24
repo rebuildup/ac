@@ -16,7 +16,7 @@ pub struct Cli {
     pub command: Option<Command>,
 }
 
-/// The eight M1 commands — one system, no aliases.
+/// The command system — one system, no aliases.
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Initialize an atc workspace in a directory.
@@ -29,6 +29,8 @@ pub enum Command {
     Doctor,
     /// Log in to `AtCoder` via the browser bridge extension.
     Login,
+    /// Export the bundled browser extension (no login required).
+    Extension,
     /// Discard the stored `AtCoder` session.
     Logout,
     /// Prepare a contest or a single problem for work.
