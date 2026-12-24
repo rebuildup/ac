@@ -340,6 +340,9 @@ await checkPage(
     await client.send('Page.reload', { ignoreCache: true });
     const ctxId = await isolatedContext(client);
     const out = { fixture: false };
+    for (const p of ['buttonsRendered', 'buttonsRemoved']) {
+        expectProbe('languageButtonsFixture', p, false);
+    }
     if (ctxId !== null) {
         try {
             // The isolated world can exist before <body> is parsed;
@@ -429,13 +432,52 @@ await checkPage(
     await fetch(`http://127.0.0.1:${PORT}/json/close/${target.id}`).catch(() => {});
 }
 
-// 8. all-open real-click check: drive an actual mouse click on the
-//    全ての問題 tab and verify the service worker opens one tab per
-//    official task. First run stubs fetch to fail, proving the
-//    failure label is shown and the control stays retryable; then
-//    the real fetch path opens the real task tabs.
-{
-    const target = await openPage('https://atcoder.jp/contests/abc350/tasks');
+// 8. all-open real-click checks: drive actual mouse clicks on the
+//    全ての問題 tab and verify the service worker opens exactly the
+//    official task set — never a self-reported count. Covers the
+//    failure label + retry, an independent URL-set comparison, the
+//    contest-top and individual-problem pages, the >20 cap, and a
+//    genuine partial open (worker opens a subset, module must show
+//    the N/M label). Every probe is registered before any work so an
+//    early exception reports MISSING rather than silently skipping.
+const ALL_OPEN_CONTEST = 'abc350';
+const ALL_OPEN_PROBES = [
+    'failLabelShown',
+    'failOpenedNoTabs',
+    'okLabelCount',
+    'tabUrlsMatchTasks',
+    'overLimitCapped',
+    'partialLabelShown',
+    'topPageOpensTasks',
+    'problemPageOpensTasks',
+];
+for (const p of ALL_OPEN_PROBES) expectProbe('allOpenClick', p, false);
+
+// Independent expectation: fetch the official tasks page from Node
+// (no page context, no module code) and collect the task URLs in
+// document order, capped the same way the module caps.
+async function expectedTaskUrls(contest) {
+    const res = await fetch(`https://atcoder.jp/contests/${contest}/tasks`);
+    if (!res.ok) throw new Error(`tasks fetch: ${res.status}`);
+    const html = await res.text();
+    const re = new RegExp(
+        `href="(/contests/${contest}/tasks/[^"/?#]+)"`,
+        'g'
+    );
+    const seen = new Set();
+    const urls = [];
+    for (const m of html.matchAll(re)) {
+        const u = `https://atcoder.jp${m[1]}`;
+        if (seen.has(u)) continue;
+        seen.add(u);
+        urls.push(u);
+        if (urls.length >= 20) break;
+    }
+    return urls;
+}
+
+async function allOpenSession(url) {
+    const target = await openPage(url);
     await sleep(2500);
     const client = connect(target.webSocketDebuggerUrl);
     await client.ready;
@@ -443,7 +485,6 @@ await checkPage(
     await client.send('Page.enable');
     await client.send('Page.reload', { ignoreCache: true });
     const ctxId = await isolatedContext(client);
-    const out = {};
     const linkExpr = `[...document.querySelectorAll('.nav.nav-tabs a')].find(a => a.textContent.includes('全ての問題'))`;
     const labelExpr = `(() => { const a = ${linkExpr}; return a ? a.textContent : null; })()`;
 
@@ -478,100 +519,396 @@ await checkPage(
         return new Set(list.map((t) => t.id));
     }
 
-    async function closeNewTabs(before) {
-        const after = await targetIds();
-        const fresh = [...after].filter((id) => !before.has(id));
-        for (const id of fresh) {
-            await fetch(`http://127.0.0.1:${PORT}/json/close/${id}`).catch(() => {});
+    // New tabs can still report about:blank while they navigate;
+    // poll until every fresh page target carries its final URL.
+    async function newTabUrls(before) {
+        const beforeSet = new Set(before);
+        const deadline = Date.now() + 20000;
+        let urls = [];
+        for (;;) {
+            const after = await fetch(`http://127.0.0.1:${PORT}/json/list`).then((r) =>
+                r.json()
+            );
+            urls = after
+                .filter((t) => t.type === 'page' && !beforeSet.has(t.id))
+                .map((t) => t.url);
+            const pending = urls.filter(
+                (u) => !u.startsWith('http')
+            );
+            if (pending.length === 0 || Date.now() > deadline) return urls;
+            await sleep(1000);
         }
-        return fresh.length;
     }
 
-    if (ctxId !== null) {
-        try {
-            await evaluate(
-                client,
-                `atcSettings.setModule('all-open', { enabled: true })`,
-                ctxId
-            );
-            const linkReady = await waitFor(client, `!!(${linkExpr})`, ctxId, 15000);
-            out.linkPresent = linkReady === true;
+    async function closeNewTabs(before) {
+        const after = await targetIds();
+        for (const id of [...after].filter((id) => !before.has(id))) {
+            await fetch(`http://127.0.0.1:${PORT}/json/close/${id}`).catch(() => {});
+        }
+    }
 
-            // --- failure path: stub the tasks fetch to 500 ---
+    async function labelText() {
+        return evaluate(client, labelExpr, ctxId).catch(() => null);
+    }
+
+    return { target, client, ctxId, realClick, targetIds, newTabUrls, closeNewTabs, labelText, linkExpr, labelExpr };
+}
+
+const allOpenOut = {};
+let expectedTaskList = [];
+try {
+    expectedTaskList = await expectedTaskUrls(ALL_OPEN_CONTEST);
+    const expected = expectedTaskList;
+    allOpenOut.expectedCount = expected.length;
+
+    // --- tasks page: failure label, retry, URL-set equality ---
+    {
+        const s = await allOpenSession(
+            `https://atcoder.jp/contests/${ALL_OPEN_CONTEST}/tasks`
+        );
+        allOpenOut.tasks = { url: s.target.url, contextFound: s.ctxId !== null };
+        if (s.ctxId !== null) {
             await evaluate(
-                client,
+                s.client,
+                `atcSettings.setModule('all-open', { enabled: true })`,
+                s.ctxId
+            );
+            allOpenOut.tasks.linkPresent =
+                (await waitFor(s.client, `!!(${s.linkExpr})`, s.ctxId, 15000)) === true;
+
+            // Failure path: stub the tasks fetch to 500.
+            await evaluate(
+                s.client,
                 `(() => {
                     window.__atcOrigFetch = window.fetch;
                     window.fetch = (url, opts) => {
-                        if (String(url).includes('/contests/abc350/tasks')) {
+                        if (String(url).includes('/contests/${ALL_OPEN_CONTEST}/tasks')) {
                             return Promise.resolve(new Response('boom', { status: 500 }));
                         }
                         return window.__atcOrigFetch(url, opts);
                     };
                     return true;
                 })()`,
-                ctxId
+                s.ctxId
             );
-            const beforeFail = await targetIds();
-            await realClick();
+            const beforeFail = await s.targetIds();
+            await s.realClick();
             const failLabel = await waitFor(
-                client,
-                `(() => { const t = ${labelExpr}; return t && t.includes('失敗') ? t : null; })()`,
-                ctxId,
+                s.client,
+                `(() => { const t = ${s.labelExpr}; return t && t.includes('失敗') ? t : null; })()`,
+                s.ctxId,
                 20000
             );
-            out.failLabel = failLabel;
-            out.failOpenedTabs = (await targetIds()).size - beforeFail.size;
-            expectProbe('allOpenClick', 'failLabelShown', false);
-            expectProbe('allOpenClick', 'failOpenedNoTabs', false);
-            judge('allOpenClick', 'failLabelShown', typeof failLabel === 'string', {});
-            judge('allOpenClick', 'failOpenedNoTabs', out.failOpenedTabs === 0, {});
+            allOpenOut.tasks.failLabel = failLabel;
+            allOpenOut.tasks.failNewTabs = (await s.newTabUrls(beforeFail)).length;
 
-            // --- success path: restore fetch, real click again ---
-            await evaluate(client, `window.fetch = window.__atcOrigFetch; true`, ctxId);
-            const beforeOk = await targetIds();
-            await realClick();
+            // Retry with the real fetch: the opened tab URL set must
+            // equal the independently fetched official task set.
+            await evaluate(s.client, `window.fetch = window.__atcOrigFetch; true`, s.ctxId);
+            const beforeOk = await s.targetIds();
+            await s.realClick();
             const okLabel = await waitFor(
-                client,
-                `(() => { const t = ${labelExpr}; return t && /\\d+件オープン/.test(t) ? t : null; })()`,
-                ctxId,
-                40000
+                s.client,
+                `(() => { const t = ${s.labelExpr}; return t && /件オープン/.test(t) ? t : null; })()`,
+                s.ctxId,
+                60000
             );
-            out.okLabel = okLabel;
-            const newTabs = (await targetIds()).size - beforeOk.size;
-            out.newTabs = newTabs;
-            const m = okLabel && /(\d+)\/\d+件オープン|(\d+)件オープン/.exec(okLabel);
-            const claimed = m ? Number(m[1] || m[2]) : null;
-            out.claimedCount = claimed;
-            expectProbe('allOpenClick', 'okLabelCount', false);
-            expectProbe('allOpenClick', 'tabCountMatches', false);
-            judge(
-                'allOpenClick',
-                'okLabelCount',
-                claimed !== null && claimed > 0,
-                {}
+            allOpenOut.tasks.okLabel = okLabel;
+            const openedUrls = await s.newTabUrls(beforeOk);
+            allOpenOut.tasks.openedCount = openedUrls.length;
+            const expectedSet = new Set(expected);
+            const openedSet = new Set(openedUrls);
+            allOpenOut.tasks.urlSetsEqual =
+                openedSet.size === expectedSet.size &&
+                [...openedSet].every((u) => expectedSet.has(u));
+            allOpenOut.tasks.unexpectedUrls = openedUrls.filter(
+                (u) => !expectedSet.has(u)
             );
-            judge(
-                'allOpenClick',
-                'tabCountMatches',
-                claimed !== null && newTabs === claimed,
-                {}
+            await s.closeNewTabs(beforeOk);
+
+            // Over-limit: stub the tasks fetch with 25 synthetic task
+            // links; the module and the worker must both cap at 20.
+            await evaluate(
+                s.client,
+                `(() => {
+                    window.__atcOrigFetch = window.fetch;
+                    const links = Array.from({ length: 25 }, (_, i) =>
+                        '<a href="/contests/${ALL_OPEN_CONTEST}/tasks/t' +
+                        String(i).padStart(2, '0') + '">t</a>').join('');
+                    window.fetch = (url, opts) => {
+                        if (String(url).includes('/contests/${ALL_OPEN_CONTEST}/tasks')) {
+                            // Plain object: Response.url is read-only
+                            // and empty for synthetic responses, but
+                            // the module validates the final URL.
+                            return Promise.resolve({
+                                ok: true,
+                                url: 'https://atcoder.jp/contests/${ALL_OPEN_CONTEST}/tasks',
+                                text: async () =>
+                                    '<html><body>' + links + '</body></html>',
+                            });
+                        }
+                        return window.__atcOrigFetch(url, opts);
+                    };
+                    return true;
+                })()`,
+                s.ctxId
             );
-            await closeNewTabs(beforeOk);
+            const beforeCap = await s.targetIds();
+            await s.realClick();
+            const capLabel = await waitFor(
+                s.client,
+                `(() => { const t = ${s.labelExpr}; return t && /件オープン/.test(t) ? t : null; })()`,
+                s.ctxId,
+                60000
+            );
+            const capUrls = await s.newTabUrls(beforeCap);
+            allOpenOut.tasks.overLimitLabel = capLabel;
+            allOpenOut.tasks.overLimitTabs = capUrls.length;
+            await s.closeNewTabs(beforeCap);
+            await evaluate(s.client, `window.fetch = window.__atcOrigFetch; true`, s.ctxId);
+
+            // Partial failure: truncate the URL list inside the real
+            // sendMessage path so the worker opens a subset; the label
+            // must report opened/total, not pretend full success.
+            await evaluate(
+                s.client,
+                `(() => {
+                    window.__atcOrigSend = chrome.runtime.sendMessage.bind(chrome.runtime);
+                    chrome.runtime.sendMessage = (msg) => {
+                        if (msg && msg.type === 'atc-open-tabs' && Array.isArray(msg.urls)) {
+                            return window.__atcOrigSend({
+                                type: msg.type,
+                                urls: msg.urls.slice(0, 3),
+                            });
+                        }
+                        return window.__atcOrigSend(msg);
+                    };
+                    return chrome.runtime.sendMessage !== window.__atcOrigSend;
+                })()`,
+                s.ctxId
+            );
+            const beforePart = await s.targetIds();
+            await s.realClick();
+            const partLabel = await waitFor(
+                s.client,
+                `(() => { const t = ${s.labelExpr}; return t && /\\/\\d+件オープン/.test(t) ? t : null; })()`,
+                s.ctxId,
+                60000
+            );
+            const partUrls = await s.newTabUrls(beforePart);
+            allOpenOut.tasks.partialLabel = partLabel;
+            allOpenOut.tasks.partialTabs = partUrls.length;
+            allOpenOut.tasks.sendMessageStubbed = partLabel !== null;
+            await s.closeNewTabs(beforePart);
+            await evaluate(
+                s.client,
+                `chrome.runtime.sendMessage = window.__atcOrigSend; true`,
+                s.ctxId
+            );
+        }
+        s.client.ws.close();
+        await fetch(`http://127.0.0.1:${PORT}/json/close/${s.target.id}`).catch(() => {});
+    }
+
+    // --- contest top page and individual problem page ---
+    for (const [key, path] of [
+        ['topPageOpensTasks', `/contests/${ALL_OPEN_CONTEST}`],
+        ['problemPageOpensTasks', `/contests/${ALL_OPEN_CONTEST}/tasks/${ALL_OPEN_CONTEST}_a`],
+    ]) {
+        const s = await allOpenSession(`https://atcoder.jp${path}`);
+        allOpenOut[key] = { url: s.target.url, contextFound: s.ctxId !== null };
+        if (s.ctxId !== null) {
+            await evaluate(
+                s.client,
+                `atcSettings.setModule('all-open', { enabled: true })`,
+                s.ctxId
+            );
+            const ready = await waitFor(
+                s.client,
+                `!!([...document.querySelectorAll('.nav.nav-tabs a')].find(a => a.textContent.includes('全ての問題')))`,
+                s.ctxId,
+                15000
+            );
+            allOpenOut[key].linkPresent = ready === true;
+            const before = await s.targetIds();
+            if (ready === true) {
+                await s.realClick();
+                const label = await waitFor(
+                    s.client,
+                    `(() => { const a = [...document.querySelectorAll('.nav.nav-tabs a')].find(x => x.textContent.includes('全ての問題')); return a && /件オープン/.test(a.textContent) ? a.textContent : null; })()`,
+                    s.ctxId,
+                    60000
+                );
+                const urls = await s.newTabUrls(before);
+                const expectedSet = new Set(expected);
+                allOpenOut[key].label = label;
+                allOpenOut[key].openedCount = urls.length;
+                allOpenOut[key].urlsMatch =
+                    urls.length === expected.length &&
+                    urls.every((u) => expectedSet.has(u));
+                await s.closeNewTabs(before);
+            }
+        }
+        s.client.ws.close();
+        await fetch(`http://127.0.0.1:${PORT}/json/close/${s.target.id}`).catch(() => {});
+    }
+} catch (error) {
+    allOpenOut.error = error.message;
+}
+results.allOpenClick = allOpenOut;
+console.log('--- allOpenClick ---');
+console.log(JSON.stringify(allOpenOut, null, 2));
+
+const t = allOpenOut.tasks || {};
+judge('allOpenClick', 'failLabelShown', typeof t.failLabel === 'string', {});
+judge('allOpenClick', 'failOpenedNoTabs', t.failNewTabs === 0, {});
+judge(
+    'allOpenClick',
+    'okLabelCount',
+    typeof t.okLabel === 'string' && /[1-9]\d*件オープン/.test(t.okLabel),
+    {}
+);
+judge('allOpenClick', 'tabUrlsMatchTasks', t.urlSetsEqual === true, {});
+judge(
+    'allOpenClick',
+    'overLimitCapped',
+    t.overLimitTabs === 20 && /20件オープン/.test(t.overLimitLabel || ''),
+    {}
+);
+judge(
+    'allOpenClick',
+    'partialLabelShown',
+    t.sendMessageStubbed === true &&
+        typeof t.partialLabel === 'string' &&
+        /\/\d+件オープン/.test(t.partialLabel) &&
+        t.partialTabs === 3,
+    {}
+);
+judge('allOpenClick', 'topPageOpensTasks', allOpenOut.topPageOpensTasks?.urlsMatch === true, {});
+judge('allOpenClick', 'problemPageOpensTasks', allOpenOut.problemPageOpensTasks?.urlsMatch === true, {});
+
+// 8b. all-open OFF->ON race: hold the tasks fetch, click, cycle the
+//     module off and on while it is in flight, then release the
+//     stale response. The stale continuation must not open tabs or
+//     write to the rebuilt DOM; a fresh click must still work.
+{
+    const RACE_PROBES = [
+        'staleFetchNoTabs',
+        'staleLabelClean',
+        'reOnRetryOpens',
+    ];
+    for (const p of RACE_PROBES) expectProbe('allOpenRace', p, false);
+    const out = {};
+    const s = await allOpenSession(
+        `https://atcoder.jp/contests/${ALL_OPEN_CONTEST}/tasks`
+    );
+    out.url = s.target.url;
+    out.contextFound = s.ctxId !== null;
+    if (s.ctxId !== null) {
+        try {
+            await evaluate(
+                s.client,
+                `atcSettings.setModule('all-open', { enabled: true })`,
+                s.ctxId
+            );
+            await waitFor(s.client, `!!(${s.linkExpr})`, s.ctxId, 15000);
+            // Hold every tasks fetch; release manually.
+            await evaluate(
+                s.client,
+                `(() => {
+                    window.__atcOrigFetch = window.fetch;
+                    window.__atcHeldFetch = [];
+                    window.fetch = (url, opts) => {
+                        if (String(url).includes('/contests/${ALL_OPEN_CONTEST}/tasks')) {
+                            return new Promise((resolve, reject) => {
+                                window.__atcHeldFetch.push(() =>
+                                    window.__atcOrigFetch(url, opts).then(resolve, reject)
+                                );
+                            });
+                        }
+                        return window.__atcOrigFetch(url, opts);
+                    };
+                    return true;
+                })()`,
+                s.ctxId
+            );
+            const before = await s.targetIds();
+            await s.realClick();
+            // Confirm the fetch is actually in flight before toggling.
+            const held = await waitFor(
+                s.client,
+                `window.__atcHeldFetch && window.__atcHeldFetch.length > 0`,
+                s.ctxId,
+                15000
+            );
+            out.fetchHeld = held === true;
+            // OFF then ON while the stale fetch is still pending.
+            await evaluate(
+                s.client,
+                `atcSettings.setModule('all-open', { enabled: false })`,
+                s.ctxId
+            );
+            await sleep(1200);
+            await evaluate(
+                s.client,
+                `atcSettings.setModule('all-open', { enabled: true })`,
+                s.ctxId
+            );
+            // Wait for the rebuilt tab, then release the stale fetch.
+            const rebuilt = await waitFor(
+                s.client,
+                `(() => { const a = ${s.linkExpr}; return a && a.textContent === '全ての問題'; })()`,
+                s.ctxId,
+                20000
+            );
+            out.tabRebuilt = rebuilt === true;
+            await evaluate(
+                s.client,
+                `(() => { const fns = window.__atcHeldFetch.splice(0); for (const fn of fns) fn(); return fns.length; })()`,
+                s.ctxId
+            );
+            await sleep(3000);
+            const staleUrls = await s.newTabUrls(before);
+            out.staleTabCount = staleUrls.length;
+            out.staleLabel = await s.labelText();
+            // Restore fetch and verify the new generation still opens
+            // the real task set on a fresh click.
+            await evaluate(s.client, `window.fetch = window.__atcOrigFetch; true`, s.ctxId);
+            const beforeRetry = await s.targetIds();
+            await s.realClick();
+            const retryLabel = await waitFor(
+                s.client,
+                `(() => { const t = ${s.labelExpr}; return t && /件オープン/.test(t) ? t : null; })()`,
+                s.ctxId,
+                60000
+            );
+            const retryUrls = await s.newTabUrls(beforeRetry);
+            const expectedSet = new Set(expectedTaskList);
+            out.retryLabel = retryLabel;
+            out.retryCount = retryUrls.length;
+            out.retryUrlsMatch =
+                retryUrls.length === expectedTaskList.length &&
+                retryUrls.every((u) => expectedSet.has(u));
+            await s.closeNewTabs(beforeRetry);
         } catch (error) {
             out.error = error.message;
         }
     } else {
         out.error = 'no isolated context';
-        for (const p of ['failLabelShown', 'failOpenedNoTabs', 'okLabelCount', 'tabCountMatches']) {
-            expectProbe('allOpenClick', p, false);
-        }
     }
-    results.allOpenClick = out;
-    console.log('--- allOpenClick ---');
+    s.client.ws.close();
+    await fetch(`http://127.0.0.1:${PORT}/json/close/${s.target.id}`).catch(() => {});
+    results.allOpenRace = out;
+    console.log('--- allOpenRace ---');
     console.log(JSON.stringify(out, null, 2));
-    client.ws.close();
-    await fetch(`http://127.0.0.1:${PORT}/json/close/${target.id}`).catch(() => {});
+    judge('allOpenRace', 'staleFetchNoTabs', out.staleTabCount === 0, {});
+    judge(
+        'allOpenRace',
+        'staleLabelClean',
+        out.staleLabel === '全ての問題',
+        {}
+    );
+    judge('allOpenRace', 'reOnRetryOpens', out.retryUrlsMatch === true, {});
 }
 
 // 9. user-colorizer fixture: fabricate a submissions table + stub

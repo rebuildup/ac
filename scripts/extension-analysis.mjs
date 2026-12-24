@@ -134,20 +134,63 @@ const verdicts = []; // { section, probe, ok, value }
 const expectedProbes = new Set();
 const judgedProbes = new Set();
 
+// Strict per-probe verdicts: every probe declares the exact shape its
+// value must have. undefined, exceptions, missing values, empty
+// strings, SKIP markers and wrong types all fail — a probe can never
+// pass by accident. A probe without an entry here fails closed.
+const PROBE_CHECKS = {
+    'tasks.notifierContainer': (v) => v === true,
+    'tasks.predictorActive': (v) => v === true,
+    'standingsAnalysis.moduleRegistered': (v) => v === true,
+    'standingsAnalysis.acsaTable': (v) => v === true,
+    'standingsAnalysis.acsaRows': (v) => v === true,
+    'perfgraph.moduleLoaded': (v) => v === true,
+    'perfgraph.onoffButton': (v) => v === true,
+    'perfgraph.downloadButton': (v) => v === true,
+    'perfgraph.perfStageDrawn': (v) => v === true,
+    'perfgraph.predictorElems': (v) =>
+        typeof v === 'number' && Number.isFinite(v) && v >= 1,
+    'perfgraphOff.moduleConfigDisabled': (v) => v === true,
+    'perfgraphOff.moduleCanvasesGone': (v) => v === true,
+    'perfgraphOff.moduleStagesGone': (v) => v === true,
+    'perfgraphOff.moduleButtonsGone': (v) => v === true,
+    'perfgraphOff.officialCanvasesSurvive': (v) => v === true,
+    'perfgraphOff.officialStageSurvives': (v) => v === true,
+    'perfgraphRace.stagesStable': (v) => v === true,
+    'perfgraphRace.singleRender': (v) => v === true,
+    'perfgraphRace.moduleBack': (v) => v === true,
+    'estimator.estimatorEnabled': (v) => v === true,
+    'estimator.uiMatchesEngine': (v) => v === true,
+    'estimator.ratingAnchor': (v) => v === true,
+    'estimatorScope.noticeShown': (v) => v === true,
+    'estimatorScope.inputDisabled': (v) => v === true,
+    'selftest.negativeControl': (v) => v === true,
+};
+
+// ATC_CDP_FAULT=<section>.<probe> injects a fault into that real
+// probe's value (undefined, as if the probe never produced a
+// result) so the strict judge's failure path is exercised against
+// the actual probe, not a synthetic self-test.
+const FAULT_PROBE = process.env.ATC_CDP_FAULT || '';
+
 function expectProbe(section, probe) {
     expectedProbes.add(`${section}.${probe}`);
 }
 
 function judge(section, probe, value) {
+    const key = `${section}.${probe}`;
     expectProbe(section, probe);
-    judgedProbes.add(`${section}.${probe}`);
+    judgedProbes.add(key);
+    const injected = FAULT_PROBE === key ? undefined : value;
+    const check = PROBE_CHECKS[key];
     const ok =
-        !(typeof value === 'string' && value.startsWith('ERROR:')) &&
-        value !== null &&
-        value !== false &&
-        value !== 'SKIP: no context' &&
-        value !== 'SKIP: no isolated context';
-    verdicts.push({ section, probe, ok, value });
+        typeof check === 'function' && check(injected) === true;
+    verdicts.push({
+        section,
+        probe,
+        ok,
+        value: injected === value ? value : `FAULT(injected): ${JSON.stringify(value)}`,
+    });
 }
 
 async function openAndReload(url) {
@@ -210,17 +253,20 @@ async function openAndReload(url) {
                     document.body.appendChild(host);
                     host.__vue__ = {
                         standings: {
-                            TaskInfo: [{ Assignment: 'A', TaskScreenName: 'a' }],
+                            TaskInfo: [
+                                { Assignment: 'A', TaskScreenName: 'a' },
+                                { Assignment: 'B', TaskScreenName: 'b' },
+                            ],
                             StandingsData: [
-                                { UserScreenName: 'u1', UserIsDeleted: false, Competitions: 5, Rating: 2000, TaskResults: { a: { Score: 100, Penalty: 1 } } },
-                                { UserScreenName: 'u2', UserIsDeleted: false, Competitions: 3, Rating: 1500, TaskResults: { a: { Score: 100, Penalty: 0 } } },
-                                { UserScreenName: 'u3', UserIsDeleted: false, Competitions: 2, Rating: 0, TaskResults: { a: { Score: 0, Failure: 2 } } },
+                                { UserScreenName: 'u1', UserIsDeleted: false, Competitions: 5, Rating: 2000, TaskResults: { a: { Score: 100, Penalty: 1 }, b: { Score: 50, Penalty: 0 } } },
+                                { UserScreenName: 'u2', UserIsDeleted: false, Competitions: 3, Rating: 1500, TaskResults: { a: { Score: 100, Penalty: 0 }, b: { Score: 50, Penalty: 1 } } },
+                                { UserScreenName: 'u3', UserIsDeleted: false, Competitions: 2, Rating: 0, TaskResults: { a: { Score: 0, Failure: 2 }, b: { Score: 0, Failure: 1 } } },
                             ],
                         },
                         filtered: false,
                         filteredStandings: null,
-                        tries: [3],
-                        ac: [2],
+                        tries: [3, 3],
+                        ac: [2, 1],
                         userScreenName: 'u1',
                         $watch(prop, cb) { cb(host.__vue__.standings, null); return () => {}; },
                     };
@@ -292,7 +338,10 @@ async function openAndReload(url) {
         ['moduleLoaded', `!!(window.__atcMainModules && window.__atcMainModules['perf-graph'] && window.__atcMainModules['perf-graph'].loaded)`, 'main', 30000],
         ['onoffButton', `!!document.getElementById('onoffButton')`, 'main', 90000],
         ['downloadButton', `!!document.getElementById('downloadGraphButton')`, 'main', 90000],
-        ['perfStageDrawn', `(async () => { for (let i = 0; i < 90; i++) { if (window.__atcPerfGraphTicker && window.stageGraph && window.stageGraph.numChildren > 10) return true; await new Promise(r => setTimeout(r, 1000)); } return false; })()`, 'main', 120000],
+        // Proof must come from the module-owned stage the extension
+        // created (__atcPerfStageGraph); the official page's own
+        // window.stageGraph exists independently and proves nothing.
+        ['perfStageDrawn', `(async () => { for (let i = 0; i < 90; i++) { if (window.__atcPerfGraphTicker && window.__atcPerfStageGraph && window.__atcPerfStageGraph.numChildren > 10) return true; await new Promise(r => setTimeout(r, 1000)); } return false; })()`, 'main', 120000],
         ['predictorElems', `document.querySelectorAll('[id*="ac-predictor"], [class*="ac-predictor"], #estimator-input').length`, 'isolated', 60000],
     ];
     for (const [name, expr, world, timeout] of probes) {
@@ -339,11 +388,34 @@ async function openAndReload(url) {
         'moduleStagesGone',
         'moduleButtonsGone',
         'officialCanvasesSurvive',
+        'officialStageSurvives',
     ]) {
         expectProbe('perfgraphOff', name);
     }
     if (ctxId !== null) {
         try {
+            // Wait until the OFFICIAL graph has actually drawn before
+            // disabling the module, so the survival probe compares
+            // real rendered content, not an empty canvas.
+            const defEarly = await mainContext(client);
+            out.officialGraphDrew =
+                defEarly === null
+                    ? false
+                    : (await waitFor(
+                          client,
+                          `(() => {
+                              const c = document.getElementById('ratingGraph');
+                              if (!c) return false;
+                              const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+                              let n = 0;
+                              for (let i = 0; i < d.length; i += 400) {
+                                  if (d[i] < 240 || d[i + 1] < 240 || d[i + 2] < 240) n++;
+                              }
+                              return n > 10;
+                          })()`,
+                          defEarly,
+                          90000
+                      )) === true;
             await evaluate(
                 client,
                 `atcSettings.setModule('perf-graph', { enabled: false })`,
@@ -378,6 +450,24 @@ async function openAndReload(url) {
                 `!!document.getElementById('ratingGraph') && !!document.getElementById('ratingStatus')`,
                 defId
             ).catch((e) => `ERROR: ${e.message}`);
+            // The official page's own graph must also survive:
+            // teardown may only drop module-owned stages. Proof is
+            // drawn (non-blank) pixels on the official canvas — the
+            // official stage object is closure-scoped, not a global.
+            out.officialStageSurvives = await evaluate(
+                client,
+                `(() => {
+                    const c = document.getElementById('ratingGraph');
+                    if (!c) return false;
+                    const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+                    let n = 0;
+                    for (let i = 0; i < d.length; i += 400) {
+                        if (d[i] < 240 || d[i + 1] < 240 || d[i + 2] < 240) n++;
+                    }
+                    return n > 10;
+                })()`,
+                defId
+            ).catch((e) => `ERROR: ${e.message}`);
             const ctxId2 = await isolatedContext(client);
             if (ctxId2 !== null) {
                 await evaluate(
@@ -399,10 +489,173 @@ async function openAndReload(url) {
         'moduleStagesGone',
         'moduleButtonsGone',
         'officialCanvasesSurvive',
+        'officialStageSurvives',
     ]) {
         judge('perfgraphOff', name, out[name]);
     }
     console.log('--- perfgraphOff ---');
+    console.log(JSON.stringify(out, null, 2));
+    client.ws.close();
+    await fetch(`http://127.0.0.1:${PORT}/json/close/${target.id}`).catch(() => {});
+}
+
+// 4b. perf-graph OFF->ON race: hold the module's history fetches in
+//     the MAIN world, cycle the module off and on while they are in
+//     flight, then release them. A stale generation must not render,
+//     register timers/listeners, or leave extra stages behind.
+{
+    const { target, client } = await openAndReload(
+        'https://atcoder.jp/users/tourist?graph=rating'
+    );
+    const ctxId = await isolatedContext(client);
+    const out = { url: target.url, contextFound: ctxId !== null };
+    for (const name of ['stagesStable', 'singleRender', 'moduleBack']) {
+        expectProbe('perfgraphRace', name);
+    }
+    if (ctxId !== null) {
+        try {
+            // Keep the module off for the initial load so no fetch is
+            // in flight before the wrappers go in.
+            await evaluate(
+                client,
+                `atcSettings.setModule('perf-graph', { enabled: false })`,
+                ctxId
+            );
+            await client.send('Page.reload', { ignoreCache: true });
+            await sleep(4000);
+            const ctxId2 = await isolatedContext(client);
+            const defId = await mainContext(client);
+            out.contexts = { isolated: ctxId2 !== null, main: defId !== null };
+            if (ctxId2 !== null && defId !== null) {
+                // Hold history fetches and count createjs.Stage
+                // constructions from this point on.
+                const armed = await evaluate(
+                    client,
+                    `(() => {
+                        // The module fetches history/json then
+                        // history sequentially, so at most one fetch
+                        // per boot is in flight; the hold flag gates
+                        // whether new fetches are captured.
+                        window.__atcRace = { held: [], stages: 0, counting: false, hold: true };
+                        const origFetch = window.fetch.bind(window);
+                        window.fetch = (url, opts) => {
+                            const u = String(url);
+                            if (window.__atcRace.hold && u.includes('/users/') && u.includes('/history')) {
+                                return new Promise((resolve, reject) => {
+                                    window.__atcRace.held.push(() =>
+                                        origFetch(url, opts).then(resolve, reject)
+                                    );
+                                });
+                            }
+                            return origFetch(url, opts);
+                        };
+                        const OrigStage = window.createjs && window.createjs.Stage;
+                        if (OrigStage) {
+                            window.createjs.Stage = function (...args) {
+                                if (window.__atcRace.counting) {
+                                    window.__atcRace.stages += 1;
+                                }
+                                return new OrigStage(...args);
+                            };
+                            window.createjs.Stage.prototype = OrigStage.prototype;
+                        }
+                        return { heldFetch: true, stageWrap: !!OrigStage };
+                    })()`,
+                    defId
+                );
+                out.armed = armed;
+                const setMod = (enabled) =>
+                    evaluate(
+                        client,
+                        `atcSettings.setModule('perf-graph', { enabled: ${enabled} })`,
+                        ctxId2
+                    );
+                // ON: boot starts, its first history fetch is held.
+                await setMod(true);
+                const heldSeen = await waitFor(
+                    client,
+                    `window.__atcRace && window.__atcRace.held.length >= 1`,
+                    defId,
+                    60000
+                );
+                out.firstBootHeld = heldSeen === true;
+                // OFF mid-flight, then ON again: the stale fetch and
+                // the new boot's fetch are both held (sequential
+                // fetches mean one in flight per boot).
+                await setMod(false);
+                await sleep(1500);
+                await setMod(true);
+                const heldSeen2 = await waitFor(
+                    client,
+                    `window.__atcRace && window.__atcRace.held.length >= 2`,
+                    defId,
+                    60000
+                );
+                out.secondBootHeld = heldSeen2 === true;
+                // Release every held fetch and stop holding new ones;
+                // only the live generation may render (one
+                // myCustomInit = 2 stages).
+                await evaluate(
+                    client,
+                    `(() => {
+                        window.__atcRace.counting = true;
+                        window.__atcRace.hold = false;
+                        const fns = window.__atcRace.held.splice(0);
+                        for (const fn of fns) fn();
+                        return fns.length;
+                    })()`,
+                    defId
+                );
+                const drawn = await waitFor(
+                    client,
+                    `!!(window.__atcPerfStageGraph && window.__atcPerfStageGraph.numChildren > 10)`,
+                    defId,
+                    90000
+                );
+                out.rendered = drawn === true;
+                // Let onLoad(+100ms)/watchTimer(300ms) windows pass, then
+                // confirm the stage count did not keep growing.
+                await sleep(3000);
+                const stages = await evaluate(
+                    client,
+                    `window.__atcRace.stages`,
+                    defId
+                ).catch((e) => `ERROR: ${e.message}`);
+                out.stages = stages;
+                await sleep(2000);
+                const stages2 = await evaluate(
+                    client,
+                    `window.__atcRace.stages`,
+                    defId
+                ).catch((e) => `ERROR: ${e.message}`);
+                out.stages2 = stages2;
+                out.moduleBack = await evaluate(
+                    client,
+                    `!!(window.__atcPerfStageGraph && document.getElementById('onoffButton'))`,
+                    defId
+                ).catch((e) => `ERROR: ${e.message}`);
+            }
+        } catch (error) {
+            out.error = error.message;
+        }
+    } else {
+        out.error = 'no isolated context';
+    }
+    results.perfgraphRace = out;
+    // One render = stageGraph + stageStatus = 2 Stage constructions.
+    // A stale generation rendering would push the count to 4+.
+    judge(
+        'perfgraphRace',
+        'singleRender',
+        out.stages === 2 && out.stages2 === 2
+    );
+    judge(
+        'perfgraphRace',
+        'stagesStable',
+        out.stages === out.stages2 && typeof out.stages === 'number'
+    );
+    judge('perfgraphRace', 'moduleBack', out.moduleBack === true);
+    console.log('--- perfgraphRace ---');
     console.log(JSON.stringify(out, null, 2));
     client.ws.close();
     await fetch(`http://127.0.0.1:${PORT}/json/close/${target.id}`).catch(() => {});

@@ -719,7 +719,12 @@ async function syncMainModule(sender, message) {
     // Pin the target to the exact document that sent the message: a
     // same-tab or same-origin navigation invalidates the documentId
     // and the injection fails instead of landing in the new document.
-    const target = { documentIds: [documentId] };
+    // InjectionTarget requires tabId; documentIds is an additional
+    // constraint, not a substitute.
+    const target = {
+        tabId: sender.tab.id,
+        documentIds: [documentId],
+    };
     let scopeOk = false;
     try {
         const results = await chrome.scripting.executeScript({
@@ -752,22 +757,42 @@ async function syncMainModule(sender, message) {
 // The all-open module asks the worker to open the official task list.
 // window.open() bursts are popup-blocked once the user gesture is
 // spent on a fetch, so tabs are created here instead. Every URL must
-// match the strict task-page shape; anything else is dropped.
+// match the strict task-page shape for the sender's own contest;
+// anything else is dropped.
 
 const OPEN_TABS_MAX = 20;
 const TASK_URL_RE =
-    /^https:\/\/atcoder\.jp\/contests\/[A-Za-z0-9_-]+\/tasks\/[A-Za-z0-9_-]+\/?$/;
+    /^https:\/\/atcoder\.jp\/contests\/([A-Za-z0-9_-]+)\/tasks\/[A-Za-z0-9_-]+\/?$/;
+
+// Tabs may only be opened for the contest the sender is actually on:
+// derive the contest id from the sender document's own URL and drop
+// every candidate that names a different contest.
+function senderContestId(sender) {
+    try {
+        const m = /^\/contests\/([^/]+)/.exec(new URL(sender.url).pathname);
+        return m ? m[1] : null;
+    } catch {
+        return null;
+    }
+}
 
 async function openTaskTabs(message, sender, sendResponse) {
     if (!atcoderTopFrameSender(sender)) {
         sendResponse({ ok: false, error: 'sender not allowed', opened: 0 });
         return;
     }
+    const contestId = senderContestId(sender);
+    if (!contestId) {
+        sendResponse({ ok: false, error: 'no contest context', opened: 0 });
+        return;
+    }
     const urls = Array.isArray(message.urls) ? message.urls : [];
     const valid = [];
     const seen = new Set();
     for (const url of urls) {
-        if (typeof url !== 'string' || !TASK_URL_RE.test(url)) continue;
+        if (typeof url !== 'string') continue;
+        const m = TASK_URL_RE.exec(url);
+        if (!m || m[1] !== contestId) continue;
         if (seen.has(url)) continue;
         seen.add(url);
         valid.push(url);

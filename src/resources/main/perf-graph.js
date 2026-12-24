@@ -84,6 +84,10 @@
 
     let active = false;
     let teardownFns = [];
+    // Bumped on every boot; async work captures the generation it
+    // started in and must not write state or register resources once
+    // a teardown/boot cycle has moved on.
+    let generation = 0;
 
     function track(fn) {
         teardownFns.push(fn);
@@ -105,9 +109,19 @@
     }
 
     // Page-embedded rating_history may not be parsed yet; poll for it.
+    // Teardown resolves the wait (with an empty history) instead of
+    // leaving the promise pending forever; callers re-check the
+    // generation before touching any state.
     function waitOfRatingHistory() {
         return new Promise((resolve) => {
             let attempts = 0;
+            let settled = false;
+            const finish = (value) => {
+                if (settled) return;
+                settled = true;
+                clearInterval(timer);
+                resolve(value);
+            };
             const timer = setInterval(() => {
                 attempts++;
                 const history = window.rating_history;
@@ -116,15 +130,14 @@
                     Array.isArray(history) &&
                     history.length > 0
                 ) {
-                    clearInterval(timer);
-                    resolve(history);
+                    finish(history);
+                    return;
                 }
                 if (attempts > 400) {
-                    clearInterval(timer);
-                    resolve(history || []);
+                    finish(history || []);
                 }
             }, 10);
-            track(() => clearInterval(timer));
+            track(() => finish([]));
         });
     }
 
@@ -1060,7 +1073,6 @@
             window.__atcPerfGraphTicker = handleTick;
             cj.Ticker.addEventListener('tick', handleTick);
         }
-        window.__customInit = myCustomInit;
 
         function injectOnoffButton() {
             function updateButtonState(button) {
@@ -1172,11 +1184,13 @@
         }
 
         async function main() {
+            const gen = generation;
+            const stale = () => !active || gen !== generation;
             if (!username) return;
 
             injectOnoffButton();
             await waitOfRatingHistory();
-            if (!active) return;
+            if (stale()) return;
 
             try {
                 const urlParams = new URLSearchParams(window.location.search);
@@ -1228,6 +1242,11 @@
                 console.warn('[atc-main:perf-graph] fetch error', e);
             }
 
+            // OFF or a newer boot while the fetches were in flight:
+            // bail before touching DOM, timers or listeners so no
+            // stale-generation resource is ever created.
+            if (stale()) return;
+
             myCustomInit();
 
             let lastLength = (window.rating_history || []).length;
@@ -1252,7 +1271,10 @@
         function boot() {
             if (active || !shouldRun()) return;
             active = true;
+            generation += 1;
             teardownFns = [];
+            // Published only while the module is live; teardown drops it.
+            window.__customInit = myCustomInit;
             main().catch((error) =>
                 console.warn('[atc-main:perf-graph] init failed', error)
             );

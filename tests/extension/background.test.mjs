@@ -89,6 +89,16 @@ function makeHarness(fetchImpl) {
             scripting: {
                 executeScript: async (opts) => {
                     calls.executeScript.push(opts);
+                    // Faithful to the Chrome API: InjectionTarget.tabId
+                    // is required; documentIds alone is rejected.
+                    if (
+                        !opts.target ||
+                        typeof opts.target.tabId !== 'number'
+                    ) {
+                        throw new Error(
+                            'InjectionTarget.tabId is required'
+                        );
+                    }
                     if (opts.func) {
                         // Run the serialized func against a fake
                         // window so its live-document scope check is
@@ -269,9 +279,18 @@ test('atc-main-module injects pinned to the sender documentId', async () => {
     );
     await new Promise((r) => setImmediate(r));
     assert.equal(h.calls.executeScript.length, 2);
+    // Both injections (configure func + module file) must target the
+    // same tab AND the same pinned document.
+    const targets = h.calls.executeScript.map((c) => ({
+        tabId: c.target.tabId,
+        documentIds: Array.from(c.target.documentIds || []),
+    }));
+    for (const t of targets) {
+        assert.equal(t.tabId, PROFILE_SENDER.tab.id);
+        assert.deepEqual(t.documentIds, ['doc-profile']);
+    }
+    assert.deepEqual(targets[0], targets[1]);
     for (const call of h.calls.executeScript) {
-        assert.deepEqual(Array.from(call.target.documentIds), ['doc-profile']);
-        assert.equal(call.target.tabId, undefined);
         assert.equal(call.world, 'MAIN');
     }
     assert.deepEqual(Array.from(h.calls.executeScript[1].files), [
@@ -320,6 +339,7 @@ test('atc-open-tabs opens only strict task URLs, capped at 20', async () => {
                 good, // duplicate dropped
                 'https://atcoder.jp/contests/abc350/tasks', // no label
                 'https://atcoder.jp/contests/abc350/submissions',
+                'https://atcoder.jp/contests/xyz999/tasks/xyz999_a', // foreign contest
                 'https://evil.example/contests/abc350/tasks/x',
                 'http://atcoder.jp/contests/abc350/tasks/x',
                 'https://atcoder.jp/contests/abc350/tasks/x?y=1',
@@ -342,10 +362,40 @@ test('atc-open-tabs opens only strict task URLs, capped at 20', async () => {
         assert.equal(call.active, false);
         assert.match(call.url, /^https:\/\/atcoder\.jp\/contests\/abc350\/tasks\//);
     }
-    // The good URL and the generated t00..t24 survive; query string
-    // and non-task URLs never reach tabs.create.
+    // The good URL and the generated t00..t24 survive; query string,
+    // non-task URLs and other contests' tasks never reach
+    // tabs.create.
     assert.ok(h.calls.tabsCreate.some((c) => c.url === good));
     assert.ok(!h.calls.tabsCreate.some((c) => c.url.includes('?')));
+    assert.ok(
+        !h.calls.tabsCreate.some((c) => c.url.includes('/contests/xyz999/'))
+    );
+});
+
+test('atc-open-tabs drops every URL outside the sender contest', async () => {
+    const h = makeHarness(OK_FETCH);
+    const urls = [
+        'https://atcoder.jp/contests/xyz999/tasks/xyz999_a',
+        'https://atcoder.jp/contests/abc351/tasks/abc351_a',
+    ];
+    const res = await h.send({ type: 'atc-open-tabs', urls }, ATC_SENDER);
+    assert.equal(res.ok, true);
+    assert.equal(res.opened, 0);
+    assert.equal(res.requested, 0);
+    assert.equal(h.calls.tabsCreate.length, 0);
+});
+
+test('atc-open-tabs refuses senders with no contest context', async () => {
+    const h = makeHarness(OK_FETCH);
+    const res = await h.send(
+        {
+            type: 'atc-open-tabs',
+            urls: ['https://atcoder.jp/contests/abc350/tasks/abc350_a'],
+        },
+        { tab: { id: 9 }, frameId: 0, url: 'https://atcoder.jp/' }
+    );
+    assert.equal(res.ok, false);
+    assert.equal(h.calls.tabsCreate.length, 0);
 });
 
 test('atc-open-tabs rejects non-AtCoder and sub-frame senders', async () => {

@@ -32,6 +32,9 @@
     let addedLi = null;
     let addedLink = null;
     let opening = false;
+    // Bumped on destroy; an in-flight open must not create tabs or
+    // touch DOM that belongs to a later generation.
+    let generation = 0;
 
     function contestId() {
         const m = /^\/contests\/([^/]+)/.exec(window.location.pathname || '');
@@ -48,9 +51,14 @@
         });
         if (!res.ok) throw new Error(`tasks fetch: ${res.status}`);
         // A login/redirect landing must never be parsed as a task list.
-        const finalPath = new URL(res.url).pathname;
-        if (!finalPath.startsWith(`/contests/${id}/tasks`)) {
-            throw new Error(`tasks fetch redirected: ${finalPath}`);
+        // Both origin and path are checked: a same-path URL on another
+        // origin is just as disqualifying as a redirect.
+        const finalUrl = new URL(res.url);
+        if (
+            finalUrl.origin !== window.location.origin ||
+            !finalUrl.pathname.startsWith(`/contests/${id}/tasks`)
+        ) {
+            throw new Error(`tasks fetch landed on ${finalUrl.href}`);
         }
         const doc = new DOMParser().parseFromString(
             await res.text(),
@@ -79,43 +87,53 @@
         return links;
     }
 
-    function setLabel(text) {
-        if (addedLink) addedLink.textContent = text;
+    function paint(link, text) {
+        if (addedLink === link) link.textContent = text;
     }
 
     async function onClick(event) {
         event.preventDefault();
         if (opening) return;
         opening = true;
-        addedLink.classList.add('disabled');
-        setLabel('全ての問題（取得中…）');
+        const link = addedLink;
+        const gen = generation;
+        const live = () => addedLink === link && gen === generation;
+        link.classList.add('disabled');
+        paint(link, '全ての問題（取得中…）');
         try {
             const links = await officialTaskLinks();
+            // OFF (or a re-ON that rebuilt the tab) while the fetch was
+            // in flight: do not open tabs or write to the new DOM.
+            if (!live()) return;
             if (links.length === 0) {
-                setLabel('全ての問題（問題が見つかりません）');
+                paint(link, '全ての問題（問題が見つかりません）');
                 return;
             }
             const res = await chrome.runtime.sendMessage({
                 type: 'atc-open-tabs',
                 urls: links,
             });
+            if (!live()) return;
             const opened = res && typeof res.opened === 'number' ? res.opened : 0;
             if (opened === 0) {
-                setLabel('全ての問題（オープン失敗・再試行）');
+                paint(link, '全ての問題（オープン失敗・再試行）');
                 return;
             }
             const failed = links.length - opened;
-            setLabel(
+            paint(
+                link,
                 failed > 0
                     ? `全ての問題（${opened}/${links.length}件オープン）`
                     : `全ての問題（${opened}件オープン済み）`
             );
         } catch (error) {
             console.warn(`[atc-module:${ID}] open failed`, error);
-            setLabel('全ての問題（失敗・再試行）');
+            paint(link, '全ての問題（失敗・再試行）');
         } finally {
-            opening = false;
-            addedLink.classList.remove('disabled');
+            if (live()) {
+                opening = false;
+                link.classList.remove('disabled');
+            }
         }
     }
 
@@ -139,6 +157,7 @@
             nav.insertBefore(addedLi, ref);
         },
         destroy() {
+            generation += 1;
             if (addedLi) {
                 addedLi.remove();
                 addedLi = null;

@@ -139,10 +139,14 @@
         const res = await fetch(link.href, { credentials: 'same-origin' });
         if (!res.ok) throw new Error(`fetch failed: ${res.status}`);
         // Reject login/register/other-contest landings: only the
-        // public editorial document for THIS contest may expand.
-        const finalPath = new URL(res.url).pathname;
-        if (!editorialPathOk(finalPath, id)) {
-            throw new Error(`editorial fetch landed on ${finalPath}`);
+        // public editorial document for THIS contest on THIS origin
+        // may expand. Both origin and path are mandatory checks.
+        const finalUrl = new URL(res.url);
+        if (
+            finalUrl.origin !== window.location.origin ||
+            !editorialPathOk(finalUrl.pathname, id)
+        ) {
+            throw new Error(`editorial fetch landed on ${finalUrl.href}`);
         }
         const [content, history] = scrape(
             new DOMParser().parseFromString(await res.text(), 'text/html')
@@ -176,12 +180,16 @@
         const link = next.value;
         pending.delete(link);
         const gen = generation;
+        // Capture the observer that owns this pump: a later generation
+        // installs a new observer, and this completion must not
+        // unobserve links under it.
+        const obs = observer;
         loadEditorial(link, gen)
             .catch((ex) =>
                 console.warn(`[atc-module:${ID}] editorial load failed`, link.href, ex)
             )
             .finally(() => {
-                if (observer) observer.unobserve(link);
+                if (obs) obs.unobserve(link);
                 if (pending.size > 0 && gen === generation) schedulePump();
             });
     }
@@ -192,7 +200,10 @@
         }
     }
 
-    function onIntersect(entries) {
+    function onIntersect(entries, gen) {
+        // A callback queued before destroy/re-init belongs to the old
+        // generation; it must not enqueue work for the new one.
+        if (!active || gen !== generation) return;
         for (const entry of entries) {
             if (entry.isIntersecting) {
                 pending.add(entry.target);
@@ -232,7 +243,10 @@
                 }
             );
             if (links.length === 0) return;
-            observer = new IntersectionObserver(onIntersect);
+            const gen = generation;
+            observer = new IntersectionObserver((entries) =>
+                onIntersect(entries, gen)
+            );
             for (const link of links) observer.observe(link);
         },
         destroy() {
