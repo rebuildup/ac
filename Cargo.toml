@@ -18,8 +18,11 @@ exclude = [
     "/.github",
     "/.agents",
     "/.claude",
+    "/.devin",
+    "/.mace",
     "/.tmp",
     "/.reference",
+    "/.worktree.env",
     "/target",
 ]
 
