@@ -70,7 +70,3 @@ jobs:
             integration) exec scripts/validate-matrix.sh ;;
             *) exec "scripts/validate-$LANE.sh" ;;
           esac
-      - name: verify pwsh mise hooks (README contract)
-        if: matrix.os == 'windows-latest' && needs.route.outputs.lane != 'docs'
-        shell: pwsh
-        run: ./scripts/pwsh-hooks.ps1

@@ -23,11 +23,6 @@ pub enum Command {
     Init {
         /// Target directory (default: current directory).
         dir: Option<PathBuf>,
-        /// Also write `mise.toml` pinning ac and `mise.local.toml`
-        /// PowerShell bare-`ac` hooks, so a standard `mise install`
-        /// delivers a working `ac`.
-        #[arg(long)]
-        mise: bool,
     },
     /// Diagnose the environment: binary path, PATH conflicts, tools,
     /// browser, project state.

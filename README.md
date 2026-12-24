@@ -29,38 +29,17 @@ cd atcoder
 
 `mise` を有効にしたシェルで `ac --version` を実行し、選んだ版を確認します。別のコマンドが起動する場合は `mise exec -- ac --version` で確認できます。
 
-#### Windows PowerShell で裸の `ac` を使う
+#### Windows PowerShell での `ac`
 
-Windows PowerShell 5.1 / PowerShell 7 では、`ac` が `Add-Content` の組み込み別名として存在し、エイリアスは実行ファイルより先に解決されます。そのため PATH に `ac.exe` があっても、裸の `ac` は `Add-Content` を起動して入力待ちになります。プロジェクトで mise を使う場合は、`ac init --mise` で pin と PowerShell hooks を用意し、通常の `mise trust` / `mise install` で有効化できます。
+Windows PowerShell 5.1 / PowerShell 7 では、`ac` が `Add-Content` の組み込み別名として存在し、エイリアスは実行ファイルより先に解決されます。そのため PATH に `ac.exe` があっても、裸の `ac` は `Add-Content` を起動して入力待ちになります。PowerShell では **`ac.exe` と入力してください**。cmd.exe や Git Bash では裸の `ac` がそのまま使えます。
 
-ac がまだ入っていない場合は、次の一コマンドで mise 経由のインストールとプロジェクト設定を同時に行えます。
-
-```powershell
-mise exec github:rebuildup/ac@2.1.2 -- ac init --mise
-```
-
-すでに ac をインストール済みの場合は、プロジェクトディレクトリで次を実行します。
+毎回 `ac.exe` と打つのが面倒な場合は、PowerShell の profile(`$PROFILE`)に次の 1 行を追加すると、すべてのプロジェクトで裸の `ac` が使えます。
 
 ```powershell
-ac init --mise
+Set-Alias ac ac.exe -Option ReadOnly,AllScope -Force
 ```
 
-`ac init --mise` はそのディレクトリを ac ワークスペースとして初期化し(既にあればそのまま)、2 つのファイルを書き込みます。`mise.toml` には実行中の版の pin を `[tools]` に追加し、`mise.local.toml`(マシン固有の上書き用に mise が用意しているファイルで、通常はコミット対象外)に PowerShell hooks の管理領域を書き込みます。続けて通常の mise の手順で有効化します。
-
-```powershell
-mise trust
-mise install
-```
-
-`mise trust` はプロジェクトごとに初回だけ必要です。信頼済みなら `mise install` だけで構いません。一度ディレクトリの外に出て `cd` で入り直す(または新しいシェルを開く)と、次のプロンプトから裸の `ac` が使えます。
-
-プロジェクト内で `ac.exe` がプロジェクトの pin 版に解決される場合に限り、プロジェクト内にいる間だけ `ac` が `ac.exe` を指し、外に出ると自動で元の別名に戻ります。pin が未インストールの場合や、`ac.exe` が pin 版以外に解決される場合は何も変更しません。`ac` の別名が `Add-Content` 以外の場合や、独自の別名を設定している場合も何も変更せず、プロジェクト内で自分で別名を変更した場合は退出時に上書きしません。
-
-`ac init --mise` は既存の設定を壊しません。`mise.toml` では `[tools]` の pin を実行版に更新し、`mise.local.toml` では管理領域マーカー(`# >>> ac mise hooks` 〜 `# <<< ac mise hooks`)で囲まれた hooks を再生成します。どちらかのファイルでマーカー外に ac 用の hooks が手書きされている場合は競合として中断するので、先に取り除いてください。pin を変えたい場合は `mise use github:rebuildup/ac@<版>` を使ってください。hooks は `mise.local.toml` にあるので影響を受けません。以前のバージョンが `mise.toml` に書いた hooks の管理領域は、再実行時に取り除かれます。
-
-hooks の中身を確認したい場合は、生成された `mise.local.toml` の管理領域を見てください。ac を介さず hooks だけを診断する場合も、`ac doctor` の `ps-alias` 項目がプロジェクトの hooks 設定を検出して報告します。
-
-mise の有効化は profile への追加なしで始められます。現在のセッションで使うだけなら `(& mise activate pwsh) | Out-String | Invoke-Expression` を実行してください(Windows PowerShell 5.1 でも使えます。`mise activate powershell` ではこの hooks は動きません)。毎回有効にする場合は profile に同じ行を追加します。
+`ac doctor` の `ps-alias` 項目はこの競合を検出して案内します。
 
 ### Cargo で導入する場合
 
@@ -160,7 +139,7 @@ ac submit abc350_a
 
 ## 困ったとき
 
-- **別の `ac` が起動する**　macOS では `/usr/sbin/ac`、Windows では PowerShell の `Add-Content` 別名と競合することがあります。Windows でプロジェクトに mise を使っている場合は、`ac init --mise` で pin と hooks を用意するとプロジェクト内で裸の `ac` が使えます。`mise exec -- ac doctor` で実行ファイルの場所を確認することもできます。
+- **別の `ac` が起動する**　macOS では `/usr/sbin/ac`、Windows では PowerShell の `Add-Content` 別名と競合することがあります。Windows の PowerShell では `ac.exe` と入力してください(裸の `ac` にしたい場合は profile に `Set-Alias ac ac.exe` を追加)。`mise exec -- ac doctor` で実行ファイルの場所を確認することもできます。
 - **Cargo が見つからない**　`ac test` と同じシェルで `cargo --version` と `rustc --version` を確認します。mise 経由のときだけ失敗する場合は `mise exec -- cargo --version` と比較し、`RUSTUP_HOME` と `CARGO_HOME` の設定を確認してください。
 - **`mise exec` 経由で `ac test` が Cargo を起動できない**　ac を mise の project pin で入れ、Rust を rustup 等で別管理している場合、mise の `cargo` shim にバージョンが未設定で `cargo build failed` になることがあります（`ac doctor` が `cargo present but --version failed` を警告します）。プロジェクト内だけで直すには、そのディレクトリで `mise use rust@<version>` を実行して `mise.toml` に rust を追加するか、`~/.cargo/bin` を PATH の先頭に置いて ac のバイナリを直接実行してください。グローバルの mise/rustup 設定は変更不要です。
 - **サンプルを取得し直したい**　`ac get abc350_a` で問題データと公式サンプルを更新します。自作ケースには `sample_N.in` / `sample_N.out` 以外の名前を使ってください。
