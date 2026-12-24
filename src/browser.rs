@@ -9,12 +9,25 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::error::{AppError, Result, io};
 use crate::state::WorkspaceRoot;
 
-/// Extension files embedded in the binary.
+/// Extension files embedded in the binary. Every file under
+/// `src/resources/` must appear here — `extension_files_cover_resources`
+/// fails otherwise, so the export can never silently drop a module,
+/// stylesheet, or page the manifest references.
 const EXTENSION_FILES: &[(&str, &str)] = &[
     ("manifest.json", include_str!("resources/manifest.json")),
     ("background.js", include_str!("resources/background.js")),
     ("content.js", include_str!("resources/content.js")),
+    ("catalog.js", include_str!("resources/catalog.js")),
+    ("settings.js", include_str!("resources/settings.js")),
+    ("modules.js", include_str!("resources/modules.js")),
+    ("options.html", include_str!("resources/options.html")),
+    ("options.js", include_str!("resources/options.js")),
 ];
+
+/// Embedded extension files as `(relative path, contents)` pairs.
+pub(crate) fn extension_files() -> &'static [(&'static str, &'static str)] {
+    EXTENSION_FILES
+}
 
 /// Login pairing fragment value: `atc-login=<port>.<token>.<expiresAtMs>`.
 /// `ttl_secs == 0` yields `expiresAtMs = 0` (no expiry) — the bridge
@@ -121,6 +134,9 @@ pub fn export_extension(project: &WorkspaceRoot) -> Result<PathBuf> {
     for (name, contents) in EXTENSION_FILES {
         let path = dir.join(name);
         project.check_state_path(&path)?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| io(parent, e))?;
+        }
         fs::write(&path, contents).map_err(|e| io(&path, e))?;
     }
     Ok(dir)
@@ -129,6 +145,148 @@ pub fn export_extension(project: &WorkspaceRoot) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn resources_dir() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/resources")
+    }
+
+    fn collect_files(dir: &Path, base: &Path, out: &mut Vec<String>) {
+        let mut entries: Vec<_> = fs::read_dir(dir)
+            .expect("read resources dir")
+            .map(|e| e.expect("dir entry").path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            if path.is_dir() {
+                collect_files(&path, base, out);
+            } else {
+                out.push(
+                    path.strip_prefix(base)
+                        .expect("under resources")
+                        .to_string_lossy()
+                        .replace('\\', "/"),
+                );
+            }
+        }
+    }
+
+    fn manifest() -> serde_json::Value {
+        serde_json::from_str(EXTENSION_FILES[0].1).expect("manifest.json parses")
+    }
+
+    /// Files the manifest pulls in directly: service worker, content
+    /// scripts, options page, icons, and web-accessible resources.
+    fn manifest_references(manifest: &serde_json::Value) -> Vec<String> {
+        fn push(refs: &mut Vec<String>, value: Option<&serde_json::Value>) {
+            if let Some(s) = value.and_then(serde_json::Value::as_str) {
+                refs.push(s.to_owned());
+            }
+        }
+        fn push_list(refs: &mut Vec<String>, value: Option<&serde_json::Value>) {
+            if let Some(list) = value.and_then(serde_json::Value::as_array) {
+                for item in list {
+                    push(refs, Some(item));
+                }
+            }
+        }
+        let mut refs = Vec::new();
+        push(&mut refs, Some(&manifest["background"]["service_worker"]));
+        if let Some(scripts) = manifest["content_scripts"].as_array() {
+            for script in scripts {
+                push_list(&mut refs, Some(&script["js"]));
+                push_list(&mut refs, Some(&script["css"]));
+            }
+        }
+        push(&mut refs, Some(&manifest["options_ui"]["page"]));
+        push(&mut refs, Some(&manifest["options_page"]));
+        push(&mut refs, Some(&manifest["action"]["default_popup"]));
+        if let Some(icons) = manifest["icons"].as_object() {
+            for icon in icons.values() {
+                push(&mut refs, Some(icon));
+            }
+        }
+        if let Some(war) = manifest["web_accessible_resources"].as_array() {
+            for entry in war {
+                push_list(&mut refs, Some(&entry["resources"]));
+            }
+        }
+        refs
+    }
+
+    /// `src="…"` / `href="…"` references inside exported HTML pages.
+    fn html_references(html: &str) -> Vec<String> {
+        let document = scraper::Html::parse_document(html);
+        let selector =
+            scraper::Selector::parse("script[src], link[href]").expect("selector parses");
+        document
+            .select(&selector)
+            .filter_map(|node| {
+                node.value()
+                    .attr("src")
+                    .or_else(|| node.value().attr("href"))
+                    .map(str::to_owned)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn extension_files_cover_resources() {
+        let mut on_disk = Vec::new();
+        collect_files(&resources_dir(), &resources_dir(), &mut on_disk);
+        let mut exported: Vec<String> = EXTENSION_FILES
+            .iter()
+            .map(|(name, _)| (*name).to_owned())
+            .collect();
+        exported.sort();
+        on_disk.sort();
+        assert_eq!(exported, on_disk, "export list must match src/resources");
+    }
+
+    #[test]
+    fn extension_manifest_references_exist() {
+        let manifest = manifest();
+        let mut on_disk = Vec::new();
+        collect_files(&resources_dir(), &resources_dir(), &mut on_disk);
+        for reference in manifest_references(&manifest) {
+            assert!(
+                on_disk.contains(&reference),
+                "manifest references missing file: {reference}"
+            );
+        }
+        // Every non-manifest file must be reachable: referenced by the
+        // manifest or by an exported HTML page, so nothing dead ships.
+        let mut reachable: std::collections::BTreeSet<String> =
+            manifest_references(&manifest).into_iter().collect();
+        for (name, contents) in EXTENSION_FILES {
+            if Path::new(name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("html"))
+            {
+                for reference in html_references(contents) {
+                    reachable.insert(reference);
+                }
+            }
+        }
+        for file in on_disk {
+            if file == "manifest.json" {
+                continue;
+            }
+            assert!(
+                reachable.contains(&file),
+                "unreferenced file would ship dead: {file}"
+            );
+        }
+    }
+
+    #[test]
+    fn extension_manifest_version_tracks_crate() {
+        let manifest = manifest();
+        assert_eq!(
+            manifest["version"].as_str(),
+            Some(env!("CARGO_PKG_VERSION")),
+            "extension version must match the crate version"
+        );
+    }
 
     #[test]
     fn pairing_fragment_roundtrip_shape() {

@@ -91,3 +91,10 @@ setStatus('waiting');
 captureFragments();
 window.addEventListener('hashchange', captureFragments);
 window.addEventListener('load', captureFragments);
+
+// Page-assist modules (catalog.js / settings.js / modules.js) boot
+// independently of the bridge pairing flow: they work without login,
+// without the bridge running, and without a contest workspace.
+if (globalThis.atcModules && typeof globalThis.atcModules.boot === 'function') {
+    globalThis.atcModules.boot();
+}
