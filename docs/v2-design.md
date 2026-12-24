@@ -519,7 +519,12 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
   `standings-analysis`、`perf-graph` を追加。各モジュール冒頭
   コメントに upstream の出典(Greasy Fork ID・作者・版・
   ライセンス)と移植時の相違を記録し、機能対応表は Issue #37 の
-  移行表が正本。
+  移行表が正本。`all-open` は公式 `/contests/<id>/tasks` 文書から
+  タスク一覧を取得し、タブ生成は service worker の
+  `chrome.tabs.create`(最大20件・strict URL 検証)に委譲する。
+  `ac-predictor` の Estimator は閲覧中プロフィール
+  `/users/<name>` の公開履歴のみを使い、それ以外のページや
+  履歴取得失敗時は通知を出して入力を無効化する。
 - 外部接続は catalog で接続先を明示した公開 GET のみ:
   `difficulty-display` は kenkoooo.com(AtCoder Problems)の
   公開 API/JSON を Cache API + ETag で再検証して読み、
@@ -528,9 +533,13 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
   service-worker proxy 経由で読み、atcoder.jp 公式の
   standings/extended・results・standings・virtual JSON は
   same-origin fetch で読む。`standings-analysis` と
-  `perf-graph` は外部送信なし。上流が CDN から読んでいた
-  KaTeX/prettify/timeago は同梱せず、`all-editorials` では
-  数式が TeX ソース表示・コード非ハイライトの既知の相違がある。
+  `perf-graph` は外部送信なし。`all-editorials` は editorial
+  数式描画のため KaTeX を `external/katex/` に
+  ベンダー同梱し(AtCoder が自身の editorial で配信するのと同一
+  リリースのファイル、MIT、web_accessible_resources +
+  content script js のみで remote 取得なし)。prettify /
+  timeago は同梱せず、コードブロックは整形済み表示だが
+  シンタックス色なし・時刻は相対表記なしの既知の相違がある。
 - ページの JS グローバル(Vue インスタンス・`rating_history`・
   easeljs の `createjs`・ページ jQuery)が必要なモジュールは
   catalog entry の `world: 'main'` で宣言し、`main/<id>.js`

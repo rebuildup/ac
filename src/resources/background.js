@@ -748,6 +748,43 @@ async function syncMainModule(sender, message) {
     }
 }
 
+// --- atc-open-tabs -------------------------------------------------------
+// The all-open module asks the worker to open the official task list.
+// window.open() bursts are popup-blocked once the user gesture is
+// spent on a fetch, so tabs are created here instead. Every URL must
+// match the strict task-page shape; anything else is dropped.
+
+const OPEN_TABS_MAX = 20;
+const TASK_URL_RE =
+    /^https:\/\/atcoder\.jp\/contests\/[A-Za-z0-9_-]+\/tasks\/[A-Za-z0-9_-]+\/?$/;
+
+async function openTaskTabs(message, sender, sendResponse) {
+    if (!atcoderTopFrameSender(sender)) {
+        sendResponse({ ok: false, error: 'sender not allowed', opened: 0 });
+        return;
+    }
+    const urls = Array.isArray(message.urls) ? message.urls : [];
+    const valid = [];
+    const seen = new Set();
+    for (const url of urls) {
+        if (typeof url !== 'string' || !TASK_URL_RE.test(url)) continue;
+        if (seen.has(url)) continue;
+        seen.add(url);
+        valid.push(url);
+        if (valid.length >= OPEN_TABS_MAX) break;
+    }
+    let opened = 0;
+    for (const url of valid) {
+        try {
+            await chrome.tabs.create({ url, active: false });
+            opened += 1;
+        } catch (error) {
+            console.warn('[atc] open-task tab failed', url, error);
+        }
+    }
+    sendResponse({ ok: true, opened, requested: valid.length });
+}
+
 // --- messages ------------------------------------------------------------
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
@@ -786,6 +823,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         );
         sendResponse({ ok: true });
         return false;
+    }
+    if (message.type === 'atc-open-tabs') {
+        openTaskTabs(message, _sender, sendResponse);
+        return true;
     }
     if (message.type === 'atc-service-pairing') {
         const port = Number(message.port);

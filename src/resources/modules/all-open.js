@@ -2,8 +2,9 @@
 // Greasy Fork #387471 "atcoder_all_open" v1.0.9 (hotman; license
 // field verified empty via the Greasy Fork API on 2026-12-24).
 // The upstream script declares no license on Greasy Fork and is
-// all-rights-reserved, so this file was written independently against the
-// documented behavior; no upstream source code is included.
+// all-rights-reserved, so this file was written independently
+// against the documented behavior; no upstream source code is
+// included.
 //
 // Adds a 全ての問題 tab next to the 問題 tab on contest pages.
 // Clicking it opens every task page (up to 20) in new tabs.
@@ -11,16 +12,17 @@
 // Port notes:
 //  - upstream chained through an intermediate `?all_open=yes` page so
 //    the tab-opening ran without a user gesture; modern Chrome blocks
-//    those window.open calls, so this port opens the tasks directly
-//    inside the click handler (one user activation) and disables the
-//    link afterwards to prevent repeat bursts.
-//  - upstream read "the first .table-striped table"; this port scores
-//    every table by links matching this contest's /tasks/ prefix so a
-//    wrong table can never win.
-//  - implementation below was written against the observed user-
-//    visible behavior only (tab label/position, 20-task cap, void
-//    href); identifiers, control flow and DOM construction differ
-//    from the upstream source.
+//    those window.open calls. This port fetches the official
+//    /contests/<id>/tasks page for the authoritative task list and
+//    asks the service worker to create the tabs (chrome.tabs.create
+//    is not popup-limited), so the burst works from any contest
+//    page — not only pages that happen to render a task table.
+//  - upstream read "the first .table-striped table"; this port parses
+//    the official tasks document and keeps only links whose path is
+//    exactly /contests/<id>/tasks/<label>.
+//  - Empty result, fetch failure and partial tab failure are shown
+//    in the tab label and stay retryable; nothing is marked opened
+//    before tabs actually exist.
 
 'use strict';
 
@@ -29,68 +31,99 @@
     const MAX_TASKS = 20;
     let addedLi = null;
     let addedLink = null;
+    let opening = false;
 
     function contestId() {
         const m = /^\/contests\/([^/]+)/.exec(window.location.pathname || '');
         return m ? m[1] : null;
     }
 
-    function taskLinks() {
+    // Authoritative task list: the official tasks page for THIS
+    // contest, parsed same-origin. Returns absolute URLs.
+    async function officialTaskLinks() {
         const id = contestId();
         if (!id) return [];
-        // Identify the task list by content, not by "first striped
-        // table": score every table in #main-container by how many
-        // links point at THIS contest's /tasks/ pages and use the
-        // best match. Other tables (submissions, results) cannot
-        // win because their links never match the contest prefix.
-        const prefix = `/contests/${id}/tasks/`;
-        let bestRows = null;
-        let bestCount = 0;
-        for (const table of document.querySelectorAll('#main-container table')) {
-            const body = table.tBodies && table.tBodies[0];
-            if (!body) continue;
-            let count = 0;
-            for (const row of body.rows) {
-                const a = row.querySelector('a[href*="/tasks/"]');
-                if (a && (a.getAttribute('href') || '').includes(prefix)) count += 1;
-            }
-            if (count > bestCount) {
-                bestCount = count;
-                bestRows = body.rows;
-            }
+        const res = await fetch(`/contests/${id}/tasks`, {
+            credentials: 'same-origin',
+        });
+        if (!res.ok) throw new Error(`tasks fetch: ${res.status}`);
+        // A login/redirect landing must never be parsed as a task list.
+        const finalPath = new URL(res.url).pathname;
+        if (!finalPath.startsWith(`/contests/${id}/tasks`)) {
+            throw new Error(`tasks fetch redirected: ${finalPath}`);
         }
-        if (!bestRows) return [];
+        const doc = new DOMParser().parseFromString(
+            await res.text(),
+            'text/html'
+        );
+        const re = new RegExp(
+            `^/contests/${id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/tasks/[^/]+/?$`
+        );
+        const seen = new Set();
         const links = [];
-        for (const row of bestRows) {
-            const anchor = row.querySelector('a[href*="/tasks/"]');
-            if (
-                anchor &&
-                (anchor.getAttribute('href') || '').includes(prefix)
-            ) {
-                links.push(anchor.href);
+        for (const a of doc.querySelectorAll('a[href]')) {
+            let u;
+            try {
+                u = new URL(a.getAttribute('href'), window.location.origin);
+            } catch {
+                continue;
             }
+            if (u.origin !== window.location.origin) continue;
+            if (!re.test(u.pathname)) continue;
+            const href = u.href;
+            if (seen.has(href)) continue;
+            seen.add(href);
+            links.push(href);
             if (links.length >= MAX_TASKS) break;
         }
         return links;
     }
 
-    function onClick(event) {
+    function setLabel(text) {
+        if (addedLink) addedLink.textContent = text;
+    }
+
+    async function onClick(event) {
         event.preventDefault();
-        if (addedLink.dataset.opened === '1') return;
-        addedLink.dataset.opened = '1';
-        addedLink.textContent = '全ての問題（オープン済み）';
+        if (opening) return;
+        opening = true;
         addedLink.classList.add('disabled');
-        const links = taskLinks();
-        for (const href of links) {
-            window.open(href, '_blank', 'noopener');
+        setLabel('全ての問題（取得中…）');
+        try {
+            const links = await officialTaskLinks();
+            if (links.length === 0) {
+                setLabel('全ての問題（問題が見つかりません）');
+                return;
+            }
+            const res = await chrome.runtime.sendMessage({
+                type: 'atc-open-tabs',
+                urls: links,
+            });
+            const opened = res && typeof res.opened === 'number' ? res.opened : 0;
+            if (opened === 0) {
+                setLabel('全ての問題（オープン失敗・再試行）');
+                return;
+            }
+            const failed = links.length - opened;
+            setLabel(
+                failed > 0
+                    ? `全ての問題（${opened}/${links.length}件オープン）`
+                    : `全ての問題（${opened}件オープン済み）`
+            );
+        } catch (error) {
+            console.warn(`[atc-module:${ID}] open failed`, error);
+            setLabel('全ての問題（失敗・再試行）');
+        } finally {
+            opening = false;
+            addedLink.classList.remove('disabled');
         }
     }
 
     atcModules.register(ID, {
         init() {
             const path = window.location.pathname || '';
-            // Contest top-level pages only: /contests/<id> and subpages
-            // that carry the nav tabs, excluding the bare index/archive.
+            // Contest pages only: /contests/<id> and subpages that carry
+            // the nav tabs, excluding the bare index/archive.
             if (!/^\/contests\/[^/]+/.test(path)) return;
             if (/^\/contests\/(archive)?\/?$/.test(path)) return;
             const nav = document.querySelector('.nav.nav-tabs');
@@ -111,6 +144,7 @@
                 addedLi = null;
                 addedLink = null;
             }
+            opening = false;
         },
     });
 })();
