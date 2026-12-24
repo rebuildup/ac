@@ -12,8 +12,13 @@
 
 globalThis.atcModules = (() => {
     const registry = new Map(); // id -> { init, destroy }
-    const active = new Map();   // id -> def whose init ran
+    const active = new Map();   // id -> { def, mode } whose init ran
     let booted = false;
+    // Reconciles and per-module init/destroy are serialized through
+    // this chain so a stale settings snapshot can never interleave
+    // with a newer one, and destroy() always runs after init()
+    // settles (init may be async).
+    let queue = Promise.resolve();
 
     function catalog() {
         return Array.isArray(globalThis.atcCatalog) ? globalThis.atcCatalog : [];
@@ -32,28 +37,33 @@ globalThis.atcModules = (() => {
         );
     }
 
-    function safeCall(fn, id, phase) {
+    async function activateNow(entry, state, mode) {
+        const def = registry.get(entry.id);
+        if (!def || typeof def.init !== 'function' || active.has(entry.id)) return;
+        active.set(entry.id, { def, mode });
         try {
-            fn();
+            await def.init({ id: entry.id, settings: state });
         } catch (error) {
-            console.warn(`[atc-module:${id}] ${phase} failed`, error);
+            console.warn(`[atc-module:${entry.id}] init failed`, error);
         }
     }
 
-    function activate(entry, state) {
-        const def = registry.get(entry.id);
-        if (!def || typeof def.init !== 'function' || active.has(entry.id)) return;
-        active.set(entry.id, def);
-        safeCall(() => def.init({ id: entry.id, settings: state }), entry.id, 'init');
+    async function deactivateNow(id) {
+        const rec = active.get(id);
+        if (!rec) return;
+        active.delete(id);
+        try {
+            if (typeof rec.def.destroy === 'function') {
+                await rec.def.destroy();
+            }
+        } catch (error) {
+            console.warn(`[atc-module:${id}] destroy failed`, error);
+        }
     }
 
-    function deactivate(id) {
-        const def = active.get(id);
-        if (!def) return;
-        active.delete(id);
-        safeCall(() => {
-            if (typeof def.destroy === 'function') def.destroy();
-        }, id, 'destroy');
+    function enqueue(task) {
+        queue = queue.then(task, task);
+        return queue;
     }
 
     // Catalog entries with `world: 'main'` run in the page MAIN world
@@ -78,9 +88,16 @@ globalThis.atcModules = (() => {
         }
     }
 
-    async function reconcile() {
-        const settings = await atcSettings.load();
-        const wanted = new Set();
+    async function doReconcile() {
+        let settings;
+        try {
+            settings = await atcSettings.load();
+        } catch (error) {
+            console.warn('[atc-modules] reconcile failed', error);
+            return;
+        }
+        // id -> { state, mode } the page should be running right now.
+        const wanted = new Map();
         for (const entry of catalog()) {
             if (!entry || typeof entry.id !== 'string') {
                 continue;
@@ -100,17 +117,34 @@ globalThis.atcModules = (() => {
                 continue;
             }
             if (allowed) {
-                wanted.add(entry.id);
+                wanted.set(entry.id, {
+                    state,
+                    mode: state && state.mode,
+                });
             }
         }
+        // Tear down modules that were disabled, left the URL scope, or
+        // whose mode changed (mode is part of the init contract, so a
+        // mode switch is a full destroy + init, never an in-place
+        // update).
         for (const id of [...active.keys()]) {
-            if (!wanted.has(id)) deactivate(id);
-        }
-        for (const id of wanted) {
-            if (!active.has(id)) {
-                activate(entryFor(id), settings.modules[id]);
+            const want = wanted.get(id);
+            const rec = active.get(id);
+            if (!want || want.mode !== rec.mode) {
+                await deactivateNow(id);
             }
         }
+        for (const [id, want] of wanted) {
+            const rec = active.get(id);
+            if (!rec || rec.mode !== want.mode) {
+                const entry = entryFor(id);
+                await activateNow(entry, want.state, want.mode);
+            }
+        }
+    }
+
+    function reconcile() {
+        return enqueue(doReconcile);
     }
 
     function register(id, def) {

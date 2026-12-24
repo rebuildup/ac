@@ -50,7 +50,12 @@ globalThis.atcSettings = (() => {
                 if (typeof current.enabled === 'boolean') {
                     merged.enabled = current.enabled;
                 }
-                if (typeof current.mode === 'string') {
+                if (
+                    typeof current.mode === 'string' &&
+                    (!Array.isArray(entry.modes) ||
+                        entry.modes.length === 0 ||
+                        entry.modes.some((mode) => mode && mode.id === current.mode))
+                ) {
                     merged.mode = current.mode;
                 }
             }

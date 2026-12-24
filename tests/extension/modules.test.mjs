@@ -199,3 +199,68 @@ test('exclusive modes reject unknown values', async () => {
     settings = await ctx.atcSettings.load();
     assert.equal(settings.modules['mod-m'].mode, 'minimal');
 });
+
+test('invalid stored mode falls back to the catalog default', async () => {
+    const chrome = makeChrome();
+    chrome._local.set('atc.settings', {
+        version: 1,
+        modules: { 'mod-m': { enabled: true, mode: 'bogus' } },
+    });
+    const ctx = makeContext(chrome);
+    const modes = [];
+    ctx.atcModules.register('mod-m', {
+        init: (c) => modes.push(c.settings.mode),
+    });
+    ctx.atcModules.boot();
+    await flush();
+    const settings = await ctx.atcSettings.load();
+    assert.equal(settings.modules['mod-m'].mode, 'full');
+    assert.deepEqual(modes, ['full'], 'init sees the normalized mode');
+});
+
+test('a mode change is a full destroy + init', async () => {
+    const chrome = makeChrome();
+    const ctx = makeContext(chrome);
+    const events = [];
+    ctx.atcModules.register('mod-m', {
+        init: (c) => events.push(`init:${c.settings.mode}`),
+        destroy: () => events.push('destroy'),
+    });
+    ctx.atcModules.boot();
+    await flush();
+    assert.deepEqual(events, ['init:full']);
+
+    await ctx.atcSettings.setModule('mod-m', { mode: 'minimal' });
+    await fireSettings(chrome);
+    assert.deepEqual(events, ['init:full', 'destroy', 'init:minimal']);
+
+    // Re-selecting the same mode must not churn the module.
+    await ctx.atcSettings.setModule('mod-m', { mode: 'minimal' });
+    await fireSettings(chrome);
+    assert.deepEqual(events, ['init:full', 'destroy', 'init:minimal']);
+});
+
+test('destroy waits for an in-flight async init', async () => {
+    const chrome = makeChrome();
+    const ctx = makeContext(chrome);
+    const events = [];
+    let releaseInit;
+    ctx.atcModules.register('mod-a', {
+        init: () =>
+            new Promise((resolve) => {
+                releaseInit = () => {
+                    events.push('init-done');
+                    resolve();
+                };
+            }),
+        destroy: () => events.push('destroy'),
+    });
+    ctx.atcModules.boot();
+    await flush();
+    await ctx.atcSettings.setModule('mod-a', { enabled: false });
+    await fireSettings(chrome);
+    assert.deepEqual(events, [], 'destroy must not run before init settles');
+    releaseInit();
+    await flush();
+    assert.deepEqual(events, ['init-done', 'destroy']);
+});

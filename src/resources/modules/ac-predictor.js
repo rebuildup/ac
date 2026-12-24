@@ -27,14 +27,31 @@
 //        minimal script's scope without its usLibs dependencies.
 //  - Config persists in page localStorage ("ac-predictor-config"),
 //    same key as upstream.
-//  - destroy() is best-effort: injected cells are removed and the
-//    active flag stops further updates; upstream MutationObservers
-//    cannot be individually disposed.
+//  - destroy() removes every injected node (standings cells, side
+//    menu + its stylesheet, settings modal + dropdown entries),
+//    disconnects every tracked MutationObserver, and removes every
+//    tracked window/document listener.
 
 'use strict';
 
 (function () {
     const ID = 'ac-predictor';
+
+    // Teardown registry: every MutationObserver and window/document
+    // listener this module creates is tracked so destroy() can fully
+    // dispose them. A mode switch is a full destroy + init, so an
+    // untracked observer from the previous run would keep mutating
+    // the page.
+    const trackedObservers = new Set();
+    const trackedListeners = [];
+    function trackObserver(observer) {
+        trackedObservers.add(observer);
+        return observer;
+    }
+    function trackListener(target, type, fn, options) {
+        target.addEventListener(type, fn, options);
+        trackedListeners.push({ target, type, fn, options });
+    }
 
     // Response-like wrapper for the service-worker fetch proxy.
     function acpFetch(url) {
@@ -784,7 +801,7 @@ class StandingsLoadingView {
     constructor(element) {
         this.element = element;
         this.pendingHooks = [];
-        new MutationObserver(() => this.resolveHooksIfPossible()).observe(this.element, { attributes: true });
+        trackObserver(new MutationObserver(() => this.resolveHooksIfPossible())).observe(this.element, { attributes: true });
     }
     onLoad(hook) {
         if (this.isStandingsLoaded()) {
@@ -936,6 +953,7 @@ async function modifyStandingsRow(row, results) {
     }
     else {
         const result = await results(userScreenName);
+        if (!globalThis.__atcPredictorActive) return;
         perfCell.append(getPerfElem(result));
         ratingCell.append(getRatingElem(result));
     }
@@ -979,7 +997,7 @@ class StandingsTableView {
         this.element.querySelectorAll(".ac-predictor-standings-elem").forEach((elem) => elem.remove());
     }
     initHandler() {
-        new MutationObserver(() => this.update()).observe(this.element.tBodies[0], {
+        trackObserver(new MutationObserver(() => this.update())).observe(this.element.tBodies[0], {
             childList: true,
         });
         const statsRow = this.element.querySelector(".standings-statistics");
@@ -987,11 +1005,11 @@ class StandingsTableView {
             throw new Error("statsRow not found");
         }
         const acElems = statsRow.querySelectorAll(".standings-ac");
-        const refreshObserver = new MutationObserver((records) => {
+        const refreshObserver = trackObserver(new MutationObserver((records) => {
             if (isDebugMode())
                 console.log("fire refreshHooks", records);
             this.refreshHooks.forEach(f => f());
-        });
+        }));
         acElems.forEach(elem => refreshObserver.observe(elem, { childList: true }));
     }
     static Get(resultDataProvider) {
@@ -1226,7 +1244,7 @@ class EstimatorElement {
     }
 }
 const estimator = new EstimatorElement();
-const sidemenuHtml = "<style>\n    #menu-wrap {\n        pointer-events: none;\n        display: block;\n        position: fixed;\n        top: 0;\n        z-index: 20;\n        width: 400px;\n        right: -350px;\n        transition: all 150ms 0ms ease;\n        margin-top: 50px;\n    }\n\n    #sidemenu {\n        pointer-events: auto;\n        background: #000;\n        opacity: 0.85;\n    }\n    #sidemenu-key {\n        pointer-events: auto;\n        border-radius: 5px 0px 0px 5px;\n        background: #000;\n        opacity: 0.85;\n        color: #FFF;\n        padding: 30px 0;\n        cursor: pointer;\n        margin-top: 100px;\n        text-align: center;\n    }\n\n    #sidemenu {\n        display: inline-block;\n        width: 350px;\n        float: right;\n    }\n\n    #sidemenu-key {\n        display: inline-block;\n        width: 50px;\n        float: right;\n    }\n\n    .sidemenu-active {\n        transform: translateX(-350px);\n    }\n\n    .sidemenu-txt {\n        color: #DDD;\n    }\n\n    .menu-wrapper {\n        border-bottom: 1px solid #FFF;\n    }\n\n    .menu-header {\n        margin: 10px 20px 10px 20px;\n        user-select: none;\n    }\n\n    .menu-box {\n        overflow: hidden;\n        transition: all 300ms 0s ease;\n    }\n    .menu-box-collapse {\n        height: 0px !important;\n    }\n    .menu-box-collapse .menu-content {\n        transform: translateY(-100%);\n    }\n    .menu-content {\n        padding: 10px 20px 10px 20px;\n        transition: all 300ms 0s ease;\n    }\n    .cnvtb-fixed {\n        z-index: 19;\n    }\n</style>\n<div id=\"menu-wrap\">\n    <div id=\"sidemenu\" class=\"container\"></div>\n    <div id=\"sidemenu-key\" class=\"glyphicon glyphicon-menu-left\"></div>\n</div>";
+const sidemenuHtml = "<style data-atc-predictor>\n    #menu-wrap {\n        pointer-events: none;\n        display: block;\n        position: fixed;\n        top: 0;\n        z-index: 20;\n        width: 400px;\n        right: -350px;\n        transition: all 150ms 0ms ease;\n        margin-top: 50px;\n    }\n\n    #sidemenu {\n        pointer-events: auto;\n        background: #000;\n        opacity: 0.85;\n    }\n    #sidemenu-key {\n        pointer-events: auto;\n        border-radius: 5px 0px 0px 5px;\n        background: #000;\n        opacity: 0.85;\n        color: #FFF;\n        padding: 30px 0;\n        cursor: pointer;\n        margin-top: 100px;\n        text-align: center;\n    }\n\n    #sidemenu {\n        display: inline-block;\n        width: 350px;\n        float: right;\n    }\n\n    #sidemenu-key {\n        display: inline-block;\n        width: 50px;\n        float: right;\n    }\n\n    .sidemenu-active {\n        transform: translateX(-350px);\n    }\n\n    .sidemenu-txt {\n        color: #DDD;\n    }\n\n    .menu-wrapper {\n        border-bottom: 1px solid #FFF;\n    }\n\n    .menu-header {\n        margin: 10px 20px 10px 20px;\n        user-select: none;\n    }\n\n    .menu-box {\n        overflow: hidden;\n        transition: all 300ms 0s ease;\n    }\n    .menu-box-collapse {\n        height: 0px !important;\n    }\n    .menu-box-collapse .menu-content {\n        transform: translateY(-100%);\n    }\n    .menu-content {\n        padding: 10px 20px 10px 20px;\n        transition: all 300ms 0s ease;\n    }\n    .cnvtb-fixed {\n        z-index: 19;\n    }\n</style>\n<div id=\"menu-wrap\">\n    <div id=\"sidemenu\" class=\"container\"></div>\n    <div id=\"sidemenu-key\" class=\"glyphicon glyphicon-menu-left\"></div>\n</div>";
 class SideMenu {
     pendingElements;
     constructor() {
@@ -1247,7 +1265,7 @@ class SideMenu {
             key.classList.toggle("glyphicon-menu-right");
             wrap.classList.toggle("sidemenu-active");
         });
-        window.addEventListener("onresize", resizeSidemenuHeight);
+        trackListener(window, "onresize", resizeSidemenuHeight);
         document.getElementById("sidemenu").addEventListener("click", (event) => {
             const target = event.target;
             const header = target.closest(".menu-header");
@@ -1831,9 +1849,22 @@ if (mode === "full" && isExtendedStandingsPage()) {
         },
         destroy() {
             globalThis.__atcPredictorActive = false;
+            for (const observer of trackedObservers) observer.disconnect();
+            trackedObservers.clear();
+            for (const { target, type, fn, options } of trackedListeners.splice(0)) {
+                target.removeEventListener(type, fn, options);
+            }
             document
                 .querySelectorAll('.ac-predictor-standings-elem')
                 .forEach((elem) => elem.remove());
+            document.getElementById('menu-wrap')?.remove();
+            document
+                .querySelector('#main-div > style[data-atc-predictor]')
+                ?.remove();
+            document.getElementById('modal-ac-predictor-settings')?.remove();
+            document
+                .querySelectorAll('#ac-predictor-settings-dropdown-button')
+                .forEach((button) => button.closest('li')?.remove());
         },
     });
 })();

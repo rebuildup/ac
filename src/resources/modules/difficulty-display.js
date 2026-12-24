@@ -49,6 +49,12 @@
     ];
 
     let styleEl = null;
+    // Teardown contract: `active` guards async continuations so an
+    // in-flight fetch cannot render after destroy(); every injected
+    // node carries an `atc-dd*` marker class or id and every class
+    // added to a host element is recorded in `injectedClasses`.
+    let active = false;
+    const injectedClasses = new Map();
     const moduleState = { hideDifficulty: false };
     const stateLoaded = chrome.storage.local
         .get(STORAGE_KEY)
@@ -172,7 +178,7 @@
                 `border-box linear-gradient(to top, ${code} ${fillRatio * 100}%, ` +
                 `rgba(0,0,0,0) ${fillRatio * 100}%)`;
         }
-        const cls = `topcoder-like-circle ${big ? 'topcoder-like-circle-big' : ''} rating-circle`;
+        const cls = `topcoder-like-circle ${big ? 'topcoder-like-circle-big' : ''} rating-circle atc-dd`;
         const content = extra ? `Difficulty: ${extra}` : `Difficulty: ${rating}`;
         return `<span class="${cls}" style="border-color:${borderColor};background:${background};" title="${content}"></span>`;
     };
@@ -180,7 +186,7 @@
         if (Number.isNaN(difficulty)) {
             const cls =
                 `glyphicon glyphicon-question-sign aria-hidden='true' ` +
-                `difficulty-unavailable ${big ? 'difficulty-unavailable-icon-big' : 'difficulty-unavailable-icon'}`;
+                `difficulty-unavailable ${big ? 'difficulty-unavailable-icon-big' : 'difficulty-unavailable-icon'} atc-dd`;
             return `<span class="${cls}" title="Difficulty is unavailable."></span>`;
         }
         return topcoderLikeCircle(getColor(difficulty), difficulty, big, extra);
@@ -693,6 +699,7 @@
                 }
             }
         }
+        if (!active) return;
 
         const elements = getElementsColorizable().filter(
             (el) => el.taskID in problemModels
@@ -703,13 +710,19 @@
             for (const el of elements) {
                 const model = problemModels[el.taskID];
                 const difficulty = clipDifficulty(model?.difficulty ?? NaN);
+                const added = [];
                 if (!Number.isNaN(difficulty)) {
-                    el.element.classList.add(getRatingColorClass(difficulty));
+                    added.push(getRatingColorClass(difficulty));
                 } else {
-                    el.element.classList.add('difficulty-unavailable');
+                    added.push('difficulty-unavailable');
                 }
+                el.element.classList.add(...added);
+                injectedClasses.set(el.element, added);
                 if (model?.is_experimental) {
-                    el.element.insertAdjacentText('afterbegin', '🧪');
+                    el.element.insertAdjacentHTML(
+                        'afterbegin',
+                        '<span class="atc-dd-exp">🧪</span>'
+                    );
                 }
                 el.element.insertAdjacentHTML(
                     el.afterbegin ? 'afterbegin' : 'beforebegin',
@@ -731,7 +744,7 @@
                 const experimental = model?.is_experimental ? '🧪' : '';
                 problemStatusEl.insertAdjacentHTML(
                     'beforeend',
-                    ` / Difficulty: <span style="font-weight:bold" class="${cls}">${experimental}${value}</span>`
+                    `<span class="atc-dd-status"> / Difficulty: <span style="font-weight:bold" class="${cls}">${experimental}${value}</span></span>`
                 );
 
                 if (submissions.length > 0) {
@@ -746,7 +759,7 @@
                     if (statusHtml.length > 0) {
                         problemStatusEl.insertAdjacentHTML(
                             'beforeend',
-                            ` / Status: ${statusHtml}`
+                            `<span class="atc-dd-status"> / Status: ${statusHtml}</span>`
                         );
                     }
                     let scoresHtml = '';
@@ -757,7 +770,7 @@
                     if (scoresHtml.length > 0) {
                         problemStatusEl.insertAdjacentHTML(
                             'beforeend',
-                            ` / Scores: ${scoresHtml}`
+                            `<span class="atc-dd-status"> / Scores: ${scoresHtml}</span>`
                         );
                     }
                 }
@@ -787,14 +800,14 @@
     }
 
     const SETTINGS_HTML =
-        '<h2>atcoder-difficulty-display</h2><hr />' +
+        '<div id="atc-dd-settings"><h2>atcoder-difficulty-display</h2><hr />' +
         '<div class="form-horizontal">' +
         '<div class="form-group">' +
         '<label class="control-label col-sm-3">ネタバレ防止</label>' +
         '<div class="col-sm-5"><div class="checkbox"><label>' +
         `<input type="checkbox" id="${ID}-hide" />` +
         ' 画面上のボタンを押した後に難易度が表示されるようにする' +
-        '</label></div></div></div></div>';
+        '</label></div></div></div></div></div>';
 
     function settingPageProcess() {
         const insertion = document.getElementsByClassName('form-horizontal')[0];
@@ -803,7 +816,7 @@
         const box = document.getElementById(`${ID}-hide`);
         if (box) {
             stateLoaded.then(() => {
-                box.checked = moduleState.hideDifficulty;
+                if (active) box.checked = moduleState.hideDifficulty;
             });
             box.addEventListener('change', () => {
                 moduleState.hideDifficulty = box.checked;
@@ -814,10 +827,12 @@
 
     atcModules.register(ID, {
         init() {
+            active = true;
             const isContest = URL_[3] === 'contests' && URL_.length >= 5;
             const isSettings = URL_[3] === 'settings' && URL_.length === 4;
             if (!isContest && !isSettings) return;
             stateLoaded.then(() => {
+                if (!active) return;
                 if (isContest) {
                     contestPageProcess().catch((error) =>
                         console.warn(`[atc-module:${ID}] failed`, error)
@@ -828,10 +843,20 @@
             });
         },
         destroy() {
+            active = false;
             if (styleEl) {
                 styleEl.remove();
                 styleEl = null;
             }
+            document.getElementById(`${ID}-reveal`)?.remove();
+            document.getElementById('atc-dd-settings')?.remove();
+            document
+                .querySelectorAll('.atc-dd, .atc-dd-exp, .atc-dd-status')
+                .forEach((el) => el.remove());
+            for (const [el, classes] of injectedClasses) {
+                for (const cls of classes) el.classList.remove(cls);
+            }
+            injectedClasses.clear();
         },
     });
 })();

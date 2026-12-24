@@ -28,6 +28,9 @@
     let choices = new Map(); // langId -> { checkbox, label }
     const state = { languages: [], choice: null };
     let loaded = false;
+    let active = false;
+    let langSelectEl = null;
+    let selectChangeHandler = null;
 
     function loadState() {
         if (loaded) return Promise.resolve(state);
@@ -162,6 +165,7 @@
 
     atcModules.register(ID, {
         init() {
+            active = true;
             const path = window.location.pathname || '';
             if (!/^\/contests\/[^/]+\/(tasks\/[^/]+|submit|custom_test)/.test(path)) {
                 return;
@@ -182,13 +186,16 @@
 
             buildModal();
 
-            select.addEventListener('change', () => {
+            langSelectEl = select;
+            selectChangeHandler = () => {
                 state.choice = select.value;
                 saveState();
                 highlightButtons();
-            });
+            };
+            select.addEventListener('change', selectChangeHandler);
 
             loadState().then(() => {
+                if (!active) return;
                 if (state.choice && !select.value) {
                     select.value = state.choice;
                     select.dispatchEvent(new Event('change', { bubbles: true }));
@@ -197,6 +204,12 @@
             });
         },
         destroy() {
+            active = false;
+            if (langSelectEl && selectChangeHandler) {
+                langSelectEl.removeEventListener('change', selectChangeHandler);
+            }
+            langSelectEl = null;
+            selectChangeHandler = null;
             if (group) group.remove();
             if (cog) cog.remove();
             if (modal) modal.remove();

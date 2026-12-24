@@ -25,9 +25,12 @@
 //    after DOMContentLoaded via the service worker, still ahead of
 //    the window load event the official graph binds to. The
 //    official-init blocking hooks are kept verbatim.
-//  - destroy() removes the ticker listener, injected buttons and
-//    stops the data watcher; the canvases keep the last render
-//    (upstream had no disable path either).
+//  - destroy() removes the ticker listener, injected buttons,
+//    published stages and window globals, stops the data watcher,
+//    and restores the patched window.addEventListener / jQuery
+//    hooks. The official rating graph cannot be redrawn in-place
+//    (its init was deliberately blocked, as upstream did); it
+//    returns on the next page load — upstream had no disable path.
 
 'use strict';
 
@@ -107,18 +110,20 @@
         if (jq && jq.fn) {
             if (jq.fn.load && !jq.fn.load.__perfGraphHooked) {
                 const originalLoad = jq.fn.load;
-                jq.fn.load = function (url) {
+                const hooked = function (url) {
                     if (this[0] === window && typeof url === 'function') {
                         return this;
                     }
                     return originalLoad.apply(this, arguments);
                 };
-                jq.fn.load.__perfGraphHooked = true;
+                hooked.__perfGraphHooked = true;
+                hooked.__perfGraphOriginal = originalLoad;
+                jq.fn.load = hooked;
             }
 
             if (jq.fn.on && !jq.fn.on.__perfGraphHooked) {
                 const originalOn = jq.fn.on;
-                jq.fn.on = function (types) {
+                const hooked = function (types) {
                     if (
                         this[0] === window &&
                         typeof types === 'string' &&
@@ -128,7 +133,9 @@
                     }
                     return originalOn.apply(this, arguments);
                 };
-                jq.fn.on.__perfGraphHooked = true;
+                hooked.__perfGraphHooked = true;
+                hooked.__perfGraphOriginal = originalOn;
+                jq.fn.on = hooked;
             }
         }
 
@@ -150,6 +157,7 @@
                 return originalAddEventListener.apply(this, arguments);
             };
             window.__nativeLoadHooked = true;
+            window.__atcOriginalAddEventListener = originalAddEventListener;
         }
 
         return !!(jq && jq.fn && jq.fn.load && jq.fn.load.__perfGraphHooked);
@@ -1305,6 +1313,39 @@
                     );
                 } catch {}
                 window.__atcPerfGraphTicker = null;
+            }
+            // Clear our render so the (cloned) canvases go blank; the
+            // official graph cannot be redrawn in-place because its
+            // init was deliberately blocked — it comes back on the
+            // next page load, same as upstream's no-disable design.
+            for (const key of ['stageGraph', 'stageStatus']) {
+                const stage = window[key];
+                if (stage) {
+                    try {
+                        stage.enableMouseOver(0);
+                        stage.removeAllChildren();
+                        stage.clear();
+                        stage.update();
+                    } catch {}
+                    window[key] = null;
+                }
+            }
+            delete window.__customInit;
+            // Restore the page globals we patched so a disabled module
+            // leaves no trace; re-enable re-arms the hooks.
+            if (window.__atcOriginalAddEventListener) {
+                window.addEventListener = window.__atcOriginalAddEventListener;
+                window.__atcOriginalAddEventListener = null;
+                delete window.__nativeLoadHooked;
+            }
+            const jq = window.$ || window.jQuery;
+            if (jq && jq.fn) {
+                if (jq.fn.load && jq.fn.load.__perfGraphOriginal) {
+                    jq.fn.load = jq.fn.load.__perfGraphOriginal;
+                }
+                if (jq.fn.on && jq.fn.on.__perfGraphOriginal) {
+                    jq.fn.on = jq.fn.on.__perfGraphOriginal;
+                }
             }
         }
 

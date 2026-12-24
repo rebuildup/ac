@@ -29,6 +29,7 @@
 
     let observer = null;
     let queueTimer = null;
+    let active = false;
     const pending = new Set();
     const injected = [];
     let styleEl = null;
@@ -72,6 +73,7 @@
 
     async function loadEditorial(link) {
         const [content, history] = await fetchEditorial(link);
+        if (!active) return;
         renderEditorial(link, content, history);
     }
 
@@ -110,6 +112,7 @@
 
     atcModules.register(ID, {
         init() {
+            active = true;
             const path = window.location.pathname || '';
             if (!/^\/contests\/[^/]+\/editorial\/?(\?.*)?$/.test(path)) return;
             ensureStyle();
@@ -123,6 +126,7 @@
             for (const link of links) observer.observe(link);
         },
         destroy() {
+            active = false;
             if (observer) {
                 observer.disconnect();
                 observer = null;
