@@ -35,6 +35,30 @@ cd atcoder
 cargo install atcoder-cli --version 3.0.0 --locked
 ```
 
+### リリースアーカイブで導入する場合
+
+[Releases](https://github.com/rebuildup/atc/releases) から、お使いの環境に合うファイルを選びます。
+
+| 環境 | アーカイブ |
+| --- | --- |
+| macOS（Apple Silicon） | `atc-<version>-aarch64-apple-darwin.tar.gz` |
+| macOS（Intel） | `atc-<version>-x86_64-apple-darwin.tar.gz` |
+| Linux（x86_64） | `atc-<version>-x86_64-unknown-linux-gnu.tar.gz` |
+| Windows（x86_64） | `atc-<version>-x86_64-pc-windows-msvc.zip` |
+
+アーカイブと同じページにある `SHA256SUMS.txt` でチェックサムを確認してから展開し、`atc`（Windows は `atc.exe`）を PATH の通ったディレクトリに置きます。
+
+```sh
+# macOS / Linux の例(v3.0.0・Apple Silicon の場合)
+curl -LO https://github.com/rebuildup/atc/releases/download/v3.0.0/atc-3.0.0-aarch64-apple-darwin.tar.gz
+curl -LO https://github.com/rebuildup/atc/releases/download/v3.0.0/SHA256SUMS.txt
+grep aarch64-apple-darwin SHA256SUMS.txt | shasum -a 256 -c
+tar -xzf atc-3.0.0-aarch64-apple-darwin.tar.gz
+install -m 755 atc ~/.local/bin/atc   # PATH の通ったディレクトリに置き換えてください
+```
+
+Windows では zip を展開し、`atc.exe` を PATH の通ったディレクトリに置きます。`atc --version` で `atc 3.0.0` と表示されれば完了です。
+
 ## 過去問を解く
 
 まずはログインせず、[ABC350 A](https://atcoder.jp/contests/abc350/tasks/abc350_a) のサンプルを試します。以下は作業ディレクトリの直下で実行します。
