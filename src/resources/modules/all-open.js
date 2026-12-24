@@ -1,0 +1,77 @@
+// all-open — port of Greasy Fork #387471 "atcoder_all_open"
+// (hotman, no explicit @license on Greasy Fork).
+//
+// Adds a 全ての問題 tab next to the 問題 tab on contest pages.
+// Clicking it opens every task page (up to 20) in new tabs.
+//
+// Port notes:
+//  - upstream chained through an intermediate `?all_open=yes` page so
+//    the tab-opening ran without a user gesture; modern Chrome blocks
+//    those window.open calls, so this port opens the tasks directly
+//    inside the click handler (one user activation) and disables the
+//    link afterwards to prevent repeat bursts.
+//  - upstream inserted the tab with jQuery-free DOM already; kept.
+
+'use strict';
+
+(function () {
+    const ID = 'all-open';
+    const MAX_TASKS = 20;
+    let addedLi = null;
+    let addedLink = null;
+
+    function taskLinks() {
+        const table = document.querySelector(
+            'table.table-bordered.table-striped, table.table.table-bordered.table-striped'
+        );
+        const body = table && table.tBodies[0];
+        if (!body) return [];
+        const links = [];
+        for (const row of body.rows) {
+            const anchor = row.querySelector('a[href*="/tasks/"]');
+            if (anchor) links.push(anchor.href);
+            if (links.length >= MAX_TASKS) break;
+        }
+        return links;
+    }
+
+    function onClick(event) {
+        event.preventDefault();
+        if (addedLink.dataset.opened === '1') return;
+        addedLink.dataset.opened = '1';
+        addedLink.textContent = '全ての問題（オープン済み）';
+        addedLink.classList.add('disabled');
+        const links = taskLinks();
+        for (const href of links) {
+            window.open(href, '_blank', 'noopener');
+        }
+    }
+
+    atcModules.register(ID, {
+        init() {
+            const path = window.location.pathname || '';
+            // Contest top-level pages only: /contests/<id> and subpages
+            // that carry the nav tabs, excluding the bare index/archive.
+            if (!/^\/contests\/[^/]+/.test(path)) return;
+            if (/^\/contests\/(archive)?\/?$/.test(path)) return;
+            const nav = document.querySelector('.nav.nav-tabs');
+            if (!nav) return;
+            // Insert after the 問題 tab (3rd position like upstream).
+            addedLi = document.createElement('li');
+            addedLink = document.createElement('a');
+            addedLink.href = 'javascript:void(0);';
+            addedLink.textContent = '全ての問題';
+            addedLink.addEventListener('click', onClick);
+            addedLi.appendChild(addedLink);
+            const ref = nav.children[2] || null;
+            nav.insertBefore(addedLi, ref);
+        },
+        destroy() {
+            if (addedLi) {
+                addedLi.remove();
+                addedLi = null;
+                addedLink = null;
+            }
+        },
+    });
+})();

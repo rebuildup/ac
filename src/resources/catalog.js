@@ -22,4 +22,61 @@
 
 'use strict';
 
-globalThis.atcCatalog = [];
+globalThis.atcCatalog = [
+    {
+        id: 'dropdown-tasks',
+        title: '問題タブのドロップダウン',
+        description:
+            'コンテストページで問題タブにホバーすると全問題一覧を表示します（AtCoder Dropdown Tasks 移植）',
+        defaultEnabled: true,
+        urlPrefixes: ['/contests/'],
+    },
+    {
+        id: 'all-open',
+        title: '全ての問題を一括オープン',
+        description:
+            '問題一覧の横に「全ての問題」タブを追加し、クリックで最大20件の問題ページを開きます（atcoder_all_open 移植）',
+        defaultEnabled: true,
+        urlPrefixes: ['/contests/'],
+    },
+    {
+        id: 'language-buttons',
+        title: '言語選択ボタン',
+        description:
+            '提出フォームの言語セレクタ横に、よく使う言語のワンクリックボタンを追加します（AtCoderLanguageButtons 移植）',
+        defaultEnabled: true,
+        urlPrefixes: ['/contests/'],
+    },
+    {
+        id: 'user-colorizer',
+        title: '提出ユーザーのレート色付け',
+        description:
+            '提出一覧のユーザー名をレート帯とランキングに応じて色付けします（AtCoder Submission User Colorizer 移植）',
+        defaultEnabled: true,
+        urlPrefixes: ['/contests/'],
+    },
+    {
+        id: 'performance-colorizer',
+        title: '成績ページのパフォーマンス色付け',
+        description:
+            '/users/<name>/history のパフォーマンス・レート値をレート帯で色付けします（AtCoderPerformanceColorizer 移植）',
+        defaultEnabled: true,
+        urlPrefixes: ['/users/'],
+    },
+    {
+        id: 'difficulty-display',
+        title: 'AtCoder Problems 難易度表示',
+        description:
+            '問題リンクに推定難易度円を表示し、問題ページに難易度と提出状況を追加します。kenkoooo.com の公開データを読み取ります（atcoder-difficulty-display 移植）',
+        defaultEnabled: true,
+        urlPrefixes: ['/contests/', '/settings'],
+    },
+    {
+        id: 'all-editorials',
+        title: '解説ぜんぶ見る',
+        description:
+            'コンテストの解説一覧ページで、各問題の解説をその場に展開して一覧表示します（View All Editorials 移植）',
+        defaultEnabled: true,
+        urlPrefixes: ['/contests/'],
+    },
+];

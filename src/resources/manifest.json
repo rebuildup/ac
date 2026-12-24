@@ -6,6 +6,7 @@
   "permissions": ["alarms", "cookies", "scripting", "storage"],
   "host_permissions": [
     "https://atcoder.jp/*",
+    "https://kenkoooo.com/*",
     "http://127.0.0.1/*"
   ],
   "background": {
@@ -19,7 +20,19 @@
   "content_scripts": [
     {
       "matches": ["https://atcoder.jp/*"],
-      "js": ["catalog.js", "settings.js", "modules.js", "content.js"],
+      "js": [
+        "catalog.js",
+        "settings.js",
+        "modules.js",
+        "modules/dropdown-tasks.js",
+        "modules/all-open.js",
+        "modules/language-buttons.js",
+        "modules/user-colorizer.js",
+        "modules/performance-colorizer.js",
+        "modules/difficulty-display.js",
+        "modules/all-editorials.js",
+        "content.js"
+      ],
       "run_at": "document_start",
       "all_frames": false
     }
