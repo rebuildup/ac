@@ -1179,7 +1179,18 @@ class EstimatorElement {
     async afterOpen() {
         const estimatorInputSelector = document.getElementById("estimator-input");
         const estimatorResultSelector = document.getElementById("estimator-res");
-        let model = GetModelFromStateCode(getLS("sidemenu_estimator_state"), getLS("sidemenu_estimator_value"), getPerformanceHistories((await getHistory(userScreenName)).data));
+        // Upstream read the page-global `userScreenName`, which isolated
+        // content scripts cannot see. Derive the handle from the
+        // /users/<name> path instead; off user pages the estimator
+        // works with an empty history.
+        const selfName = (() => {
+            const m = /^\/users\/([^/?]+)/.exec(window.location.pathname || '');
+            return m ? decodeURIComponent(m[1]) : '';
+        })();
+        const historyData = selfName
+            ? (await getHistory(selfName)).data
+            : [];
+        let model = GetModelFromStateCode(getLS("sidemenu_estimator_state"), getLS("sidemenu_estimator_value"), getPerformanceHistories(historyData));
         updateView();
         document.getElementById("estimator-toggle").addEventListener("click", () => {
             model = model.toggle();
@@ -1211,7 +1222,7 @@ class EstimatorElement {
             document.getElementById("estimator-res-desc").innerText = model.resultDesc;
             estimatorInputSelector.value = String(roundedInput);
             estimatorResultSelector.value = String(roundedResult);
-            const tweetStr = `AtCoderのハンドルネーム: ${userScreenName}\n${model.inputDesc}: ${roundedInput}\n${model.resultDesc}: ${roundedResult}\n`;
+            const tweetStr = `AtCoderのハンドルネーム: ${selfName}\n${model.inputDesc}: ${roundedInput}\n${model.resultDesc}: ${roundedResult}\n`;
             document.getElementById("estimator-tweet").href = GetEmbedTweetLink(tweetStr, "https://greasyfork.org/ja/scripts/369954-ac-predictor");
         }
     }
