@@ -22,15 +22,15 @@ fn case_file_name(p: &Path) -> &str {
 /// Natural-order string compare: ASCII digit runs compare by numeric
 /// value, all other characters compare lexically.
 fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let mut atc = a.chars().peekable();
+    let mut ac = a.chars().peekable();
     let mut bc = b.chars().peekable();
     loop {
-        match (atc.peek().copied(), bc.peek().copied()) {
+        match (ac.peek().copied(), bc.peek().copied()) {
             (None, None) => return Ordering::Equal,
             (None, Some(_)) => return Ordering::Less,
             (Some(_), None) => return Ordering::Greater,
             (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
-                let ord = cmp_digit_run(&mut atc, &mut bc);
+                let ord = cmp_digit_run(&mut ac, &mut bc);
                 if ord != Ordering::Equal {
                     return ord;
                 }
@@ -40,7 +40,7 @@ fn natural_cmp(a: &str, b: &str) -> Ordering {
                 if ord != Ordering::Equal {
                     return ord;
                 }
-                atc.next();
+                ac.next();
                 bc.next();
             }
         }

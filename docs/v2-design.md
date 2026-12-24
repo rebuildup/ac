@@ -99,13 +99,13 @@ help を表示する。
 | コマンド | 役割 | 主な出力/次の一手 |
 | --- | --- | --- |
 | `atc init [dir]` | collection/contest の atc 状態初期化 | `.ac/`(config/credentials/activities/results/cache/locks)のみ生成。`Cargo.toml`・`src/`・`cases/` は作らない。祖先に `.ac/` があれば拒否。次は `atc join` と案内 |
-| `atc doctor` | 環境診断 | 実行中バイナリのフルパス、PATH 上の競合(旧 `~/.cargo/bin/atc`、`/usr/sbin/atc`、Windows PowerShell `atc` alias を含む)、ブラウザ検出、`.ac/` 書込可否、拡張状態を一覧 |
+| `atc doctor` | 環境診断 | 実行中バイナリのフルパスと PATH 上の解決結果、同名 `atc*` 実行ファイルの競合(PATHEXT sibling を含む)、ブラウザ検出、`.ac/` 書込可否、拡張状態を一覧 |
 | `atc login` | AtCoder ログイン | ペアリング URL を必ず表示。ブラウザを開けた場合も同 URL を表示。未検出時は URL のみ提示し待機。完了時はアカウント名を表示 |
 | `atc logout` | 資格情報破棄 | 削除した credential の種別のみ表示 |
 | `atc join <target>` | 問題準備 | target はコンテスト ID(`abc350`)・問題参照(`abc350_a`)・task URL・問題 URL。collection cwd で実行し `<root>/<contest>/` の独立パッケージを生成/更新(§5)。コンテスト指定で配下全問題を一括準備。終了済みコンテストは `/register` POST を投げず practice として扱う(§5)。次は `atc test` と案内 |
-| `atc get [problem]` | 再取得 | `cases/` サンプルと `problem.json` 制約の更新。`main.rs`・ユーザーケースは保持。差分があれば変更ファイル一覧 |
+| `atc get [problem]` | 再取得 | `cases/` サンプルと `problem.json` 制約の更新。`src/<label>.rs`・ユーザーケースは保持。差分があれば変更ファイル一覧 |
 | `atc test [problem] [--case N] [--timeout SEC]` | ローカルテスト | 各ケースの pass/fail と最初の失敗 diff、実行コマンドを表示。contest project を cwd に `cargo build --bin <label>`。既定 timeout 30 秒 |
-| `atc submit [problem] [--language PATTERN]` | 提出と結果確認 | `<label>/main.rs` を提出 → Turnstile 必要時は拡張 bridge 経由で token 取得 → 判定結果(AC/WA/…と実行時間)と結果ページ URL を表示。`--language` 省略時は `.ac/config.json` の `language`、既定 `rust` |
+| `atc submit [problem] [--language PATTERN]` | 提出と結果確認 | `src/<label>.rs` を提出 → Turnstile 必要時は拡張 bridge 経由で token 取得 → 判定結果(AC/WA/…と実行時間)と結果ページ URL を表示。`--language` 省略時は `.ac/config.json` の `language`、既定 `rust` |
 
 - `atc submit` の提出 ID 特定契約(#768): baseline 取得 → POST →
   新規行の特定を `(contest, task)` 単位の OS advisory lock
@@ -640,7 +640,7 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
   (`aarch64-apple-darwin`、`x86_64-apple-darwin`、
   `x86_64-unknown-linux-gnu`、`x86_64-pc-windows-msvc`)を
   `--release --locked` build し、mise (`github:`/`ubi:` backend)
-  互換の `ac-<tag>-<target>.tar.gz` / `.zip` + `SHA256SUMS.txt`
+  互換の `atc-<tag>-<target>.tar.gz` / `.zip` + `SHA256SUMS.txt`
   を GitHub Release へ公開する。タグに `-` を含む prerelease は
   自動で prerelease 扱い。
 - 配布版の version/tag/README 契約の修復と alpha.2 公開・mise

@@ -77,7 +77,7 @@ atcoder/
 
 `abc350/cases/a/` に移動すると、引数なしの `atc test` でその問題を実行できます。作業ディレクトリに複数の A 問題がある場合は、`abc350_a` のように問題を指定してください。
 
-> **レイアウトについて**:v2.1.0 で問題レイアウトが `src/<label>.rs` + `cases/<label>/` に変わりました。公開済みの v2.0.0 で `atc join` すると `<label>/main.rs` + `<label>/cases/` 形式で生成され、v2.0.0 の package は v2.1.0 では拒否されます。[移行手順](#migration) を参照してください。
+> **レイアウトについて**:v2.1.0 で問題レイアウトが `src/<label>.rs` + `cases/<label>/` に変わりました。公開済みの v2.0.0(実行ファイル名 `ac`)で `ac join` すると `<label>/main.rs` + `<label>/cases/` 形式で生成され、v2.0.0 の package は v2.1.0 では拒否されます。[移行手順](#migration) を参照してください。
 
 ### Cargo だけで実行する
 
@@ -127,7 +127,7 @@ atc submit abc350_a
 
 ## 困ったとき
 
-- **別の `atc` が起動する**　PATH 上に同名の別ツール(例: Debian `bsdgames` の `atc`、AtCoder 向けの別 CLI `DuGlaser/atc`)があると競合することがあります。`atc doctor` の `binary` 項目や `mise exec -- atc doctor` で、どの実行ファイルが解決されるか確認できます。
+- **別の `atc` が起動する**　PATH 上に同名の別ツール(例: Debian `bsdgames` の `atc`、AtCoder 向けの別 CLI `DuGlaser/atc`)があると競合することがあります。まず shell でどの実行ファイルが解決されるか確認してください — PowerShell なら `Get-Command atc`、POSIX shell なら `type -a atc` です。意図したバイナリのパスと `atc --version` の出力を確認してから `atc doctor` を実行します(別ツールが先に解決されている場合、そのツールの `doctor` ではなくパスを直してください)。`atc doctor` の `binary` 項目でも PATH 上の `atc` 解決結果と競合を一覧できます。
 - **Cargo が見つからない**　`atc test` と同じシェルで `cargo --version` と `rustc --version` を確認します。mise 経由のときだけ失敗する場合は `mise exec -- cargo --version` と比較し、`RUSTUP_HOME` と `CARGO_HOME` の設定を確認してください。
 - **`mise exec` 経由で `atc test` が Cargo を起動できない**　atc を mise の project pin で入れ、Rust を rustup 等で別管理している場合、mise の `cargo` shim にバージョンが未設定で `cargo build failed` になることがあります（`atc doctor` が `cargo present but --version failed` を警告します）。プロジェクト内だけで直すには、そのディレクトリで `mise use rust@<version>` を実行して `mise.toml` に rust を追加するか、`~/.cargo/bin` を PATH の先頭に置いて atc のバイナリを直接実行してください。グローバルの mise/rustup 設定は変更不要です。
 - **サンプルを取得し直したい**　`atc get abc350_a` で問題データと公式サンプルを更新します。自作ケースには `sample_N.in` / `sample_N.out` 以外の名前を使ってください。
@@ -136,7 +136,20 @@ atc submit abc350_a
 
 ## v2.1.x からの更新
 
-v3.0.0 で実行ファイル名が `ac` から `atc` に変わりました。コマンドは `atc init`・`atc doctor` など `atc` で始まります。`.ac/` の作業データと資格情報はそのまま使えますが、`cargo install` やアーカイブで更新しても古い `ac` バイナリは自動では消えないため、不要になったら手動で削除してください。スクリプトやエイリアスで `ac` を呼んでいる箇所は `atc` に書き換えてください。
+v3.0.0 で実行ファイル名が `ac` から `atc` に変わりました。コマンドは `atc init`・`atc doctor` など `atc` で始まります。`.ac/` の作業データと資格情報はそのまま使えます。
+
+**mise で導入している場合** — `mise.toml` の tool 指定は repository 単位なので、`github:rebuildup/ac@<version>` の項目を `github:rebuildup/atc@3.0.0` に置き換えてください。repository rename に伴う新しい tool identity であり、旧 pin の自動更新ではありません。`mise install` で新しい `atc` が入り、旧 `ac` の shim はそのまま残ります。
+
+**Cargo で導入している場合** — `cargo install` やアーカイブで更新しても古い `ac` バイナリは自動では消えません。削除する場合は、まず `cargo install --list` でその `ac` が `atcoder-cli` の install 記録に属することを確認し、バージョン指定でその記録だけを外してください。パスを直接消すと、OS 標準の `ac`(`/usr/sbin/ac` 等)や第三者ツールを巻き込む可能性があります。
+
+```sh
+cargo install --list          # `atcoder-cli v2.1.1: ac` のように install 元と版を確認
+cargo uninstall atcoder-cli@2.1.1
+```
+
+アーカイブで入れた場合は、配布元が rebuildup のリリースであることを `ac --version` と取得元で確認したうえで、そのファイルだけを削除してください。
+
+スクリプトやエイリアス、CI 設定で `ac` を呼んでいる箇所は `atc` に書き換えてください。
 
 <a id="migration"></a>
 

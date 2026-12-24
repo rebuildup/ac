@@ -51,6 +51,17 @@ jobs:
             echo "Cargo.lock version ${lock} does not match Cargo.toml ${pkg}" >&2
             exit 1
           fi
+          # This workflow packages the `atc` product identity: asset
+          # names and payload paths below are fixed to `atc`. A tag
+          # whose source builds a different bin (the pre-3.0.0 `ac`
+          # line) must fail here — before any build — so that old-name
+          # releases stay immutable and a dispatch on an old tag cannot
+          # mint a mismatched artifact set.
+          bin="$(sed -n '/^\[\[bin\]\]/,/^\[/s/^name = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          if [ "$bin" != "atc" ]; then
+            echo "tag ${TAG} builds bin '${bin}', not 'atc'; old-name releases are immutable" >&2
+            exit 1
+          fi
       # The tag must exist on origin before any build runs — otherwise
       # a workflow_dispatch typo (or a same-named branch) could let
       # `gh release create` mint an implicit tag at an unrelated ref.
