@@ -23,16 +23,45 @@
     let addedLi = null;
     let addedLink = null;
 
+    function contestId() {
+        const m = /^\/contests\/([^/]+)/.exec(window.location.pathname || '');
+        return m ? m[1] : null;
+    }
+
     function taskLinks() {
-        const table = document.querySelector(
-            'table.table-bordered.table-striped, table.table.table-bordered.table-striped'
-        );
-        const body = table && table.tBodies[0];
-        if (!body) return [];
+        const id = contestId();
+        if (!id) return [];
+        // Identify the task list by content, not by "first striped
+        // table": score every table in #main-container by how many
+        // links point at THIS contest's /tasks/ pages and use the
+        // best match. Other tables (submissions, results) cannot
+        // win because their links never match the contest prefix.
+        const prefix = `/contests/${id}/tasks/`;
+        let bestRows = null;
+        let bestCount = 0;
+        for (const table of document.querySelectorAll('#main-container table')) {
+            const body = table.tBodies && table.tBodies[0];
+            if (!body) continue;
+            let count = 0;
+            for (const row of body.rows) {
+                const a = row.querySelector('a[href*="/tasks/"]');
+                if (a && (a.getAttribute('href') || '').includes(prefix)) count += 1;
+            }
+            if (count > bestCount) {
+                bestCount = count;
+                bestRows = body.rows;
+            }
+        }
+        if (!bestRows) return [];
         const links = [];
-        for (const row of body.rows) {
+        for (const row of bestRows) {
             const anchor = row.querySelector('a[href*="/tasks/"]');
-            if (anchor) links.push(anchor.href);
+            if (
+                anchor &&
+                (anchor.getAttribute('href') || '').includes(prefix)
+            ) {
+                links.push(anchor.href);
+            }
             if (links.length >= MAX_TASKS) break;
         }
         return links;

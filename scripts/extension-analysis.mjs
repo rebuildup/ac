@@ -128,6 +128,17 @@ async function waitFor(client, expression, contextId, timeoutMs = 30000) {
 }
 
 const results = {};
+const verdicts = []; // { section, probe, ok, value }
+
+function judge(section, probe, value) {
+    const ok =
+        !(typeof value === 'string' && value.startsWith('ERROR:')) &&
+        value !== null &&
+        value !== false &&
+        value !== 'SKIP: no context' &&
+        value !== 'SKIP: no isolated context';
+    verdicts.push({ section, probe, ok, value });
+}
 
 async function openAndReload(url) {
     const target = await openPage(url);
@@ -157,6 +168,8 @@ async function openAndReload(url) {
             : await waitFor(client, expr, ctxId, 30000);
     }
     results.tasks = out;
+    judge('tasks', 'notifierContainer', out.notifierContainer);
+    judge('tasks', 'predictorActive', out.predictorActive);
     console.log('--- tasks ---');
     console.log(JSON.stringify(out, null, 2));
     client.ws.close();
@@ -227,6 +240,15 @@ async function openAndReload(url) {
         }
     }
     results.standingsAnalysis = out;
+    judge('standingsAnalysis', 'moduleRegistered', out.moduleRegistered);
+    judge('standingsAnalysis', 'acsaTable', out.acsaTable);
+    judge(
+        'standingsAnalysis',
+        'acsaRows',
+        typeof out.acsaRows === 'number' && out.acsaRows >= 3
+            ? true
+            : out.acsaRows
+    );
     console.log('--- standingsAnalysis ---');
     console.log(JSON.stringify(out, null, 2));
     client.ws.close();
@@ -262,6 +284,15 @@ async function openAndReload(url) {
         }
     }
     results.perfgraph = out;
+    for (const name of [
+        'moduleLoaded',
+        'onoffButton',
+        'downloadButton',
+        'perfStageDrawn',
+        'predictorElems',
+    ]) {
+        judge('perfgraph', name, out[name]);
+    }
     console.log('--- perfgraph ---');
     console.log(JSON.stringify(out, null, 2));
     client.ws.close();
@@ -317,6 +348,13 @@ async function openAndReload(url) {
         out.error = 'no isolated context';
     }
     results.perfgraphOff = out;
+    for (const name of [
+        'moduleConfigDisabled',
+        'moduleNotInjected',
+        'onoffAbsent',
+    ]) {
+        judge('perfgraphOff', name, out[name]);
+    }
     console.log('--- perfgraphOff ---');
     console.log(JSON.stringify(out, null, 2));
     client.ws.close();
@@ -324,3 +362,10 @@ async function openAndReload(url) {
 }
 
 console.log(JSON.stringify(results, null, 2));
+
+const failed = verdicts.filter((v) => !v.ok);
+for (const v of verdicts) {
+    console.log(`${v.ok ? 'PASS' : 'FAIL'} ${v.section}.${v.probe} = ${JSON.stringify(v.value)}`);
+}
+console.log(failed.length ? `FAIL (${failed.length})` : 'PASS');
+process.exit(failed.length ? 1 : 0);

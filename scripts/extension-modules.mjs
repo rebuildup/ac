@@ -62,6 +62,21 @@ async function evaluate(client, expression, contextId) {
 }
 
 const results = {};
+const verdicts = []; // { page, probe, ok, optional, value }
+
+function judge(page, probe, value, spec) {
+    const optional = spec.optional === true;
+    let ok;
+    if (typeof value === 'string' && value.startsWith('ERROR:')) {
+        ok = false;
+    } else if (spec.expect) {
+        ok = spec.expect(value) === true;
+    } else {
+        ok = value === true || (typeof value === 'number' && value > 0);
+    }
+    verdicts.push({ page, probe, ok, optional, value });
+    return ok;
+}
 
 async function openPage(url) {
     const created = await fetch(
@@ -126,11 +141,15 @@ async function checkPage(name, url, probes) {
     const ctxId = await isolatedContext(client);
     const out = { url, contextFound: ctxId !== null };
     if (ctxId !== null) {
-        for (const [probeName, { expr, timeout = 30000 }] of Object.entries(probes)) {
+        for (const [probeName, spec] of Object.entries(probes)) {
+            const { expr, timeout = 30000 } = spec;
             try {
-                out[probeName] = await waitFor(client, expr, ctxId, timeout);
+                const value = await waitFor(client, expr, ctxId, timeout);
+                out[probeName] = value;
+                judge(name, probeName, value, spec);
             } catch (error) {
                 out[probeName] = `ERROR: ${error.message}`;
+                judge(name, probeName, out[probeName], spec);
             }
         }
     }
@@ -214,10 +233,14 @@ await checkPage(
         languageSelect: {
             expr: `!!document.querySelector("#select-lang select[name='data.LanguageId']")`,
             timeout: 20000,
+            // /submit redirects to login when logged out; recorded
+            // as NOT_RUN rather than FAIL (real-account acceptance).
+            optional: true,
         },
         languageButtons: {
             expr: `document.querySelectorAll('#select-lang .btn').length`,
             timeout: 20000,
+            optional: true,
         },
     }
 );
@@ -264,6 +287,8 @@ await checkPage(
                     ctxId2
                 ).catch((e) => `ERROR: ${e.message}`),
             };
+            judge('offCheck', 'dropdownAbsent', results.offCheck.dropdownAbsent, {});
+            judge('offCheck', 'allOpenStillThere', results.offCheck.allOpenStillThere, {});
             // Re-enable for cleanliness.
             await evaluate(
                 client,
@@ -280,4 +305,117 @@ await checkPage(
     await fetch(`http://127.0.0.1:${PORT}/json/close/${target.id}`).catch(() => {});
 }
 
+// 7. Fixture check for the auth-required language-buttons module:
+//    fabricate the submit form's #select-lang DOM on a public tasks
+//    page (same URL scope), cycle the module off/on through real
+//    settings so init re-runs against the fixture, then verify the
+//    buttons render and teardown removes them again.
+{
+    const target = await openPage('https://atcoder.jp/contests/abc350/tasks/abc350_a');
+    await sleep(2500);
+    const client = connect(target.webSocketDebuggerUrl);
+    await client.ready;
+    await client.send('Runtime.enable');
+    await client.send('Page.enable');
+    await client.send('Page.reload', { ignoreCache: true });
+    const ctxId = await isolatedContext(client);
+    const out = { fixture: false };
+    if (ctxId !== null) {
+        try {
+            await evaluate(
+                client,
+                `(() => {
+                    if (document.getElementById('select-lang')) return 'exists';
+                    const box = document.createElement('div');
+                    box.id = 'select-lang';
+                    box.innerHTML = '<select name="data.LanguageId">' +
+                        '<option value="4006">C++ (GCC 12.2)</option>' +
+                        '<option value="5001">Python (3.11.4)</option>' +
+                        '</select>';
+                    document.body.appendChild(box);
+                    return 'installed';
+                })()`,
+                ctxId
+            );
+            out.fixture = true;
+            // Seed the module's persisted language choice so buttons
+            // render without driving the config modal.
+            await evaluate(
+                client,
+                `chrome.storage.local.set({ 'atc.module.language-buttons': { languages: ['4006'], choice: '4006' } })`,
+                ctxId
+            );
+            // Cycle off -> on so reconcile re-runs init against the
+            // fixture DOM (the module early-returned at boot).
+            await evaluate(
+                client,
+                `atcSettings.setModule('language-buttons', { enabled: false })`,
+                ctxId
+            );
+            await sleep(800);
+            await evaluate(
+                client,
+                `atcSettings.setModule('language-buttons', { enabled: true })`,
+                ctxId
+            );
+            out.buttonsRendered = await waitFor(
+                client,
+                `document.querySelectorAll('#select-lang .btn').length`,
+                ctxId,
+                15000
+            );
+            out.cogPresent = await evaluate(
+                client,
+                `!!document.querySelector('#select-lang .glyphicon-cog, #select-lang button.glyphicon')`,
+                ctxId
+            ).catch((e) => `ERROR: ${e.message}`);
+            // Teardown: disabling must remove every injected node.
+            await evaluate(
+                client,
+                `atcSettings.setModule('language-buttons', { enabled: false })`,
+                ctxId
+            );
+            await sleep(800);
+            out.buttonsRemoved = await evaluate(
+                client,
+                `document.querySelectorAll('#select-lang .btn').length === 0`,
+                ctxId
+            ).catch((e) => `ERROR: ${e.message}`);
+            await evaluate(
+                client,
+                `document.getElementById('select-lang')?.remove()`,
+                ctxId
+            ).catch(() => {});
+            await evaluate(
+                client,
+                `atcSettings.setModule('language-buttons', { enabled: true })`,
+                ctxId
+            ).catch(() => {});
+        } catch (error) {
+            out.error = error.message;
+        }
+    } else {
+        out.error = 'no isolated context';
+    }
+    results.languageButtonsFixture = out;
+    console.log('--- languageButtonsFixture ---');
+    console.log(JSON.stringify(out, null, 2));
+    judge('languageButtonsFixture', 'buttonsRendered', out.buttonsRendered, {});
+    judge('languageButtonsFixture', 'buttonsRemoved', out.buttonsRemoved, {});
+    client.ws.close();
+    await fetch(`http://127.0.0.1:${PORT}/json/close/${target.id}`).catch(() => {});
+}
+
 console.log(JSON.stringify(results, null, 2));
+
+const failed = verdicts.filter((v) => !v.ok && !v.optional);
+const skipped = verdicts.filter((v) => !v.ok && v.optional);
+for (const v of verdicts) {
+    const tag = v.ok ? 'PASS' : v.optional ? 'NOT_RUN' : 'FAIL';
+    console.log(`${tag} ${v.page}.${v.probe} = ${JSON.stringify(v.value)}`);
+}
+if (skipped.length) {
+    console.log(`${skipped.length} probe(s) NOT_RUN (auth-required, recorded only)`);
+}
+console.log(failed.length ? `FAIL (${failed.length})` : 'PASS');
+process.exit(failed.length ? 1 : 0);
