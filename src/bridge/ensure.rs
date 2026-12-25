@@ -1,0 +1,260 @@
+//! Process-wide bridge slot: every state-producing command resolves
+//! the project bridge through [`ensure`] exactly once per process.
+//!
+//! - No live bridge in `bridge.json` → this process starts one
+//!   ([`EnsureSlot::Owned`]); the `Arc` keeps it serving until the
+//!   process exits, which is precisely the "reachable only while an
+//!   `atc` process runs" contract.
+//! - A *foreign* live bridge → [`EnsureSlot::Remote`]; the command
+//!   uses the token-authenticated HTTP relay endpoints
+//!   (`/auth/turnstile/request|await`, `/auth/session`) instead of
+//!   stealing `bridge.json` or the Turnstile job maps. Both bridges
+//!   project the same `.atc/` files, so `/state` stays consistent.
+//!
+//! The slot is cached per `(process, root)`: TUI worker threads and
+//! repeated command cores share one bridge. A lost start race is
+//! retried once as `Remote` — two processes can never both own
+//! `bridge.json` for the same project.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use super::{Bridge, MintAnswer, bridge_alive};
+use crate::error::{AppError, Result};
+use crate::state::{BridgeInfo, WorkspaceRoot, load_bridge};
+
+/// Per-process bridge slot for one workspace root.
+#[derive(Clone)]
+pub(crate) enum EnsureSlot {
+    /// This process owns the bridge; alive until process exit.
+    Owned(Arc<Bridge>),
+    /// Another live `atc` process owns the bridge.
+    Remote(BridgeInfo),
+}
+
+impl EnsureSlot {
+    /// Bridge coordinates either way.
+    pub(crate) fn info(&self) -> &BridgeInfo {
+        match self {
+            Self::Owned(bridge) => bridge.info(),
+            Self::Remote(info) => info,
+        }
+    }
+
+    /// The in-process bridge, when this process owns it.
+    pub(crate) fn owned(&self) -> Option<&Bridge> {
+        match self {
+            Self::Owned(bridge) => Some(bridge),
+            Self::Remote(_) => None,
+        }
+    }
+}
+
+/// Owned bridges are *leaked* into this process-lifetime list: the
+/// ensure cache may evict a slot when a different root is resolved,
+/// but the bridge must keep serving — its whole contract is "alive
+/// while this `atc` process runs".
+static OWNED_BRIDGES: Mutex<Vec<Arc<Bridge>>> = Mutex::new(Vec::new());
+static ENSURED: OnceLock<Mutex<std::collections::HashMap<PathBuf, EnsureSlot>>> = OnceLock::new();
+
+fn cell() -> &'static Mutex<std::collections::HashMap<PathBuf, EnsureSlot>> {
+    ENSURED.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Resolves the bridge slot for `project`, starting an owned bridge
+/// when none is reachable. Cached per root for the process lifetime.
+///
+/// # Errors
+///
+/// Port exhaustion, token generation, or I/O failure — the same
+/// failures [`Bridge::start`] reports.
+pub(crate) fn ensure(project: &WorkspaceRoot) -> Result<EnsureSlot> {
+    {
+        let guard = cell().lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(slot) = guard.get(&project.root) {
+            return Ok(slot.clone());
+        }
+    }
+    let slot = ensure_inner(project)?;
+    cell()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(project.root.clone(), slot.clone());
+    Ok(slot)
+}
+
+/// Best-effort [`ensure`]: run-state reachability is an enhancement,
+/// never a reason to fail `test`/`get`/`join` — the command works
+/// fully without the bridge (design: connection failure must not
+/// break CLI/TUI/browser standalone operation).
+pub(crate) fn ensure_state(project: &WorkspaceRoot) {
+    let _ = ensure(project);
+}
+
+fn ensure_inner(project: &WorkspaceRoot) -> Result<EnsureSlot> {
+    if let Some(info) = load_bridge(project) {
+        if bridge_alive(info.port) {
+            return Ok(EnsureSlot::Remote(info));
+        }
+    }
+    match Bridge::start(project) {
+        Ok(bridge) => {
+            let bridge = Arc::new(bridge);
+            OWNED_BRIDGES
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(Arc::clone(&bridge));
+            Ok(EnsureSlot::Owned(bridge))
+        }
+        Err(err) => {
+            // Lost a start race: a peer published a live bridge
+            // between our probe and bind — attach to it instead of
+            // failing or stealing `bridge.json`.
+            if let Some(info) = load_bridge(project) {
+                if bridge_alive(info.port) {
+                    return Ok(EnsureSlot::Remote(info));
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
+// --- remote client (bridge owned by another `atc` process) ------------
+
+/// Authenticated JSON round-trip against a foreign bridge. Returns
+/// `(status, parsed body)`; transport failures are `Err`.
+fn call(result: std::result::Result<ureq::Response, ureq::Error>) -> Result<(u16, Option<Value>)> {
+    let resp = match result {
+        Ok(resp) | Err(ureq::Error::Status(_, resp)) => resp,
+        Err(ureq::Error::Transport(err)) => {
+            return Err(AppError::env(format!("bridge request failed: {err}")));
+        }
+    };
+    let status = resp.status();
+    let text = resp.into_string().unwrap_or_default();
+    Ok((status, serde_json::from_str::<Value>(&text).ok()))
+}
+
+fn auth(info: &BridgeInfo) -> String {
+    format!("Bearer {}", info.service_token)
+}
+
+fn get(info: &BridgeInfo, path: &str) -> Result<(u16, Option<Value>)> {
+    call(
+        ureq::get(&format!("http://127.0.0.1:{}{path}", info.port))
+            .timeout(Duration::from_secs(20))
+            .set("Authorization", &auth(info))
+            .call(),
+    )
+}
+
+fn post(info: &BridgeInfo, path: &str, body: &Value) -> Result<(u16, Option<Value>)> {
+    call(
+        ureq::post(&format!("http://127.0.0.1:{}{path}", info.port))
+            .timeout(Duration::from_secs(20))
+            .set("Authorization", &auth(info))
+            .set("Content-Type", "application/json")
+            .send_string(&body.to_string()),
+    )
+}
+
+impl BridgeInfo {
+    /// Registers a Turnstile mint request on the *remote* bridge;
+    /// returns the job id the extension will answer.
+    ///
+    /// # Errors
+    /// Non-200 response or transport failure.
+    pub(crate) fn turnstile_request_remote(&self, sitekey: &str) -> Result<String> {
+        let (status, body) = post(
+            self,
+            "/auth/turnstile/request",
+            &json!({ "sitekey": sitekey }),
+        )?;
+        if status != 200 {
+            return Err(AppError::env(format!(
+                "remote bridge rejected turnstile request (HTTP {status})"
+            )));
+        }
+        body.and_then(|v| v.get("id")?.as_str().map(str::to_owned))
+            .ok_or_else(|| AppError::env("remote bridge returned no turnstile id".to_owned()))
+    }
+
+    /// One bounded wait for a remote Turnstile answer: `Ok(Some)` =
+    /// delivered (token or mint error), `Ok(None)` = still pending.
+    ///
+    /// # Errors
+    /// Transport failure, unknown job id, or unexpected status.
+    pub(crate) fn turnstile_await_remote(
+        &self,
+        id: &str,
+        wait: Duration,
+    ) -> Result<Option<MintAnswer>> {
+        let wait_ms = u64::try_from(wait.as_millis())
+            .unwrap_or(u64::MAX)
+            .min(25_000);
+        let (status, body) = get(
+            self,
+            &format!("/auth/turnstile/await?id={id}&wait_ms={wait_ms}"),
+        )?;
+        match status {
+            200 => {
+                let value = body.unwrap_or(Value::Null);
+                if let Some(token) = value.get("token").and_then(Value::as_str) {
+                    return Ok(Some(Ok(token.to_owned())));
+                }
+                let error = value
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("turnstile mint failed")
+                    .to_owned();
+                Ok(Some(Err(error)))
+            }
+            204 => Ok(None),
+            404 => Err(AppError::env(format!(
+                "remote bridge lost turnstile job {id}"
+            ))),
+            other => Err(AppError::env(format!(
+                "remote bridge await failed (HTTP {other})"
+            ))),
+        }
+    }
+
+    /// Long-polls the remote bridge for an imported `REVEL_SESSION`.
+    ///
+    /// # Errors
+    /// Timeout or persistent transport failure.
+    pub(crate) fn wait_imported_remote(&self, timeout: Duration) -> Result<String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match get(self, "/auth/session?wait_ms=2000") {
+                Ok((200, body)) => {
+                    if let Some(session) = body
+                        .as_ref()
+                        .and_then(|v| v.get("session"))
+                        .and_then(Value::as_str)
+                    {
+                        return Ok(session.to_owned());
+                    }
+                }
+                // 204 (still pending) and transport errors (bridge may
+                // have exited mid-login) both just retry until deadline.
+                Ok((204, _)) | Err(_) => {}
+                Ok((status, _)) => {
+                    return Err(AppError::env(format!(
+                        "remote bridge session poll failed (HTTP {status})"
+                    )));
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(AppError::env(
+                    "timed out waiting for browser session; run `atc login` again",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+}

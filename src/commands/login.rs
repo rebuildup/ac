@@ -8,7 +8,6 @@ use std::time::Duration;
 use serde_json::json;
 
 use crate::atcoder;
-use crate::bridge::Bridge;
 use crate::browser;
 use crate::commands::emit;
 use crate::error::{AppError, Result};
@@ -110,14 +109,15 @@ fn login_flow_inner(
     phase: &(dyn Fn(&str) + Sync),
 ) -> Result<Option<String>> {
     let extension_dir = browser::export_extension(project)?;
-    let bridge = Bridge::start(project)?;
-    let url = browser::login_url(
-        bridge.info().port,
-        &bridge.info().service_token,
-        PAIRING_TTL_SECS,
-    );
+    // The slot may be Remote when another `atc` process (e.g. a
+    // resident TUI) already serves this project's bridge: the
+    // pairing URL still works because the extension delivers the
+    // session to that bridge, and we collect it via `/auth/session`.
+    let slot = crate::bridge::ensure(project)?;
+    let (port, token) = (slot.info().port, slot.info().service_token.clone());
+    let url = browser::login_url(port, &token, PAIRING_TTL_SECS);
 
-    on_pairing(&url, bridge.info().port, &extension_dir);
+    on_pairing(&url, port, &extension_dir);
     if let Err(err) = browser::open_url(&url) {
         phase(&format!(
             "note: could not open a browser automatically ({err}); open the pairing URL manually"
@@ -125,7 +125,10 @@ fn login_flow_inner(
     }
 
     phase("waiting for sign-in in the browser");
-    let session = bridge.wait_import(LOGIN_TIMEOUT)?;
+    let session = match slot.owned() {
+        Some(bridge) => bridge.wait_import(LOGIN_TIMEOUT)?,
+        None => slot.info().wait_imported_remote(LOGIN_TIMEOUT)?,
+    };
     let client = Client::new(project.clone());
     let generation = client.import_session(&session)?;
     let (state, account) = atcoder::check_session(&client)?;

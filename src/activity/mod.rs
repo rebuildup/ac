@@ -28,6 +28,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+pub(crate) mod projection;
 pub(crate) mod results;
 
 pub(crate) use results::{CaseResult, ProblemResults, read_results, record_submit, record_test};

@@ -104,10 +104,128 @@ fn route(
 ) -> Result<()> {
     match (method, path_only) {
         ("GET", "/health") => write_json(stream, 200, &json!({"ok": true})),
+        ("GET", "/state") => route_state(state, stream),
         ("POST", "/auth/import") => route_import(state, body, stream),
+        ("GET", "/auth/session") => route_session(query, state, stream),
+        ("POST", "/auth/turnstile/request") => route_ts_request(state, body, stream),
         ("GET", "/auth/turnstile/poll") => route_poll(query, state, stream),
+        ("GET", "/auth/turnstile/await") => route_ts_await(query, state, stream),
         ("POST", "/auth/turnstile/result") => route_result(state, body, stream),
         _ => write_json(stream, 404, &json!({"error": "not found"})),
+    }
+}
+
+/// `GET /state`: the read-only `.atc/` projection for the paired
+/// extension. Whitelisted fields only — see
+/// `activity::projection` for the schema and redaction contract.
+fn route_state(state: &Shared, stream: &mut TcpStream) -> Result<()> {
+    let body = crate::activity::projection::project_state(&state.project);
+    write_json(stream, 200, &body)
+}
+
+/// `POST /auth/turnstile/request {sitekey}` → `{id}`: registers a
+/// mint job so a *remote* `atc` process can drive the extension
+/// through this bridge.
+fn route_ts_request(state: &Shared, body: &[u8], stream: &mut TcpStream) -> Result<()> {
+    let sitekey = serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|v| v.get("sitekey").and_then(Value::as_str).map(str::to_owned))
+        .filter(|s| !s.is_empty());
+    match sitekey {
+        Some(sitekey) => match super::random_token() {
+            Ok(id) => {
+                state
+                    .pending_turnstile
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(id.clone(), sitekey);
+                write_json(stream, 200, &json!({"id": id}))
+            }
+            Err(err) => write_json(stream, 500, &json!({"error": err.to_string()})),
+        },
+        None => write_json(stream, 400, &json!({"error": "missing sitekey"})),
+    }
+}
+
+/// `GET /auth/turnstile/await?id=&wait_ms=`: bounded long-poll for a
+/// remotely registered job's answer. `200 {token|error}` on delivery,
+/// `204` while pending, `404` for an unknown id.
+fn route_ts_await(query: &str, state: &Shared, stream: &mut TcpStream) -> Result<()> {
+    let param = |key: &str| {
+        query.split('&').find_map(|pair| {
+            pair.strip_prefix(key)
+                .and_then(|v| v.strip_prefix('='))
+                .map(str::to_owned)
+        })
+    };
+    let Some(id) = param("id").filter(|s| !s.is_empty()) else {
+        return write_json(stream, 400, &json!({"error": "missing id"}));
+    };
+    let wait_ms = param("wait_ms")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0)
+        .min(25_000);
+    let deadline = std::time::Instant::now() + Duration::from_millis(wait_ms);
+    loop {
+        // Results first: `route_result` removes the pending entry
+        // before storing the answer, so a pending-miss must never
+        // mask a delivered result.
+        let answer = state
+            .results
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&id);
+        if let Some(answer) = answer {
+            state
+                .pending_turnstile
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&id);
+            return match answer {
+                Ok(token) => write_json(stream, 200, &json!({"token": token})),
+                Err(error) => write_json(stream, 200, &json!({"error": error})),
+            };
+        }
+        let pending = state
+            .pending_turnstile
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&id);
+        if !pending {
+            return write_json(stream, 404, &json!({"error": "unknown id"}));
+        }
+        if std::time::Instant::now() >= deadline {
+            return write_json(stream, 204, &json!({}));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// `GET /auth/session?wait_ms=`: long-poll for the session the
+/// extension imported, so `atc login` can run against a bridge owned
+/// by another process. Token-authenticated like every non-health
+/// endpoint; the value never leaves loopback.
+fn route_session(query: &str, state: &Shared, stream: &mut TcpStream) -> Result<()> {
+    let wait_ms = query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("wait_ms="))
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0)
+        .min(25_000);
+    let deadline = std::time::Instant::now() + Duration::from_millis(wait_ms);
+    loop {
+        let session = state
+            .imported
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(session) = session {
+            return write_json(stream, 200, &json!({"session": session}));
+        }
+        if std::time::Instant::now() >= deadline {
+            return write_json(stream, 204, &json!({}));
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -172,16 +290,19 @@ fn route_result(state: &Shared, body: &[u8], stream: &mut TcpStream) -> Result<(
     });
     match parsed {
         Some((id, result)) => {
+            // Store the answer *before* clearing pending so
+            // `/auth/turnstile/await` (results-first) can never observe
+            // a job that is neither pending nor answered.
+            state
+                .results
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(id.clone(), result);
             state
                 .pending_turnstile
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&id);
-            state
-                .results
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(id, result);
             write_json(stream, 200, &json!({"ok": true}))
         }
         None => write_json(stream, 400, &json!({"error": "missing id/token"})),
