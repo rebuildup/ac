@@ -77,7 +77,11 @@
         const contests = new Set();
         for (const p of projects) {
             const state = p && p.state;
-            if (!state) continue;
+            // Page chips are a *live* signal only: an unreachable
+            // project's last-known snapshot stays available to the
+            // popup (labeled 最終既知) but must not leave a chip on
+            // the page pretending the bridge is still connected.
+            if (!state || p.reachable !== true) continue;
             const results = Array.isArray(state.results) ? state.results : [];
             for (const r of results) {
                 if (!r || typeof r.contest !== 'string') continue;

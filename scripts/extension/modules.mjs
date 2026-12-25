@@ -239,7 +239,13 @@ await checkPage(
             timeout: 20000,
         },
         expandedEditorials: {
-            expr: `(async () => { window.scrollTo(0, document.body.scrollHeight); await new Promise(r => setTimeout(r, 4000)); window.scrollTo(0, document.body.scrollHeight); return document.querySelectorAll('.atc-editorial-content').length; })()`,
+            // Explicit-operation contract: expansion happens ONLY on a
+            // per-link「解説を表示」click — scrolling must never fetch.
+            // Click the first enabled control once (waitFor re-polls
+            // this expr, so the click must be idempotent: a clicked
+            // button is disabled or relabeled and is skipped), then
+            // wait for the injected content node.
+            expr: `(async () => { const b = [...document.querySelectorAll('.atc-editorial-expand')].find(x => !x.disabled && x.textContent === '解説を表示'); if (b) b.click(); await new Promise(r => setTimeout(r, 8000)); return document.querySelectorAll('.atc-editorial-content').length; })()`,
             timeout: 60000,
         },
     }

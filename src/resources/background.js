@@ -12,7 +12,12 @@
 
 'use strict';
 
-const LOGIN_PAIRING_KEY = 'atc.login.pairing';
+// Login pairings are keyed by `trial` (the per-attempt import
+// capability): concurrent `atc login` runs each mint their own
+// trial, and one attempt's delivery must never consume or clear a
+// sibling attempt's pairing. Stored as an array under one key.
+const LOGIN_PAIRINGS_KEY = 'atc.login.pairings';
+const LEGACY_LOGIN_PAIRING_KEY = 'atc.login.pairing';
 const STATE_PAIRINGS_KEY = 'atc.state.pairings';
 const SERVICE_PAIRINGS_KEY = 'atc.service.pairings';
 const COOKIE_URL = 'https://atcoder.jp/';
@@ -129,68 +134,114 @@ chrome.tabs.onActivated.addListener(({ tabId }) => {
     });
 });
 
-// --- in-page status relay ----------------------------------------------
-//
-// Auth-operation status is deliberately NOT broadcast to every
-// AtCoder tab: `tabStatus` marks only the counterpart tab's badge.
-// The last tab that drove a login pairing is remembered so the
-// post-import "connected" signal lands on the tab the user is
-// actually looking at.
+// --- login pairing (per-trial, storage.session) -------------------------
 
-let lastLoginTabId = null;
-
-// --- login pairing (one-time, storage.session) --------------------------
-
-async function readPairing() {
-    try {
-        const stored = await chrome.storage.session.get(LOGIN_PAIRING_KEY);
-        const pairing = stored[LOGIN_PAIRING_KEY];
-        if (
-            pairing &&
-            Number.isInteger(pairing.port) &&
-            typeof pairing.token === 'string' &&
-            typeof pairing.trial === 'string' &&
-            Number.isFinite(pairing.expiresAt)
-        ) {
-            if (pairing.expiresAt === 0 || pairing.expiresAt > Date.now()) {
-                return pairing;
-            }
-            await clearPairing();
-        }
-    } catch (error) {
-        console.warn('[atc-login] cannot read pairing state', error);
-    }
-    return null;
+function validLoginPairing(p) {
+    return (
+        p &&
+        Number.isInteger(p.port) &&
+        p.port >= 1 &&
+        p.port <= 65535 &&
+        typeof p.token === 'string' &&
+        typeof p.trial === 'string' &&
+        p.trial.length > 0 &&
+        Number.isFinite(p.expiresAt) &&
+        (p.expiresAt === 0 || p.expiresAt > Date.now())
+    );
 }
 
-async function storePairing(pairing) {
+// Reads every live login pairing. Also folds in a pairing written
+// by the pre-trial single-slot format so an in-flight login survives
+// an extension reload mid-upgrade.
+async function readLoginPairings() {
     try {
+        const stored = await chrome.storage.session.get([
+            LOGIN_PAIRINGS_KEY,
+            LEGACY_LOGIN_PAIRING_KEY,
+        ]);
+        const list = Array.isArray(stored[LOGIN_PAIRINGS_KEY])
+            ? [...stored[LOGIN_PAIRINGS_KEY]]
+            : [];
+        const legacy = stored[LEGACY_LOGIN_PAIRING_KEY];
+        if (legacy && typeof legacy === 'object') {
+            list.unshift(legacy);
+        }
+        return list.filter(validLoginPairing);
+    } catch (error) {
+        console.warn('[atc-login] cannot read pairing state', error);
+        return [];
+    }
+}
+
+async function storeLoginPairing(pairing) {
+    await enqueuePairingWrite(async () => {
         const now = Date.now();
         const expiresAt = Number.isFinite(pairing.expiresAt)
             ? pairing.expiresAt === 0
                 ? 0
                 : Math.min(pairing.expiresAt, now + PAIRING_TTL_MS)
             : now + PAIRING_TTL_MS;
-        await chrome.storage.session.set({
-            [LOGIN_PAIRING_KEY]: {
-                port: pairing.port,
-                token: pairing.token,
-                trial: pairing.trial,
-                expiresAt,
-            },
-        });
-    } catch (error) {
-        console.warn('[atc-login] cannot store pairing state', error);
-    }
+        const entry = {
+            port: pairing.port,
+            token: pairing.token,
+            trial: pairing.trial,
+            expiresAt,
+            // The tab that drove this login attempt owns the
+            // post-import badge — never "whichever tab messaged
+            // last".
+            tabId: Number.isInteger(pairing.tabId) ? pairing.tabId : null,
+        };
+        const stored = await chrome.storage.session.get([
+            LOGIN_PAIRINGS_KEY,
+            LEGACY_LOGIN_PAIRING_KEY,
+        ]);
+        const list = Array.isArray(stored[LOGIN_PAIRINGS_KEY])
+            ? stored[LOGIN_PAIRINGS_KEY].filter(
+                  (p) => !(p && p.trial === entry.trial)
+              )
+            : [];
+        const legacy = stored[LEGACY_LOGIN_PAIRING_KEY];
+        if (legacy && typeof legacy === 'object' && legacy.trial !== entry.trial) {
+            list.unshift(legacy);
+        }
+        list.push(entry);
+        try {
+            await chrome.storage.session.set({
+                [LOGIN_PAIRINGS_KEY]: list,
+            });
+            await chrome.storage.session.remove(LEGACY_LOGIN_PAIRING_KEY);
+        } catch (error) {
+            console.warn('[atc-login] cannot store pairing state', error);
+        }
+    });
 }
 
-async function clearPairing() {
-    try {
-        await chrome.storage.session.remove(LOGIN_PAIRING_KEY);
-    } catch (error) {
-        console.warn('[atc-login] cannot clear pairing state', error);
-    }
+// Removes exactly one trial's pairing — a completed or failed
+// delivery must never clear a sibling login attempt.
+async function removeLoginPairing(trial) {
+    await enqueuePairingWrite(async () => {
+        try {
+            const stored = await chrome.storage.session.get(LOGIN_PAIRINGS_KEY);
+            const list = Array.isArray(stored[LOGIN_PAIRINGS_KEY])
+                ? stored[LOGIN_PAIRINGS_KEY]
+                : [];
+            const kept = list.filter((p) => !(p && p.trial === trial));
+            if (kept.length === list.length) {
+                return;
+            }
+            await chrome.storage.session.set({
+                [LOGIN_PAIRINGS_KEY]: kept,
+            });
+        } catch (error) {
+            console.warn('[atc-login] cannot clear pairing state', error);
+        }
+    });
 }
+
+// Trials with an import fetch in flight — prevents a second cookie
+// event from double-delivering the same attempt within one worker
+// lifetime.
+const loginDeliveries = new Set();
 
 async function deliver(cookie, pairing) {
     try {
@@ -209,34 +260,52 @@ async function deliver(cookie, pairing) {
             console.warn(`[atc-login] bridge rejected request with HTTP ${response.status}`);
             return;
         }
-        // The bridge accepted the session: the one-time pairing is
-        // consumed and must not deliver again on later cookie changes.
-        await clearPairing();
-        tabStatus(lastLoginTabId, 'connected');
+        // The bridge accepted the session: this trial's pairing is
+        // consumed and must not deliver again on later cookie
+        // changes. Sibling trials keep their own pairings.
+        await removeLoginPairing(pairing.trial);
+        if (Number.isInteger(pairing.tabId)) {
+            tabStatus(pairing.tabId, 'connected');
+        }
         console.info('[atc-login] session accepted by atc');
     } catch (error) {
-        // Bridge unreachable: the login attempt has ended, so pairing
-        // stops handling the cookie instead of lingering until expiry.
-        await clearPairing();
+        // Bridge unreachable: this login attempt has ended, so its
+        // pairing stops handling the cookie instead of lingering
+        // until expiry.
+        await removeLoginPairing(pairing.trial);
         console.warn('[atc-login] bridge unreachable; pairing cleared', error);
     }
 }
 
 async function attemptDelivery() {
-    const pairing = await readPairing();
-    if (!pairing) {
+    const pairings = await readLoginPairings();
+    if (pairings.length === 0) {
         return;
     }
+    let cookie = null;
     try {
-        const cookie = await chrome.cookies.get({
+        const found = await chrome.cookies.get({
             url: COOKIE_URL,
             name: COOKIE_NAME,
         });
-        if (cookie && typeof cookie.value === 'string' && cookie.value.length > 0) {
-            await deliver(cookie.value, pairing);
+        if (found && typeof found.value === 'string' && found.value.length > 0) {
+            cookie = found.value;
         }
     } catch (error) {
         console.warn('[atc-login] cannot read cookies', error);
+        return;
+    }
+    if (!cookie) {
+        return;
+    }
+    for (const pairing of pairings) {
+        if (loginDeliveries.has(pairing.trial)) {
+            continue;
+        }
+        loginDeliveries.add(pairing.trial);
+        deliver(cookie, pairing).finally(() => {
+            loginDeliveries.delete(pairing.trial);
+        });
     }
 }
 
@@ -1364,15 +1433,14 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         return false;
     }
     if (message.type === 'atc-login-pairing') {
-        if (_sender && _sender.tab && Number.isInteger(_sender.tab.id)) {
-            lastLoginTabId = _sender.tab.id;
-        }
         const port = Number(message.port);
         const token = typeof message.token === 'string' ? message.token : '';
         const trial = typeof message.trial === 'string' ? message.trial.toLowerCase() : '';
         // `trial` is the per-attempt import capability minted by the
         // bridge: without it `/auth/import` is rejected, so a pairing
-        // missing one is useless and must not be stored.
+        // missing one is useless and must not be stored. `tabId` is
+        // the sender's tab — the post-import badge lands there, not
+        // on whichever tab messaged last.
         if (
             Number.isInteger(port) &&
             port >= 1 &&
@@ -1380,20 +1448,21 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
             /^[0-9a-f]+$/i.test(token) &&
             /^[0-9a-f]+$/i.test(trial)
         ) {
-            storePairing({
+            storeLoginPairing({
                 port,
                 token: token.toLowerCase(),
                 trial,
                 expiresAt: Number(message.expiresAt),
+                tabId:
+                    _sender && _sender.tab && Number.isInteger(_sender.tab.id)
+                        ? _sender.tab.id
+                        : null,
             }).then(() => attemptDelivery());
         }
         sendResponse({ ok: true });
         return false;
     }
     if (message.type === 'atc-login-attempt') {
-        if (_sender && _sender.tab && Number.isInteger(_sender.tab.id)) {
-            lastLoginTabId = _sender.tab.id;
-        }
         attemptDelivery();
         sendResponse({ ok: true });
         return false;

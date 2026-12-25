@@ -132,19 +132,27 @@ function el(tag, className, text) {
     return node;
 }
 
-function renderProblem(project, result, activities, isCurrent) {
+function renderProblem(project, problemKey, result, activities, isCurrent) {
+    // "Running" requires BOTH a reachable bridge and a live (fresh
+    // heartbeat) activity: a crashed process leaves `active: true`
+    // records whose `live` flag is already false, and a disconnected
+    // bridge's cached projection must not keep the live decoration.
     const jobs = (Array.isArray(activities) ? activities : []).filter(
         (a) =>
             a &&
-            a.problem === `${result.contest}/${result.task}` &&
-            (a.live === true || a.active === true)
+            a.problem === problemKey &&
+            project.reachable === true &&
+            a.live === true
     );
     const wrap = el('div', `prob${jobs.length ? ' live' : ''}`);
     const head = el('div');
-    head.appendChild(el('span', 'pid', `${result.contest}/${result.task}`));
+    head.appendChild(el('span', 'pid', problemKey));
     if (isCurrent) head.appendChild(el('span', 'meta', '（このページ）'));
     wrap.appendChild(head);
-    const summary = problemLine(result);
+    // `result` may be null: a first `test`/`submit` publishes an
+    // activity before any result record exists — show progress only,
+    // never invent sample or verdict data.
+    const summary = result ? problemLine(result) : null;
     if (summary) wrap.appendChild(el('div', 'sum', summary));
 
     if (jobs.length) {
@@ -166,7 +174,7 @@ function renderProblem(project, result, activities, isCurrent) {
         }
         wrap.appendChild(ul);
     }
-    const age = fmtAgo(result.updated_at_ms);
+    const age = result ? fmtAgo(result.updated_at_ms) : null;
     if (age) wrap.appendChild(el('div', 'meta', `atc 記録 ${age}`));
     return wrap;
 }
@@ -232,16 +240,44 @@ function renderRunStateBody() {
     const key = task ? `${task.contest}/${task.task}` : null;
 
     // Related problem first (exact contest/task match only), then
-    // the newest few results so the popup is useful off-task too.
-    const ordered = [];
-    if (key) {
-        const hit = results.find((r) => r && r.problem === key);
-        if (hit) ordered.push({ result: hit, isCurrent: true });
-    }
-    for (const r of results.slice(0, 5)) {
-        if (r && !(key && r.problem === key)) {
-            ordered.push({ result: r, isCurrent: false });
+    // the newest few results, then live activities that have no
+    // result record yet (first test/submit publishes activity
+    // before results exist). Problems are deduplicated by key.
+    const resultByProblem = new Map();
+    for (const r of results) {
+        if (r && typeof r.problem === 'string') {
+            resultByProblem.set(r.problem, r);
         }
+    }
+    const liveProblems = project.reachable === true
+        ? activities.filter(
+              (a) => a && typeof a.problem === 'string' && a.live === true
+          )
+        : [];
+    const liveProblemKeys = new Set(liveProblems.map((a) => a.problem));
+    const ordered = [];
+    const seen = new Set();
+    const pushProblem = (problemKey, isCurrent) => {
+        if (!problemKey || seen.has(problemKey)) return;
+        // Skip problems with neither a result nor a live activity —
+        // an empty row would impersonate an atc record that does
+        // not exist.
+        if (!resultByProblem.has(problemKey) && !liveProblemKeys.has(problemKey)) {
+            return;
+        }
+        seen.add(problemKey);
+        ordered.push({
+            problem: problemKey,
+            result: resultByProblem.get(problemKey) || null,
+            isCurrent,
+        });
+    };
+    if (key) pushProblem(key, true);
+    for (const r of results.slice(0, 5)) {
+        if (r) pushProblem(r.problem, false);
+    }
+    for (const a of liveProblems) {
+        pushProblem(a.problem, a.problem === key);
     }
     if (ordered.length === 0) {
         body.appendChild(
@@ -249,9 +285,9 @@ function renderRunStateBody() {
         );
         return;
     }
-    for (const { result, isCurrent } of ordered.slice(0, 6)) {
+    for (const { problem, result, isCurrent } of ordered.slice(0, 6)) {
         body.appendChild(
-            renderProblem(project, result, activities, isCurrent)
+            renderProblem(project, problem, result, activities, isCurrent)
         );
     }
     const trunc = state.truncated;

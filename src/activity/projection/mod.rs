@@ -204,11 +204,14 @@ fn project_results(project: &WorkspaceRoot) -> (Vec<Value>, usize) {
                 skipped += 1;
                 continue;
             }
+            // Charge the budget before reading: a file that fails to
+            // decode still consumed I/O, so corrupt inputs cannot
+            // bypass the cumulative bound.
+            budget = budget.saturating_sub(file_len);
             let Some(text) = read_state_file(&path) else {
                 skipped += 1;
                 continue;
             };
-            budget = budget.saturating_sub(file_len);
             let Ok(results) = crate::json::from_str::<ProblemResults>(&text) else {
                 skipped += 1;
                 continue;

@@ -115,7 +115,9 @@ fn handle(
     if !origin_allowed(&headers) {
         return write_json(&mut stream, 403, &json!({"error": "forbidden origin"}));
     }
-    if !authorized(path, query, &headers, service_token, state_token) {
+    // `path_only` (no query) drives the auth class: `/state?…` must
+    // still match the read-only route, not fall through to /auth/*.
+    if !authorized(path_only, query, &headers, service_token, state_token) {
         return write_json(&mut stream, 401, &json!({"error": "unauthorized"}));
     }
 

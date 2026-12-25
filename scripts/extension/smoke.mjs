@@ -230,7 +230,11 @@ const ok =
     (checks.popupModuleState === 'なし' ||
         /^\d+\/\d+ 件が有効$/.test(checks.popupModuleState || '')) &&
     checks.popupRunStateRendered === true &&
-    /^(未接続|接続中|最終既知)/.test(checks.popupRunStateConn || '') &&
+    // `project を選択` is a valid rendered state: with several paired
+    // projects the popup requires an explicit pick before showing
+    // per-problem state — the initial '…' placeholder is still
+    // rejected because the runstate block only renders post-query.
+    /^(未接続|接続中|最終既知|project を選択)/.test(checks.popupRunStateConn || '') &&
     checks.offSiteStatusEl === false &&
     checks.offSiteAtc === 'undefined';
 console.log(ok ? 'PASS' : 'FAIL');
