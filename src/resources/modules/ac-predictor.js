@@ -419,7 +419,13 @@ class Cache {
         this.cacheDuration = cacheDuration;
     }
     has(key) {
-        return this.cacheExpires.has(key) || Date.now() <= this.cacheExpires.get(key);
+        const expire = this.cacheExpires.get(key);
+        if (expire === undefined || Date.now() > expire) {
+            this.cacheExpires.delete(key);
+            this.cacheData.delete(key);
+            return false;
+        }
+        return true;
     }
     set(key, content) {
         const expire = Date.now() + this.cacheDuration;
