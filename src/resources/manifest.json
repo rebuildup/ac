@@ -46,6 +46,7 @@
         "modules/all-editorials.js",
         "modules/ac-predictor.js",
         "modules/result-notifier.js",
+        "modules/run-status.js",
         "content.js"
       ],
       "run_at": "document_start",

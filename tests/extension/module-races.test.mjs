@@ -59,6 +59,13 @@ function fakeElement(tag) {
             child.parentNode = this;
             return child;
         },
+        insertAdjacentElement(_where, child) {
+            if (this.parentNode) {
+                this.parentNode.children.push(child);
+                child.parentNode = this.parentNode;
+            }
+            return child;
+        },
         remove() {
             if (this.parentNode) {
                 const i = this.parentNode.children.indexOf(this);
@@ -291,58 +298,50 @@ test('problem-nav: list mode omits the open-all item', async () => {
 });
 
 // --- all-editorials ---------------------------------------------------
-
-class FakeObserver {
-    static instances = [];
-    constructor(callback) {
-        this.callback = callback;
-        this.observed = [];
-        this.unobserved = [];
-        this.disconnected = false;
-        FakeObserver.instances.push(this);
-    }
-    observe(el) {
-        this.observed.push(el);
-    }
-    unobserve(el) {
-        this.unobserved.push(el);
-    }
-    disconnect() {
-        this.disconnected = true;
-    }
-    fire(entries) {
-        this.callback(entries);
-    }
-}
+//
+// Explicit-operation contract (#859): no fetch may happen on init,
+// scroll, or hover — only a per-link「解説を表示」click enqueues one.
+// A fetch started under a destroyed generation must not render into
+// the new generation's DOM.
 
 function editorialLink() {
     const a = fakeElement('a');
     a.href = 'https://atcoder.jp/contests/abc350/editorial/1';
     a.classList = fakeClassList();
     a.classList.contains = () => false;
-    return a;
+    const li = fakeElement('li');
+    li.appendChild(a);
+    return { link: a, li };
 }
 
-test('all-editorials: stale pump unobserves only its own observer', async () => {
-    FakeObserver.instances = [];
-    const link = editorialLink();
-    const held = deferred();
+function editorialSandbox(link, fetchImpl) {
+    const head = fakeElement('head');
+    const document = {
+        head,
+        getElementById: () => null,
+        getElementsByTagName: (tag) => (tag === 'a' ? [link] : []),
+        createElement: (tag) => fakeElement(tag),
+        importNode: (node) => node,
+        querySelector: () => null,
+    };
     const sandbox = {
         console,
         URL,
         setTimeout,
         clearTimeout,
-        window: {},
-        document: {
-            head: fakeElement('head'),
-            getElementById: () => null,
-            getElementsByTagName: (tag) => (tag === 'a' ? [link] : []),
-            createElement: (tag) => fakeElement(tag),
-            querySelector: () => null,
+        DOMParser: class {
+            parseFromString() {
+                return {
+                    querySelector: () => fakeElement('div'),
+                };
+            }
         },
-        IntersectionObserver: FakeObserver,
+        window: {},
+        document,
         chrome: { runtime: { getURL: (p) => `chrome-extension://x/${p}` } },
-        fetch: () => held.promise,
+        renderMathInElement: () => {},
+        katex: {},
+        fetch: fetchImpl,
     };
     sandbox.window = sandbox;
     sandbox.window.location = {
@@ -350,29 +349,99 @@ test('all-editorials: stale pump unobserves only its own observer', async () => 
         origin: 'https://atcoder.jp',
         href: 'https://atcoder.jp/contests/abc350/editorial',
     };
+    return sandbox;
+}
+
+function editorialResponse() {
+    return {
+        ok: true,
+        url: 'https://atcoder.jp/contests/abc350/editorial/1',
+        text: async () => '<html></html>',
+    };
+}
+
+const sleep20 = () => new Promise((r) => setTimeout(r, 20));
+const sleep300 = () => new Promise((r) => setTimeout(r, 300));
+
+test('all-editorials: init performs no fetch; click drives the queue', async () => {
+    const { link, li } = editorialLink();
+    let fetches = 0;
+    const sandbox = editorialSandbox(link, async () => {
+        fetches += 1;
+        return editorialResponse();
+    });
     const mod = loadModule('modules/all-editorials.js', sandbox);
 
     mod.init();
-    const obs1 = FakeObserver.instances[0];
-    assert.ok(obs1, 'init must create an observer');
-    assert.deepEqual(obs1.observed, [link]);
+    await sleep20();
+    assert.equal(fetches, 0, 'init must not fetch any editorial');
 
-    // Drive the link into the queue; the pump starts a held fetch.
-    obs1.fire([{ isIntersecting: true, target: link }]);
-    await new Promise((r) => setTimeout(r, 400)); // QUEUE_INTERVAL_MS = 200
+    const button = li.children.find(
+        (c) => c.className === 'atc-editorial-expand'
+    );
+    assert.ok(button, 'init attaches an explicit expand control');
+    assert.equal(button.textContent, '解説を表示');
 
-    // OFF then ON: observer2 replaces observer1.
+    button.listeners.click();
+    await sleep300(); // QUEUE_INTERVAL_MS = 200 pacing
+    assert.equal(fetches, 1, 'click enqueues exactly one fetch');
+    await sleep20();
+    assert.equal(button.textContent, '展開済み');
+    assert.ok(
+        li.children.some((c) => c.className === 'atc-editorial-content'),
+        'successful fetch renders the editorial inline'
+    );
+});
+
+test('all-editorials: fetch failure restores the retry control', async () => {
+    const { link, li } = editorialLink();
+    const sandbox = editorialSandbox(link, async () => {
+        throw new Error('network down');
+    });
+    const mod = loadModule('modules/all-editorials.js', sandbox);
+
+    mod.init();
+    const button = li.children.find(
+        (c) => c.className === 'atc-editorial-expand'
+    );
+    button.listeners.click();
+    await sleep300();
+    await sleep20();
+    assert.equal(button.disabled, false, 'failure re-enables the control');
+    assert.equal(button.textContent, '解説を表示（失敗・再試行）');
+    assert.ok(
+        !li.children.some((c) => c.className === 'atc-editorial-content'),
+        'failed fetch renders nothing'
+    );
+});
+
+test('all-editorials: stale generation cannot render after re-init', async () => {
+    const { link, li } = editorialLink();
+    const held = deferred();
+    const sandbox = editorialSandbox(link, () => held.promise);
+    const mod = loadModule('modules/all-editorials.js', sandbox);
+
+    mod.init();
+    const staleButton = li.children.find(
+        (c) => c.className === 'atc-editorial-expand'
+    );
+    staleButton.listeners.click();
+    await sleep300(); // pump starts the held fetch
+
     mod.destroy();
     mod.init();
-    const obs2 = FakeObserver.instances[1];
-    assert.ok(obs2 && obs2 !== obs1);
+    const liveButton = li.children.find(
+        (c) => c.className === 'atc-editorial-expand' && c !== staleButton
+    );
+    assert.ok(liveButton, 're-init attaches a fresh control');
 
-    // Reject the stale fetch; its finally must unobserve on obs1 only.
-    held.reject(new Error('stale fetch failed'));
-    await new Promise((r) => setTimeout(r, 20));
-
-    assert.deepEqual(obs1.unobserved, [link], 'old observer unobserves its link');
-    assert.deepEqual(obs2.unobserved, [], 'new observer must not be touched by stale completion');
+    held.resolve(editorialResponse());
+    await sleep20();
+    assert.ok(
+        !li.children.some((c) => c.className === 'atc-editorial-content'),
+        'stale fetch must not render into the live generation'
+    );
+    assert.notEqual(staleButton.textContent, '展開済み');
 });
 
 // --- result-notifier cross-tab verdict dedupe (#859) -----------------

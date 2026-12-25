@@ -20,9 +20,13 @@ fn temp_project() -> (tempfile::TempDir, WorkspaceRoot) {
 }
 
 fn get(info: &BridgeInfo, path: &str) -> (u16, Option<Value>) {
+    get_with(info, path, &info.service_token)
+}
+
+fn get_with(info: &BridgeInfo, path: &str, token: &str) -> (u16, Option<Value>) {
     let result = ureq::get(&format!("http://127.0.0.1:{}{path}", info.port))
         .timeout(Duration::from_secs(10))
-        .set("Authorization", &format!("Bearer {}", info.service_token))
+        .set("Authorization", &format!("Bearer {token}"))
         .call();
     match result {
         Ok(resp) => (
@@ -100,6 +104,68 @@ fn state_requires_token_and_projects_atc() {
         "project id must match the /state project id"
     );
     assert!(health["instance"].as_str().unwrap().len() >= 32);
+}
+
+#[test]
+fn state_token_is_read_only_scoped() {
+    let (_dir, project) = temp_project();
+    let bridge = Bridge::start(&project).expect("bridge");
+    let info = bridge.info().clone();
+    assert_ne!(info.state_token, "");
+    assert_ne!(info.state_token, info.service_token);
+
+    // The read-only credential reaches /state...
+    let (status, _) = get_with(&info, "/state", &info.state_token);
+    assert_eq!(status, 200);
+    // ...and the service credential still can (bridge.json holders
+    // and pre-scoping extensions keep working).
+    let (status, _) = get(&info, "/state");
+    assert_eq!(status, 200);
+
+    // ...but it is rejected on every /auth/* route: session
+    // retrieval, Turnstile jobs, and imports all need the service
+    // token (plus a live trial for session delivery).
+    for path in [
+        "/auth/session/begin",
+        "/auth/session?trial=x&wait_ms=0",
+        "/auth/session/ack",
+        "/auth/turnstile/request",
+        "/auth/turnstile/cancel",
+        "/auth/turnstile/poll?wait_ms=0",
+        "/auth/turnstile/await?id=x&wait_ms=0",
+        "/auth/turnstile/result",
+        "/auth/import",
+    ] {
+        let result = ureq::post(&format!("http://127.0.0.1:{}{path}", info.port))
+            .timeout(Duration::from_secs(5))
+            .set("Authorization", &format!("Bearer {}", info.state_token))
+            .set("Content-Type", "application/json")
+            .send_string("{}");
+        // GET-shaped paths still 401 on POST auth check first.
+        let status = match result {
+            Ok(resp) => resp.status(),
+            Err(ureq::Error::Status(code, _)) => code,
+            Err(err) => panic!("POST {path} failed: {err}"),
+        };
+        assert_eq!(status, 401, "state token must not reach {path}");
+    }
+    // GET routes with the state token are equally refused.
+    for path in [
+        "/auth/session?trial=x&wait_ms=0",
+        "/auth/turnstile/poll?wait_ms=0",
+        "/auth/turnstile/await?id=x&wait_ms=0",
+    ] {
+        let result = ureq::get(&format!("http://127.0.0.1:{}{path}", info.port))
+            .timeout(Duration::from_secs(5))
+            .set("Authorization", &format!("Bearer {}", info.state_token))
+            .call();
+        let status = match result {
+            Ok(resp) => resp.status(),
+            Err(ureq::Error::Status(code, _)) => code,
+            Err(err) => panic!("GET {path} failed: {err}"),
+        };
+        assert_eq!(status, 401, "state token must not reach {path}");
+    }
 }
 
 #[test]
@@ -204,77 +270,110 @@ fn turnstile_cancel_removes_only_unanswered_jobs() {
 }
 
 #[test]
-fn session_relay_is_epoch_scoped() {
+fn session_relay_is_trial_scoped() {
     let (_dir, project) = temp_project();
     let bridge = Bridge::start(&project).expect("bridge");
     let info = bridge.info().clone();
 
-    // `since` is required — a caller must declare its attempt baseline.
+    // `trial` is required — a caller must hold an attempt capability.
     let (status, _) = get(&info, "/auth/session?wait_ms=0");
     assert_eq!(status, 400);
+    // An unknown trial is 404, never a silent wait.
+    let (status, _) = get(&info, "/auth/session?trial=bogus&wait_ms=0");
+    assert_eq!(status, 404);
 
-    // Probe the epoch baseline: since=u64::MAX can never match.
-    let (status, body) = get(&info, "/auth/session?since=18446744073709551615&wait_ms=0");
+    // Two concurrent attempts mint independent trials.
+    let (status, body) = post(&info, "/auth/session/begin", &json!({}));
     assert_eq!(status, 200);
-    assert_eq!(body.unwrap()["epoch"], 0);
-
-    // An import at epoch 1 is fresh for since=0 and consumed on read.
-    let (status, _) = post(&info, "/auth/import", &json!({"session": "SESS-A"}));
+    let trial_a = body.unwrap()["trial"].as_str().unwrap().to_owned();
+    let (status, body) = post(&info, "/auth/session/begin", &json!({}));
     assert_eq!(status, 200);
+    let trial_b = body.unwrap()["trial"].as_str().unwrap().to_owned();
+    assert_ne!(trial_a, trial_b);
 
-    let (status, body) = get(&info, "/auth/session?since=0&wait_ms=0");
+    // Imports require a live, unfilled trial.
+    let (status, _) = post(&info, "/auth/import", &json!({"session": "SESS-X"}));
+    assert_eq!(status, 400);
+    let (status, _) = post(
+        &info,
+        "/auth/import",
+        &json!({"session": "SESS-X", "trial": "bogus"}),
+    );
+    assert_eq!(status, 404);
+
+    // A's session binds to A only — B's poll stays pending.
+    let (status, _) = post(
+        &info,
+        "/auth/import",
+        &json!({"session": "SESS-A", "trial": trial_a}),
+    );
     assert_eq!(status, 200);
-    let body = body.unwrap();
-    assert_eq!(body["session"], "SESS-A");
-    assert_eq!(body["epoch"], 1);
+    // Duplicate import for a filled trial is rejected.
+    let (status, _) = post(
+        &info,
+        "/auth/import",
+        &json!({"session": "SESS-A2", "trial": trial_a}),
+    );
+    assert_eq!(status, 404);
 
-    // Consumed: polling again reports the epoch but no session.
-    let (status, body) = get(&info, "/auth/session?since=0&wait_ms=0");
-    assert_eq!(status, 200);
-    let body = body.unwrap();
-    assert!(body.get("session").is_none());
-    assert_eq!(body["epoch"], 1);
-
-    // A *new* attempt (since=1) must not see SESS-A again — it was
-    // consumed — and a stale pending import (epoch <= since) is
-    // never replayed.
-    let (status, _) = post(&info, "/auth/import", &json!({"session": "SESS-B"}));
-    assert_eq!(status, 200);
-
-    // since=2 (a later attempt's baseline) rejects the epoch-2 import
-    // only if it were already consumed; here it is fresh, so a
-    // since=1 waiter gets it.
-    let (status, body) = get(&info, "/auth/session?since=1&wait_ms=0");
-    assert_eq!(status, 200);
-    assert_eq!(body.unwrap()["session"], "SESS-B");
-
-    // Since=2 now: nothing fresh remains.
-    let (status, body) = get(&info, "/auth/session?since=2&wait_ms=0");
+    // Re-readable until ack: a lost response can be retried.
+    for _ in 0..2 {
+        let (status, body) = get(&info, &format!("/auth/session?trial={trial_a}&wait_ms=0"));
+        assert_eq!(status, 200);
+        assert_eq!(body.unwrap()["session"], "SESS-A");
+    }
+    let (status, body) = get(&info, &format!("/auth/session?trial={trial_b}&wait_ms=0"));
     assert_eq!(status, 200);
     assert!(body.unwrap().get("session").is_none());
+
+    // Ack consumes: afterwards the trial is gone entirely.
+    let (status, _) = post(&info, "/auth/session/ack", &json!({"trial": trial_a}));
+    assert_eq!(status, 200);
+    let (status, _) = get(&info, &format!("/auth/session?trial={trial_a}&wait_ms=0"));
+    assert_eq!(status, 404);
 }
 
 #[test]
-fn owned_wait_import_is_epoch_scoped() {
+fn owned_wait_login_is_trial_scoped() {
     let (_dir, project) = temp_project();
     let bridge = Bridge::start(&project).expect("bridge");
+
+    let trial = bridge.begin_login().expect("trial");
+    let other = bridge.begin_login().expect("other trial");
+
+    // An import bound to a *different* trial must never satisfy
+    // this attempt — the delayed-response/concurrent-login case.
     let info = bridge.info().clone();
-
-    // Import lands at epoch 1.
-    let (status, _) = post(&info, "/auth/import", &json!({"session": "SESS-OLD"}));
+    let (status, _) = post(
+        &info,
+        "/auth/import",
+        &json!({"session": "SESS-OTHER", "trial": other}),
+    );
     assert_eq!(status, 200);
-    assert_eq!(bridge.import_epoch(), 1);
+    assert!(
+        bridge
+            .wait_login(&trial, Duration::from_millis(400))
+            .is_err()
+    );
 
-    // A waiter whose baseline is already past the import must not
-    // replay it — this is the login-A/B delayed-response case.
-    assert!(bridge.wait_import(Duration::from_millis(400), 1).is_err());
-
-    // A waiter from before the import still receives it.
+    // The matching trial delivers; ack consumes it for good.
+    let (status, _) = post(
+        &info,
+        "/auth/import",
+        &json!({"session": "SESS-MINE", "trial": trial}),
+    );
+    assert_eq!(status, 200);
     assert_eq!(
         bridge
-            .wait_import(Duration::from_secs(2), 0)
+            .wait_login(&trial, Duration::from_secs(2))
             .expect("session"),
-        "SESS-OLD"
+        "SESS-MINE"
+    );
+    bridge.ack_login(&trial);
+    assert!(
+        bridge
+            .wait_login(&trial, Duration::from_millis(400))
+            .is_err()
     );
 }
 
@@ -326,6 +425,7 @@ fn ensure_stale_bridge_json_falls_back_to_owned() {
         &BridgeInfo {
             port: 1, // privileged/unused; connection refused instantly
             service_token: "dead".to_owned(),
+            state_token: String::new(),
         },
     )
     .expect("save bridge");

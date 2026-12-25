@@ -65,7 +65,7 @@ race・live data 描画、estimator の engine 一致と scope ガード。
 | user-colorizer (GF 397710) | live NOT_RUN（submissions login 壁）。fixture: crown/class/dot・teardown 完全 | retain | ON | 公式が既に rating 色を出す範囲と重複しない価値（順位 dot 等）に限定。色のみで情報を伝えない |
 | performance-colorizer (GF 371693) | live: `/users/tourist/history` で perfCells=148 着色を確認 | retain | ON | 公式 perf 表示を壊さない・OFF 復元の契約維持 |
 | difficulty-display (GF 397185) | live: tasks ページで難易度円+色 class（abc489:7、arc234:13、agc080:13、ahc075:1）。外部依存 kenkoooo.com(AtCoder Problems) | retain | ON | 非公式推定であること・取得時刻/欠損を区別する表示へ。外部 API 失敗時に公式表示を阻害しない契約テスト |
-| all-editorials (GF 416554) | live: abc489 JA 9/9・EN 1/1（公開 EN 解説が G のみのため一致）、abc350 JA は lazy 展開を確認。個別解説ページでは不作動（正しい） | retain | ON | viewport 進入時のみ展開の lazy 契約維持。競技中の spoiler 自動取得は行わない（解説自体が非公開のため実害なし）。KaTeX 同梱のまま |
+| all-editorials (GF 416554) | live: abc489 JA 9/9・EN 1/1（公開 EN 解説が G のみのため一致）、abc350 JA は lazy 展開を確認。個別解説ページでは不作動（正しい） | retain | ON | 再監査で viewport 自動取得は明示操作契約違反と確定 → per-link「解説を表示」明示クリック時のみ fetch/展開に変更（失敗時は再試行可能な操作へ復帰）。競技中の spoiler 自動取得は行わない。KaTeX 同梱のまま |
 | ac-predictor full/minimal (GF 369954/386999) | live: estimator が `/users/tourist` で engine と UI 一致・ratingAnchor 有効、tasks ページでは通知+入力無効の scope ガード動作。**sidemenu/estimator は contests index・login 画面を含む全 atcoder.jp ページに出現**（過剰）。standings cells は login 壁で NOT_RUN | redesign | ON (mode: full) | mode 排他は維持。注入スコープを contest standings/user/task 等の関連ページへ限定し、無関係ページ（contests index・login・設定等）では一切注入しない。外部 API（data.ac-predictor.com）は現行 allowlist のまま |
 | result-notifier (GF 371225) | live NOT_RUN（自分の提出確定には login+実提出が必要）。fixture: 単一 verdict toast・wj silent・重複なし・dismiss | redesign | ON | コンテナを全ページに置かず contest/提出関連ページへスコープ。#860 の公式判定 identity と重複通知を防ぐ共通 event identity を待つ |
 | standings-analysis (GF 398439) | live NOT_RUN（standings は過去問でも login 壁、2026-12-25 新事実）。fixture: `__vue__` standings で acsa 表・solve rate 描画 | retain | ON | standings が見える環境でのみ動作、不可時は何も注入しない。公式順位表を壊さない OFF/失敗契約 |
@@ -96,7 +96,7 @@ bridge の視覚的ステータスだが、現行は**全 atcoder.jp ページ�
   predictor/estimator の無関係ページ表示・module 数分の options
   設定面は競技中の集中を削ぐため #857/#859 で整理する。
 - **競技規則**: 実開催中の試行・実提出・未公開解説/解答の取得は
-  行っていない。editorials は公開後のみ・viewport 進入時のみ展開。
+  行っていない。editorials は公開後のみ・リンク毎の明示操作時のみ展開（viewport/scroll では取得しない）。
 
 ## 後続 ticket への引き継ぎ
 

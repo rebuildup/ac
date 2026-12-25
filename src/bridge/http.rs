@@ -38,16 +38,18 @@ const MAX_TURNSTILE_JOBS: usize = 64;
 pub(super) fn serve(
     listener: TcpListener,
     state: Arc<Shared>,
-    token: String,
+    service_token: String,
+    state_token: String,
     shutdown: Arc<AtomicBool>,
 ) {
     while !shutdown.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, _)) => {
                 let state = Arc::clone(&state);
-                let token = token.clone();
+                let service_token = service_token.clone();
+                let state_token = state_token.clone();
                 std::thread::spawn(move || {
-                    let _ = handle(stream, &state, &token);
+                    let _ = handle(stream, &state, &service_token, &state_token);
                 });
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
@@ -58,7 +60,12 @@ pub(super) fn serve(
     }
 }
 
-fn handle(mut stream: TcpStream, state: &Shared, token: &str) -> Result<()> {
+fn handle(
+    mut stream: TcpStream,
+    state: &Shared,
+    service_token: &str,
+    state_token: &str,
+) -> Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
@@ -108,7 +115,7 @@ fn handle(mut stream: TcpStream, state: &Shared, token: &str) -> Result<()> {
     if !origin_allowed(&headers) {
         return write_json(&mut stream, 403, &json!({"error": "forbidden origin"}));
     }
-    if !authorized(path, query, &headers, token) {
+    if !authorized(path, query, &headers, service_token, state_token) {
         return write_json(&mut stream, 401, &json!({"error": "unauthorized"}));
     }
 
@@ -126,8 +133,14 @@ fn route(
     match (method, path_only) {
         ("GET", "/health") => route_health(state, stream),
         ("GET", "/state") => route_state(state, stream),
-        ("POST", "/auth/import") => route_import(state, body, stream),
-        ("GET", "/auth/session") => route_session(query, state, stream),
+        ("POST", "/auth/import") => super::session_routes::route_import(state, body, stream),
+        ("POST", "/auth/session/begin") => {
+            super::session_routes::route_session_begin(state, stream)
+        }
+        ("GET", "/auth/session") => super::session_routes::route_session(query, state, stream),
+        ("POST", "/auth/session/ack") => {
+            super::session_routes::route_session_ack(state, body, stream)
+        }
         ("POST", "/auth/turnstile/request") => route_ts_request(state, body, stream),
         ("POST", "/auth/turnstile/cancel") => route_ts_cancel(state, body, stream),
         ("GET", "/auth/turnstile/poll") => route_poll(query, state, stream),
@@ -319,70 +332,6 @@ fn route_ts_await(query: &str, state: &Shared, stream: &mut TcpStream) -> Result
     }
 }
 
-/// `GET /auth/session?wait_ms=&since=`: epoch-scoped long-poll for an
-/// imported session. `200 {session, epoch}` delivers the newest
-/// unconsumed import with `epoch > since` (consumed on delivery);
-/// `200 {epoch}` reports the current epoch when the wait elapses —
-/// the client re-syncs and retries. `since` is required so a caller
-/// can never accidentally accept a stale import.
-fn route_session(query: &str, state: &Shared, stream: &mut TcpStream) -> Result<()> {
-    let param = |key: &str| {
-        query.split('&').find_map(|pair| {
-            pair.strip_prefix(key)
-                .and_then(|v| v.strip_prefix('='))
-                .map(str::to_owned)
-        })
-    };
-    let Some(since) = param("since").and_then(|v| v.parse::<u64>().ok()) else {
-        return write_json(stream, 400, &json!({"error": "missing since"}));
-    };
-    let wait_ms = param("wait_ms")
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(0)
-        .min(25_000);
-    let deadline = std::time::Instant::now() + Duration::from_millis(wait_ms);
-    loop {
-        let delivered = {
-            let mut guard = state
-                .imported
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let fresh = matches!(&guard.pending, Some((epoch, _)) if *epoch > since);
-            if fresh { guard.pending.take() } else { None }
-        };
-        if let Some((epoch, session)) = delivered {
-            return write_json(stream, 200, &json!({"session": session, "epoch": epoch}));
-        }
-        if std::time::Instant::now() >= deadline {
-            let epoch = state
-                .imported
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .latest_epoch;
-            return write_json(stream, 200, &json!({"epoch": epoch}));
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-}
-
-fn route_import(state: &Shared, body: &[u8], stream: &mut TcpStream) -> Result<()> {
-    let session = serde_json::from_slice::<Value>(body)
-        .ok()
-        .and_then(|v| v.get("session").and_then(Value::as_str).map(str::to_owned));
-    match session.filter(|s| !s.is_empty()) {
-        Some(session) => {
-            let mut guard = state
-                .imported
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.latest_epoch += 1;
-            guard.pending = Some((guard.latest_epoch, session));
-            write_json(stream, 200, &json!({"ok": true}))
-        }
-        None => write_json(stream, 400, &json!({"error": "missing session"})),
-    }
-}
-
 fn route_poll(query: &str, state: &Shared, stream: &mut TcpStream) -> Result<()> {
     let wait_ms = query
         .split('&')
@@ -449,7 +398,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-fn write_json(stream: &mut TcpStream, status: u16, body: &Value) -> Result<()> {
+pub(super) fn write_json(stream: &mut TcpStream, status: u16, body: &Value) -> Result<()> {
     let reason = match status {
         200 => "OK",
         204 => "No Content",

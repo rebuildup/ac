@@ -304,7 +304,11 @@ fn acquire_turnstile(
         let request_id = bridge.request_turnstile(sitekey)?;
         let wake_url = format!(
             "{problem_url}#{}",
-            crate::browser::turnstile_fragment(bridge.info().port, &bridge.info().service_token)
+            crate::browser::turnstile_fragment(
+                bridge.info().port,
+                &bridge.info().service_token,
+                &bridge.info().state_token,
+            )
         );
         phase("waiting for Turnstile token (browser)");
         await_turnstile(bridge, &request_id, &wake_url, &extension_dir, note)
@@ -313,7 +317,7 @@ fn acquire_turnstile(
         let request_id = info.turnstile_request_remote(sitekey)?;
         let wake_url = format!(
             "{problem_url}#{}",
-            crate::browser::turnstile_fragment(info.port, &info.service_token)
+            crate::browser::turnstile_fragment(info.port, &info.service_token, &info.state_token,)
         );
         phase("waiting for Turnstile token (browser)");
         await_turnstile_remote(&info, &request_id, &wake_url, &extension_dir, note)

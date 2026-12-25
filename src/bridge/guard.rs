@@ -35,23 +35,43 @@ pub(super) fn origin_allowed(headers: &[&str]) -> bool {
         .is_none_or(|origin| origin.starts_with("chrome-extension://"))
 }
 
-/// Bearer-token or `?token=` check; `/health` is always allowed.
-pub(super) fn authorized(path: &str, query: &str, headers: &[&str], token: &str) -> bool {
+/// Bearer-token or `?token=` check, scoped per route class:
+///
+/// - `/health` is always allowed (liveness + public identity).
+/// - `GET /state` accepts the read-only `state_token` *or* the
+///   service token — the state-view credential alone can never
+///   reach `/auth/*`.
+/// - Everything else (`/auth/*`) requires the service token.
+pub(super) fn authorized(
+    path: &str,
+    query: &str,
+    headers: &[&str],
+    service_token: &str,
+    state_token: &str,
+) -> bool {
     if path == "/health" {
         return true;
     }
-    let bearer = headers.iter().find_map(|line| {
-        let (name, value) = line.split_once(':')?;
-        name.trim()
-            .eq_ignore_ascii_case("authorization")
-            .then(|| value.trim().strip_prefix("Bearer ").map(str::to_owned))
-            .flatten()
-    });
-    let query_token = query
-        .split('&')
-        .find_map(|pair| pair.strip_prefix("token="))
-        .map(str::to_owned);
-    bearer
-        .or(query_token)
-        .is_some_and(|t| !t.is_empty() && t == token)
+    let presented = headers
+        .iter()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("authorization")
+                .then(|| value.trim().strip_prefix("Bearer ").map(str::to_owned))
+                .flatten()
+        })
+        .or_else(|| {
+            query
+                .split('&')
+                .find_map(|pair| pair.strip_prefix("token=").map(str::to_owned))
+        });
+    let Some(t) = presented.filter(|t| !t.is_empty()) else {
+        return false;
+    };
+    if path == "/state" {
+        t == state_token || t == service_token
+    } else {
+        t == service_token
+    }
 }

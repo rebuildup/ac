@@ -396,6 +396,11 @@ impl ActivityWriter {
             guard.activity.active = false;
             guard.activity.notice = None;
             guard.activity.updated_at_ms = now_ms();
+            // Merge thread-local op metadata one last time: an id or
+            // route published after the last phase/notice write (e.g.
+            // a verdict that landed without another `phase` call)
+            // must still reach the finished record.
+            sync_op_meta(&mut guard.activity);
             write_activity(&self.path, &guard.activity);
         }
         // Per-op metadata must not leak into the next operation on

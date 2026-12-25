@@ -61,7 +61,7 @@ pub(crate) type CredentialsLock = FileLock;
 pub(crate) fn lock_state(root: &WorkspaceRoot) -> Result<StateLock> {
     let path = root.atc_dir.join("workspace.lock");
     root.check_state_path(&path)?;
-    acquire(
+    acquire_file_lock(
         &path,
         WAIT_LIMIT,
         "another atc command is updating workspace state; retry shortly",
@@ -80,7 +80,7 @@ pub(crate) fn lock_credentials(root: &WorkspaceRoot) -> Result<CredentialsLock> 
     let dir = root.credentials_dir();
     root.check_state_path(&dir.join("session.lock"))?;
     fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
-    acquire(
+    acquire_file_lock(
         &dir.join("session.lock"),
         WAIT_LIMIT,
         "another atc command is updating credentials; retry shortly",
@@ -129,7 +129,7 @@ fn submit_lock(
     root.check_state_path(&lock_path)?;
     fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
     ensure_submit_ignored(root)?;
-    acquire(
+    acquire_file_lock(
         &lock_path,
         wait_limit,
         &format!("another atc submit for {contest}/{task} is in progress; retry shortly"),
@@ -206,7 +206,7 @@ fn submit_lock_name(contest: &str, task: &str) -> String {
 /// [`lock_state`] with an explicit wait bound (tests use short ones).
 #[cfg(test)]
 fn lock_state_within(root: &WorkspaceRoot, wait_limit: Duration) -> Result<StateLock> {
-    acquire(
+    acquire_file_lock(
         &root.atc_dir.join("workspace.lock"),
         wait_limit,
         "another atc command is updating workspace state; retry shortly",
@@ -215,7 +215,9 @@ fn lock_state_within(root: &WorkspaceRoot, wait_limit: Duration) -> Result<State
 
 /// Opens `path` (creating it when missing) and takes its exclusive
 /// OS lock, retrying until `wait_limit` of contention elapses.
-fn acquire(path: &Path, wait_limit: Duration, busy: &str) -> Result<FileLock> {
+/// Shared primitive for callers outside this module (e.g. the
+/// bridge-start election lock in `bridge::ensure`).
+pub(crate) fn acquire_file_lock(path: &Path, wait_limit: Duration, busy: &str) -> Result<FileLock> {
     let deadline = Instant::now() + wait_limit;
     loop {
         let file = OpenOptions::new()

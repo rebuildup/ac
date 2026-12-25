@@ -48,8 +48,15 @@ const MAX_SUBMITS: usize = 20;
 /// Directory entries scanned per `.atc` subtree — a hard bound on
 /// enumeration work regardless of directory size.
 const MAX_DIR_SCANNED: usize = 4096;
-/// Largest single state file read into the projection.
-const MAX_STATE_FILE_BYTES: u64 = 512 * 1024;
+/// Largest single state file read into the projection. Sized so a
+/// legitimate large `atc test` result (hundreds of KiB of captured
+/// output per case) still projects; only truly pathological files
+/// are skipped — and counted, never silently.
+const MAX_STATE_FILE_BYTES: u64 = 2 * 1024 * 1024;
+/// Cumulative bytes the projection will read across all result
+/// files — bounds `/state` latency/memory independent of per-file
+/// size. Files past the budget are counted as dropped.
+const MAX_STATE_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Builds the `/state` response body for `project`.
 #[must_use]
@@ -144,6 +151,12 @@ fn project_results(project: &WorkspaceRoot) -> (Vec<Value>, usize) {
     };
     let mut out: Vec<(u64, Value)> = Vec::new();
     let mut scanned = 0usize;
+    // Files that exist but cannot be served (oversized, past the
+    // total budget, or unparseable) are counted as dropped so the
+    // `truncated` block stays honest instead of silently omitting a
+    // problem's whole history.
+    let mut skipped = 0usize;
+    let mut budget = MAX_STATE_TOTAL_BYTES;
     'outer: for contest in contests.flatten() {
         scanned += 1;
         if scanned > MAX_DIR_SCANNED {
@@ -186,10 +199,18 @@ fn project_results(project: &WorkspaceRoot) -> (Vec<Value>, usize) {
             if !id_token(&task_id) {
                 continue;
             }
+            let file_len = fs::metadata(&path).map_or(u64::MAX, |m| m.len());
+            if file_len > budget {
+                skipped += 1;
+                continue;
+            }
             let Some(text) = read_state_file(&path) else {
+                skipped += 1;
                 continue;
             };
+            budget = budget.saturating_sub(file_len);
             let Ok(results) = crate::json::from_str::<ProblemResults>(&text) else {
+                skipped += 1;
                 continue;
             };
             out.push((
@@ -199,7 +220,7 @@ fn project_results(project: &WorkspaceRoot) -> (Vec<Value>, usize) {
         }
     }
     out.sort_by_key(|(updated, _)| std::cmp::Reverse(*updated));
-    let dropped = out.len().saturating_sub(MAX_PROBLEMS);
+    let dropped = out.len().saturating_sub(MAX_PROBLEMS) + skipped;
     out.truncate(MAX_PROBLEMS);
     (out.into_iter().map(|(_, v)| v).collect(), dropped)
 }

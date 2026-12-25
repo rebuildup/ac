@@ -13,6 +13,7 @@
 'use strict';
 
 const LOGIN_PAIRING_KEY = 'atc.login.pairing';
+const STATE_PAIRINGS_KEY = 'atc.state.pairings';
 const SERVICE_PAIRINGS_KEY = 'atc.service.pairings';
 const COOKIE_URL = 'https://atcoder.jp/';
 const COOKIE_NAME = 'REVEL_SESSION';
@@ -39,8 +40,36 @@ function sleep(ms) {
 
 // --- badge ------------------------------------------------------------
 
+// Tabs currently showing an auth-operation badge override. The
+// badge is a toolbar surface — it can never cover official UI —
+// and each override carries a hard expiry so a dead service
+// worker or lost terminal message cannot leave it stuck.
+const AUTH_BADGE_MS = {
+    challenging: 120 * 1000, // covers the 40 s mint deadline + slack
+    done: 8 * 1000,
+    error: 8 * 1000,
+    connected: 8 * 1000,
+};
+const AUTH_BADGE_STYLE = {
+    challenging: { text: '…', color: '#9a6700' },
+    done: { text: '✓', color: '#1a7f37' },
+    error: { text: '!', color: '#cf222e' },
+    connected: { text: '✓', color: '#1a7f37' },
+};
+const authBadges = new Map(); // tabId -> {text, color, until}
+
 async function badgeFor(tabId) {
     try {
+        const op = authBadges.get(tabId);
+        if (op && op.until > Date.now()) {
+            await chrome.action.setBadgeText({ tabId, text: op.text });
+            await chrome.action.setBadgeBackgroundColor({
+                tabId,
+                color: op.color,
+            });
+            return;
+        }
+        authBadges.delete(tabId);
         const cookies = await chrome.cookies.getAll({
             domain: COOKIE_DOMAIN_SUFFIX,
             name: COOKIE_NAME,
@@ -60,6 +89,31 @@ async function badgeFor(tabId) {
     }
 }
 
+// Scoped status signal: only the tab that is the counterpart of the
+// auth operation sees the badge — never every AtCoder tab. Terminal
+// states restore the cookie badge after a short delay; the expiry
+// timestamp plus the restore alarm guarantee the override cannot
+// outlive the operation even if this worker dies mid-flight.
+function tabStatus(tabId, state) {
+    const ms = AUTH_BADGE_MS[state];
+    const style = AUTH_BADGE_STYLE[state];
+    if (!Number.isInteger(tabId) || ms === undefined || !style) {
+        return;
+    }
+    authBadges.set(tabId, { ...style, until: Date.now() + ms });
+    badgeFor(tabId);
+    const restore = () => badgeFor(tabId);
+    setTimeout(restore, ms);
+    // Alarm backup: survives a service-worker restart between the
+    // override and its expiry.
+    try {
+        chrome.alarms.create(`atc-badge-${tabId}`, { when: Date.now() + ms });
+    } catch {
+        // Alarms unavailable (older runtime): the setTimeout above
+        // and the next badgeFor trigger still bound the override.
+    }
+}
+
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     if (changeInfo.status !== 'complete') return;
     if (tab.url && tab.url.startsWith('https://atcoder.jp/')) {
@@ -76,22 +130,14 @@ chrome.tabs.onActivated.addListener(({ tabId }) => {
 });
 
 // --- in-page status relay ----------------------------------------------
+//
+// Auth-operation status is deliberately NOT broadcast to every
+// AtCoder tab: `tabStatus` marks only the counterpart tab's badge.
+// The last tab that drove a login pairing is remembered so the
+// post-import "connected" signal lands on the tab the user is
+// actually looking at.
 
-function broadcastStatus(state) {
-    chrome.tabs
-        .query({ url: 'https://atcoder.jp/*' })
-        .then((tabs) => {
-            for (const tab of tabs) {
-                if (tab.id === undefined) continue;
-                chrome.tabs.sendMessage(
-                    tab.id,
-                    { type: 'atc-status', state },
-                    () => void chrome.runtime.lastError
-                );
-            }
-        })
-        .catch(() => {});
-}
+let lastLoginTabId = null;
 
 // --- login pairing (one-time, storage.session) --------------------------
 
@@ -103,6 +149,7 @@ async function readPairing() {
             pairing &&
             Number.isInteger(pairing.port) &&
             typeof pairing.token === 'string' &&
+            typeof pairing.trial === 'string' &&
             Number.isFinite(pairing.expiresAt)
         ) {
             if (pairing.expiresAt === 0 || pairing.expiresAt > Date.now()) {
@@ -128,6 +175,7 @@ async function storePairing(pairing) {
             [LOGIN_PAIRING_KEY]: {
                 port: pairing.port,
                 token: pairing.token,
+                trial: pairing.trial,
                 expiresAt,
             },
         });
@@ -154,7 +202,7 @@ async function deliver(cookie, pairing) {
                     'Content-Type': 'application/json',
                     Authorization: `Bearer ${pairing.token}`,
                 },
-                body: JSON.stringify({ session: cookie }),
+                body: JSON.stringify({ session: cookie, trial: pairing.trial }),
             }
         );
         if (!response.ok) {
@@ -164,7 +212,7 @@ async function deliver(cookie, pairing) {
         // The bridge accepted the session: the one-time pairing is
         // consumed and must not deliver again on later cookie changes.
         await clearPairing();
-        broadcastStatus('connected');
+        tabStatus(lastLoginTabId, 'connected');
         console.info('[atc-login] session accepted by atc');
     } catch (error) {
         // Bridge unreachable: the login attempt has ended, so pairing
@@ -231,35 +279,115 @@ async function readServicePairings() {
     }
 }
 
+// Pairing stores are read-modify-write arrays: concurrent stores for
+// *different* ports would otherwise each read the pre-write array
+// and the later write would silently drop the earlier port's
+// pairing. Serialize every pairing mutation through this chain —
+// same contract as stateCacheWriteQueue below.
+let pairingWriteQueue = Promise.resolve();
+
+function enqueuePairingWrite(work) {
+    const run = pairingWriteQueue.then(work, work);
+    pairingWriteQueue = run.catch(() => {});
+    return run;
+}
+
 async function storeServicePairing(port, token) {
     // One pairing per port: a fresh `atc` run rotates the service
     // token, and the newest pairing is the only valid generation —
     // keeping the stale one would let an old stateLoop/pollLoop
     // resurrect a dead credential.
-    const pairings = (await readServicePairings()).filter(
-        (p) => p.port !== port
-    );
-    pairings.push({ port, token });
-    try {
-        await chrome.storage.local.set({ [SERVICE_PAIRINGS_KEY]: pairings });
-    } catch (error) {
-        console.warn('[atc-service] cannot store pairing', error);
-    }
+    await enqueuePairingWrite(async () => {
+        const pairings = (await readServicePairings()).filter(
+            (p) => p.port !== port
+        );
+        pairings.push({ port, token });
+        try {
+            await chrome.storage.local.set({ [SERVICE_PAIRINGS_KEY]: pairings });
+        } catch (error) {
+            console.warn('[atc-service] cannot store pairing', error);
+        }
+    });
 }
 
 async function removeServicePairing(port, token) {
-    const pairings = await readServicePairings();
-    const kept = pairings.filter(
-        (p) => !(p.port === port && (token === undefined || p.token === token))
-    );
-    if (kept.length === pairings.length) {
-        return;
-    }
+    await enqueuePairingWrite(async () => {
+        const pairings = await readServicePairings();
+        const kept = pairings.filter(
+            (p) => !(p.port === port && (token === undefined || p.token === token))
+        );
+        if (kept.length === pairings.length) {
+            return;
+        }
+        try {
+            await chrome.storage.local.set({ [SERVICE_PAIRINGS_KEY]: kept });
+        } catch (error) {
+            console.warn('[atc-service] cannot remove pairing', error);
+        }
+    });
+}
+
+// --- state pairings (persistent, storage.local) -------------------------
+//
+// The read-only `atc-state=<port>.<token>` credential: accepted by
+// `GET /state` only. Kept in a separate store from the service
+// pairings so the state-view permission can never reach `/auth/*`
+// — the bridge enforces the same split server-side.
+
+async function readStatePairings() {
     try {
-        await chrome.storage.local.set({ [SERVICE_PAIRINGS_KEY]: kept });
+        const stored = await chrome.storage.local.get(STATE_PAIRINGS_KEY);
+        const pairings = stored[STATE_PAIRINGS_KEY];
+        if (!Array.isArray(pairings)) {
+            return [];
+        }
+        return pairings.filter(
+            (p) =>
+                p &&
+                Number.isInteger(p.port) &&
+                p.port >= 1 &&
+                p.port <= 65535 &&
+                typeof p.token === 'string' &&
+                /^[0-9a-f]+$/i.test(p.token)
+        );
     } catch (error) {
-        console.warn('[atc-service] cannot remove pairing', error);
+        console.warn('[atc-state] cannot read pairings', error);
+        return [];
     }
+}
+
+async function storeStatePairing(port, token) {
+    // One pairing per port: a fresh `atc` run rotates the state
+    // token together with the service token, and the newest pairing
+    // is the only valid generation.
+    await enqueuePairingWrite(async () => {
+        const pairings = (await readStatePairings()).filter(
+            (p) => p.port !== port
+        );
+        pairings.push({ port, token });
+        try {
+            await chrome.storage.local.set({ [STATE_PAIRINGS_KEY]: pairings });
+        } catch (error) {
+            console.warn('[atc-state] cannot store pairing', error);
+        }
+    });
+}
+
+async function removeStatePairing(port, token) {
+    await enqueuePairingWrite(async () => {
+        const pairings = await readStatePairings();
+        const kept = pairings.filter(
+            (p) => !(p.port === port && (token === undefined || p.token === token))
+        );
+        if (kept.length === pairings.length) {
+            return;
+        }
+        try {
+            await chrome.storage.local.set({ [STATE_PAIRINGS_KEY]: kept });
+        } catch (error) {
+            console.warn('[atc-state] cannot remove pairing', error);
+        }
+    });
 }
 
 async function pollLoop(pairing) {
@@ -313,6 +441,10 @@ function startServicePolling() {
     readServicePairings().then((pairings) => {
         for (const pairing of pairings) {
             pollLoop(pairing);
+        }
+    });
+    readStatePairings().then((pairings) => {
+        for (const pairing of pairings) {
             stateLoop(pairing);
         }
     });
@@ -402,9 +534,16 @@ function enqueueStateCacheWrite(work) {
     return run;
 }
 
-async function writeStateCache(port, entry) {
+async function writeStateCache(port, entry, stillCurrent) {
     try {
         await enqueueStateCacheWrite(async () => {
+            // Generation check *inside* the serialized section: a
+            // rotated-out loop's queued write must not land after
+            // the newer generation's snapshot — the pre-enqueue
+            // check alone leaves a window across the queue wait.
+            if (stillCurrent && !(await stillCurrent())) {
+                return;
+            }
             const all = await readStateCache();
             if (entry) {
                 all[port] = entry;
@@ -435,10 +574,10 @@ async function loadStateCache() {
         // mark it unreachable until the next successful /state.
         stateCache.set(Number(port), { ...entry, reachable: false });
     }
-    // Snapshots whose pairing no longer exists are unreachable
+    // Snapshots whose state pairing no longer exists are unreachable
     // forever — prune them instead of serving ghosts after a
     // service-worker restart.
-    const pairings = await readServicePairings();
+    const pairings = await readStatePairings();
     const paired = new Set(pairings.map((p) => p.port));
     for (const port of [...stateCache.keys()]) {
         if (!paired.has(port)) {
@@ -462,12 +601,48 @@ function snapshotFor(reachable, state, projectId, dataAt) {
 // does not need a write per poll.
 const STATE_PERSIST_MS = 30 * 1000;
 
-async function persistState(port, entry, force, lastPersistAt) {
+async function persistState(port, entry, force, lastPersistAt, stillCurrent) {
     if (!force && Date.now() - lastPersistAt < STATE_PERSIST_MS) {
         return lastPersistAt;
     }
-    await writeStateCache(port, entry);
+    await writeStateCache(port, entry, stillCurrent);
     return Date.now();
+}
+
+// `true` while `pairing` is still the stored generation for its
+// port. Checked at the top of every poll *and* again after each
+// awaited fetch: a response that lands after the pairing rotated
+// belongs to a dead credential and must never overwrite the newer
+// generation's snapshot.
+async function statePairingCurrent(pairing) {
+    const current = await readStatePairings();
+    return current.some(
+        (p) => p.port === pairing.port && p.token === pairing.token
+    );
+}
+
+// Schema/protocol/freshness gate for a `/state` body: only a
+// version-1 projection whose project id and generation timestamp
+// are sane may become the cached snapshot. `generated_at_ms` far in
+// the future means a bogus or misbound responder — reject it like a
+// malformed body rather than stamping it "reachable".
+const STATE_CLOCK_SKEW_MS = 60 * 1000;
+
+function stateProjectionUsable(state) {
+    if (!state || typeof state !== 'object') return false;
+    if (state.version !== 1) return false;
+    const project = state.project;
+    if (!project || typeof project.id !== 'string' || project.id.length === 0) {
+        return false;
+    }
+    const generated = state.generated_at_ms;
+    if (
+        !Number.isFinite(generated) ||
+        generated > Date.now() + STATE_CLOCK_SKEW_MS
+    ) {
+        return false;
+    }
+    return true;
 }
 
 async function stateLoop(pairing) {
@@ -478,16 +653,12 @@ async function stateLoop(pairing) {
     let lastPersistAt = 0;
     try {
         for (;;) {
-            const current = await readServicePairings();
-            if (
-                !current.some(
-                    (p) => p.port === pairing.port && p.token === pairing.token
-                )
-            ) {
+            if (!(await statePairingCurrent(pairing))) {
                 // Pairing rotated or was removed. If a *newer*
                 // generation for this port exists, its own loop owns
                 // the snapshot now — leave it alone; only evict when
                 // nothing can reach the bridge anymore.
+                const current = await readStatePairings();
                 if (!current.some((p) => p.port === pairing.port)) {
                     await dropStateCache(pairing.port);
                 }
@@ -505,11 +676,24 @@ async function stateLoop(pairing) {
                         signal: AbortSignal.timeout(STATE_FETCH_TIMEOUT_MS),
                     }
                 );
+                // Generation re-check after the awaited fetch:
+                // a slow response from a rotated-out credential
+                // must not overwrite the current snapshot — on
+                // success *or* failure paths alike.
+                if (!(await statePairingCurrent(pairing))) {
+                    return;
+                }
                 if (response.status === 200) {
                     const state = await response.json().catch(() => null);
+                    // Second generation check after the body parse:
+                    // `response.json()` is another await during which
+                    // the pairing can rotate.
+                    if (!(await statePairingCurrent(pairing))) {
+                        return;
+                    }
                     const projectId =
                         state && state.project ? state.project.id : null;
-                    if (typeof projectId === 'string') {
+                    if (stateProjectionUsable(state)) {
                         const entry = snapshotFor(
                             true,
                             state,
@@ -521,7 +705,8 @@ async function stateLoop(pairing) {
                             pairing.port,
                             entry,
                             !previous || !previous.reachable,
-                            lastPersistAt
+                            lastPersistAt,
+                            () => statePairingCurrent(pairing)
                         );
                     } else if (previous) {
                         // Malformed projection: keep last-known data
@@ -536,15 +721,16 @@ async function stateLoop(pairing) {
                             pairing.port,
                             entry,
                             previous.reachable,
-                            lastPersistAt
+                            lastPersistAt,
+                            () => statePairingCurrent(pairing)
                         );
                     }
                 } else if (response.status === 401) {
-                    // Bridge rotated its service token; same handling
+                    // Bridge rotated its state token; same handling
                     // as the Turnstile poll — drop only this
                     // generation's pairing and snapshot.
-                    await removeServicePairing(pairing.port, pairing.token);
-                    const stillPaired = (await readServicePairings()).some(
+                    await removeStatePairing(pairing.port, pairing.token);
+                    const stillPaired = (await readStatePairings()).some(
                         (p) => p.port === pairing.port
                     );
                     if (!stillPaired) {
@@ -564,14 +750,19 @@ async function stateLoop(pairing) {
                             pairing.port,
                             entry,
                             true,
-                            lastPersistAt
+                            lastPersistAt,
+                            () => statePairingCurrent(pairing)
                         );
                     }
                 }
             } catch {
                 // Bridge down between commands or fetch timed out:
                 // keep last-known data (and its dataAt) marked
-                // unreachable, and retry.
+                // unreachable, and retry — unless this generation
+                // was rotated out while the fetch was in flight.
+                if (!(await statePairingCurrent(pairing))) {
+                    return;
+                }
                 wait = STATE_ERROR_BACKOFF_MS;
                 if (previous && previous.reachable) {
                     const entry = {
@@ -584,7 +775,8 @@ async function stateLoop(pairing) {
                         pairing.port,
                         entry,
                         true,
-                        lastPersistAt
+                        lastPersistAt,
+                        () => statePairingCurrent(pairing)
                     );
                 }
             }
@@ -608,7 +800,13 @@ function stateQuery(sendResponse, projectId) {
         if (!entry.projectId) continue;
         if (projectId && entry.projectId !== projectId) continue;
         const prev = byProject.get(entry.projectId);
-        if (!prev || entry.fetchedAt > prev.fetchedAt) {
+        // Dedupe by dataAt — the last *successful* projection time —
+        // not fetchedAt (last attempt): an unreachable entry that
+        // polled recently must not mask a slightly older but still
+        // authoritative snapshot from another pairing.
+        const stamp = entry.dataAt ?? entry.fetchedAt;
+        const prevStamp = prev ? (prev.dataAt ?? prev.fetchedAt) : -1;
+        if (!prev || stamp > prevStamp) {
             byProject.set(entry.projectId, {
                 projectId: entry.projectId,
                 fetchedAt: entry.fetchedAt,
@@ -764,7 +962,6 @@ async function mintInTab(tabId, sitekey, requestId) {
 }
 
 async function handleChallenge(pairing, job) {
-    broadcastStatus('challenging');
     let tabId = await atcoderTabId();
     if (tabId === undefined) {
         try {
@@ -776,6 +973,11 @@ async function handleChallenge(pairing, job) {
         } catch {
             tabId = undefined;
         }
+    }
+    // The badge marks only the tab that actually runs the challenge —
+    // the counterpart of this auth attempt — never every AtCoder tab.
+    if (tabId !== undefined) {
+        tabStatus(tabId, 'challenging');
     }
     const minted =
         tabId === undefined
@@ -800,17 +1002,17 @@ async function handleChallenge(pairing, job) {
             }
         );
         if (response.ok) {
-            broadcastStatus(minted.token ? 'done' : 'error');
+            tabStatus(tabId, minted.token ? 'done' : 'error');
         } else {
             // Bridge rejected the result (job gone/expired): the
             // mint is over either way — never leave 'challenging'.
-            broadcastStatus('error');
+            tabStatus(tabId, 'error');
         }
     } catch (error) {
         console.warn('[atc-service] cannot deliver challenge result', error);
-        // Bridge unreachable mid-challenge: the toast contract is
+        // Bridge unreachable mid-challenge: the status contract is
         // transient — report the terminal error state.
-        broadcastStatus('error');
+        tabStatus(tabId, 'error');
     }
 }
 
@@ -1162,17 +1364,26 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         return false;
     }
     if (message.type === 'atc-login-pairing') {
+        if (_sender && _sender.tab && Number.isInteger(_sender.tab.id)) {
+            lastLoginTabId = _sender.tab.id;
+        }
         const port = Number(message.port);
         const token = typeof message.token === 'string' ? message.token : '';
+        const trial = typeof message.trial === 'string' ? message.trial.toLowerCase() : '';
+        // `trial` is the per-attempt import capability minted by the
+        // bridge: without it `/auth/import` is rejected, so a pairing
+        // missing one is useless and must not be stored.
         if (
             Number.isInteger(port) &&
             port >= 1 &&
             port <= 65535 &&
-            /^[0-9a-f]+$/i.test(token)
+            /^[0-9a-f]+$/i.test(token) &&
+            /^[0-9a-f]+$/i.test(trial)
         ) {
             storePairing({
                 port,
                 token: token.toLowerCase(),
+                trial,
                 expiresAt: Number(message.expiresAt),
             }).then(() => attemptDelivery());
         }
@@ -1180,6 +1391,9 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         return false;
     }
     if (message.type === 'atc-login-attempt') {
+        if (_sender && _sender.tab && Number.isInteger(_sender.tab.id)) {
+            lastLoginTabId = _sender.tab.id;
+        }
         attemptDelivery();
         sendResponse({ ok: true });
         return false;
@@ -1217,6 +1431,24 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
             // service worker, so an existing loop may have died with it.
             storeServicePairing(port, token.toLowerCase()).then(() => {
                 startServicePolling();
+            });
+        }
+        sendResponse({ ok: true });
+        return false;
+    }
+    if (message.type === 'atc-state-pairing') {
+        const port = Number(message.port);
+        const token = typeof message.token === 'string' ? message.token : '';
+        if (
+            Number.isInteger(port) &&
+            port >= 1 &&
+            port <= 65535 &&
+            /^[0-9a-f]+$/i.test(token)
+        ) {
+            // Read-only credential: arms the `/state` poll loop only.
+            // It is stored separately from the service pairing so it
+            // can never be presented to `/auth/*`.
+            storeStatePairing(port, token.toLowerCase()).then(() => {
                 stateLoop({ port, token: token.toLowerCase() });
             });
         }
@@ -1238,6 +1470,13 @@ if (chrome.alarms) {
         chrome.alarms.onAlarm.addListener((alarm) => {
             if (alarm && alarm.name === KEEPALIVE_ALARM) {
                 startServicePolling();
+                return;
+            }
+            // Auth-badge restore backup: `atc-badge-<tabId>` fires
+            // even if the worker died before its setTimeout ran.
+            const m = alarm && /^atc-badge-(\d+)$/.exec(alarm.name || '');
+            if (m) {
+                badgeFor(Number(m[1]));
             }
         });
     } catch (error) {

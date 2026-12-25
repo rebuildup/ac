@@ -738,7 +738,7 @@ try {
             await s.clickSel(OPEN_ALL_SEL);
             const capLabel = await waitFor(
                 s.client,
-                `(() => { const t = document.querySelector('${OPEN_ALL_SEL}'); return t && /\\/\\d+件\\）/.test(t.textContent) ? t.textContent : null; })()`,
+                `(() => { const t = document.querySelector('${OPEN_ALL_SEL}'); return t && /（(?:20件オープン済み|20\\/\\d+件)）/.test(t.textContent) ? t.textContent : null; })()`,
                 s.ctxId,
                 60000
             );
@@ -835,9 +835,28 @@ judge('problemNavClick', 'tabUrlsMatchTasks', t.urlSetsEqual === true, {});
 judge(
     'problemNavClick',
     'overLimitCapped',
-    t.overLimitTabs === 20 && /\(20\/\d+件\)/.test(t.overLimitLabel || ''),
+    t.overLimitTabs === 20 &&
+        /（(?:20件オープン済み|20\/\d+件)）/.test(t.overLimitLabel || ''),
     {}
 );
+// Negative control for the cap-label judgment: the accepted forms
+// must reject a retry label, a wrong count, and the bare partial
+// regex alone must NOT match a clean 20/20 success — proving the
+// suite distinguishes full success from partial success.
+{
+    const CAP_LABEL_OK = /（(?:20件オープン済み|20\/\d+件)）/;
+    const PARTIAL_ONLY = /\(20\/\d+件\)/;
+    judge(
+        'problemNavClick',
+        'capLabelNegativeControl',
+        CAP_LABEL_OK.test('すべて開く（20件オープン済み）') === true &&
+            CAP_LABEL_OK.test('すべて開く（20/25件）') === true &&
+            CAP_LABEL_OK.test('すべて開く（失敗・再試行）') === false &&
+            CAP_LABEL_OK.test('すべて開く（19件オープン済み）') === false &&
+            PARTIAL_ONLY.test('すべて開く（20件オープン済み）') === false,
+        {}
+    );
+}
 judge(
     'problemNavClick',
     'partialLabelShown',

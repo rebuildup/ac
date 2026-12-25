@@ -118,13 +118,23 @@ pub(crate) fn ensure_state(project: &WorkspaceRoot) {
 /// `/health` identity fields, not just port liveness. A port owned
 /// by another project's bridge or an unknown responder is rejected.
 fn remote_verified(project: &WorkspaceRoot, info: &BridgeInfo) -> bool {
-    let Ok((status, body)) = get(info, "/health") else {
+    // `/health` is a liveness probe on the hot path of every command:
+    // it gets a short timeout so a wedged responder cannot stall
+    // CLI/TUI for the full relay timeout.
+    let result = ureq::get(&format!("http://127.0.0.1:{}/health", info.port))
+        .timeout(Duration::from_secs(3))
+        .set("Authorization", &format!("Bearer {}", info.service_token))
+        .call();
+    let Ok(resp) = result else {
         return false;
     };
-    if status != 200 {
+    if resp.status() != 200 {
         return false;
     }
-    let Some(body) = body else {
+    let Ok(text) = resp.into_string() else {
+        return false;
+    };
+    let Ok(body) = serde_json::from_str::<Value>(&text) else {
         return false;
     };
     body.get("ok").and_then(Value::as_bool) == Some(true)
@@ -134,22 +144,87 @@ fn remote_verified(project: &WorkspaceRoot, info: &BridgeInfo) -> bool {
             == Some(crate::activity::projection::project_id(project).as_str())
 }
 
-fn ensure_inner(project: &WorkspaceRoot) -> Result<EnsureSlot> {
-    if let Some(info) = load_bridge(project) {
-        if bridge_alive(info.port) {
-            if remote_verified(project, &info) {
-                return Ok(EnsureSlot::Remote(info));
-            }
-            // Live responder that is not this project's bridge:
-            // refuse explicitly rather than silently serving the
-            // wrong project's state or stealing its port.
-            return Err(AppError::usage(format!(
-                "a bridge is running on 127.0.0.1:{} but does not serve \
-                 this project (stale bridge.json or another workspace?); \
-                 stop the other `atc` process or remove .atc/bridge.json",
-                info.port
-            )));
+/// Serializes the bridge *start election* across `atc` processes:
+/// `.atc/bridge.start.lock` is an OS-level lock held only for the
+/// probe→bind→publish→verify critical section, so two processes can
+/// never interleave `bridge.json` writes and both believe they own
+/// the bridge. The owned bridge keeps serving after release.
+fn bridge_start_guard(project: &WorkspaceRoot) -> Result<crate::state::FileLock> {
+    let path = project.atc_dir.join("bridge.start.lock");
+    project.check_state_path(&path)?;
+    ensure_bridge_lock_ignored(project)?;
+    crate::state::acquire_file_lock(
+        &path,
+        Duration::from_secs(60),
+        "another atc command is starting the bridge; retry shortly",
+    )
+}
+
+/// Keeps `bridge.start.lock` out of `git status` for workspaces whose
+/// `.atc/.gitignore` predates the entry — same lazy-append contract
+/// as the submit locks (#768).
+fn ensure_bridge_lock_ignored(project: &WorkspaceRoot) -> Result<()> {
+    let path = project.atc_dir.join(".gitignore");
+    project.check_state_path(&path)?;
+    let existing = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(crate::error::io(&path, e)),
+    };
+    let covered = existing.lines().any(|line| {
+        let line = line.trim().trim_start_matches('/');
+        line == "bridge.start.lock" || line == "*.lock"
+    });
+    if covered {
+        return Ok(());
+    }
+    let mut text = existing;
+    if text.is_empty() {
+        text.push_str(crate::workspace::ATC_GITIGNORE);
+    } else {
+        if !text.ends_with('\n') {
+            text.push('\n');
         }
+        text.push_str("bridge.start.lock\n");
+    }
+    std::fs::write(&path, text).map_err(|e| crate::error::io(&path, e))
+}
+
+/// Fast-path probe shared by [`ensure_inner`] outside and inside the
+/// start-election lock: a live, verified foreign bridge is adopted
+/// as `Remote`; a live *foreign-project* responder is refused.
+fn probe_remote(project: &WorkspaceRoot) -> Result<Option<EnsureSlot>> {
+    let Some(info) = load_bridge(project) else {
+        return Ok(None);
+    };
+    if !bridge_alive(info.port) {
+        return Ok(None);
+    }
+    if remote_verified(project, &info) {
+        return Ok(Some(EnsureSlot::Remote(info)));
+    }
+    Err(AppError::usage(format!(
+        "a bridge is running on 127.0.0.1:{} but does not serve \
+         this project (stale bridge.json or another workspace?); \
+         stop the other `atc` process or remove .atc/bridge.json",
+        info.port
+    )))
+}
+
+fn ensure_inner(project: &WorkspaceRoot) -> Result<EnsureSlot> {
+    // Fast path: a live verified bridge needs no election.
+    if let Some(slot) = probe_remote(project)? {
+        return Ok(slot);
+    }
+    // Contested path: serialize the whole start sequence so a peer
+    // cannot publish `bridge.json` between our probe and our own
+    // publish — the "A publish/read → B publish/read" double-Owned
+    // window is closed by the OS lock, not by post-hoc verification.
+    let _start_guard = bridge_start_guard(project)?;
+    // Re-probe inside the lock: the previous holder may have just
+    // published a live bridge while we waited.
+    if let Some(slot) = probe_remote(project)? {
+        return Ok(slot);
     }
     match Bridge::start(project) {
         Ok(bridge) => {
@@ -302,27 +377,47 @@ impl BridgeInfo {
         }
     }
 
-    /// Long-polls the remote bridge for an imported `REVEL_SESSION`
-    /// delivered *after* this attempt started. The attempt's epoch
-    /// baseline is probed first (`since = u64::MAX` can never match a
-    /// pending import), so a session imported for an earlier
-    /// timed-out or superseded login is never replayed here.
+    /// Mints a login trial on the *remote* bridge — the per-attempt
+    /// capability the session poll and the extension's `/auth/import`
+    /// are bound to.
     ///
     /// # Errors
-    /// Timeout or persistent transport failure.
-    pub(crate) fn wait_imported_remote(&self, timeout: Duration) -> Result<String> {
+    /// Non-200 response, transport failure, or a malformed reply.
+    pub(crate) fn session_begin_remote(&self) -> Result<String> {
+        let (status, body) = post(self, "/auth/session/begin", &json!({}))?;
+        if status != 200 {
+            return Err(AppError::env(format!(
+                "remote bridge rejected session begin (HTTP {status})"
+            )));
+        }
+        body.and_then(|v| v.get("trial")?.as_str().map(str::to_owned))
+            .ok_or_else(|| AppError::env("remote bridge returned no trial".to_owned()))
+    }
+
+    /// Long-polls the remote bridge for the session imported for
+    /// `trial`. The session stays re-readable until
+    /// [`Self::session_ack_remote`], so a lost response can be
+    /// retried; a `404` means the trial is gone (TTL or bridge
+    /// restart — trials are instance-local) and the attempt must
+    /// not keep waiting on stale coordinates.
+    ///
+    /// # Errors
+    /// Timeout, unknown trial, or persistent transport failure.
+    pub(crate) fn wait_imported_remote(&self, trial: &str, timeout: Duration) -> Result<String> {
         let deadline = Instant::now() + timeout;
-        let since = self.session_epoch_remote()?;
         loop {
-            match get(self, &format!("/auth/session?since={since}&wait_ms=2000")) {
+            match get(self, &format!("/auth/session?trial={trial}&wait_ms=2000")) {
                 Ok((200, body)) => {
                     let value = body.unwrap_or(Value::Null);
                     if let Some(session) = value.get("session").and_then(Value::as_str) {
                         return Ok(session.to_owned());
                     }
-                    // `{epoch}` only: still pending; `since` stays at
-                    // the attempt baseline so any later import is
-                    // accepted.
+                    // `{epoch}` only: still pending for this trial.
+                }
+                Ok((404, _)) => {
+                    return Err(AppError::env(
+                        "login trial expired or the bridge restarted; run `atc login` again",
+                    ));
                 }
                 // Transport errors (bridge may have exited mid-login)
                 // retry until deadline.
@@ -342,20 +437,10 @@ impl BridgeInfo {
         }
     }
 
-    /// Probes the remote bridge's current import epoch without
-    /// consuming anything (`since = u64::MAX` never matches a pending
-    /// import, so the server can only answer `{epoch}`).
-    ///
-    /// # Errors
-    /// Transport failure or a malformed reply.
-    fn session_epoch_remote(&self) -> Result<u64> {
-        let (status, body) = get(self, "/auth/session?since=18446744073709551615&wait_ms=0")?;
-        if status != 200 {
-            return Err(AppError::env(format!(
-                "remote bridge epoch probe failed (HTTP {status})"
-            )));
-        }
-        body.and_then(|v| v.get("epoch")?.as_u64())
-            .ok_or_else(|| AppError::env("remote bridge returned no epoch".to_owned()))
+    /// Consumes `trial` on the remote bridge after the session was
+    /// adopted — best-effort; an un-acked delivery simply expires
+    /// with the trial TTL.
+    pub(crate) fn session_ack_remote(&self, trial: &str) {
+        let _ = post(self, "/auth/session/ack", &json!({ "trial": trial }));
     }
 }

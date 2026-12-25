@@ -59,9 +59,19 @@ function makeContext(pathname = '/contests/abc351/tasks/abc351_a', stored) {
             querySelector: () => null,
             querySelectorAll: () => [],
         },
-        setTimeout,
+        // Modules may legitimately arm poll timers at init; unref them
+        // so a booted module cannot hold the test process open.
+        setTimeout: (...a) => {
+            const t = setTimeout(...a);
+            t.unref?.();
+            return t;
+        },
         clearTimeout,
-        setInterval,
+        setInterval: (...a) => {
+            const t = setInterval(...a);
+            t.unref?.();
+            return t;
+        },
         clearInterval,
         URLSearchParams,
         localStorage: { getItem: () => null, setItem() {} },

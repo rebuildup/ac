@@ -259,3 +259,24 @@ fn activity_cap_keeps_live_and_reports_truncation() {
         "live record was truncated away"
     );
 }
+
+/// A results file past the per-file read bound cannot be projected,
+/// but the drop must be *counted* in `truncated.problems` — a valid
+/// large history must not vanish silently from `/state`.
+#[test]
+fn oversized_results_file_is_counted_as_truncated() {
+    let (_dir, project) = temp_project();
+    let path = result_path(&project, "abc350", "abc350_a");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    // Oversized but structurally plausible content; the size guard
+    // fires before parsing.
+    let size = usize::try_from(MAX_STATE_FILE_BYTES + 1).expect("fits usize");
+    let mut bytes = vec![b' '; size];
+    bytes[..1].copy_from_slice(b"{");
+    std::fs::write(&path, bytes).unwrap();
+    // A normal sibling problem still projects.
+    crate::activity::results::record_test(&project, &[]).ok();
+
+    let state = project_state(&project);
+    assert_eq!(state["truncated"]["problems"], 1);
+}

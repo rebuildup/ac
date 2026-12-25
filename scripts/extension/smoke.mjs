@@ -181,6 +181,14 @@ checks.serviceWorker = sw ? sw.url : null;
         checks.popupRendered = rendered;
         checks.popupCookieState = await evaluate(pop, `document.getElementById('cookie-state')?.textContent || null`);
         checks.popupModuleState = await evaluate(pop, `document.getElementById('module-state')?.textContent || null`);
+        // The run-state section must also finish rendering: '…' is
+        // the static placeholder, never an acceptable final value.
+        const runRendered = await waitForEval(
+            pop,
+            `document.getElementById('runstate-conn')?.textContent !== '…'`
+        );
+        checks.popupRunStateRendered = runRendered;
+        checks.popupRunStateConn = await evaluate(pop, `document.getElementById('runstate-conn')?.textContent || null`);
         pop.ws.close();
         await fetch(`http://127.0.0.1:${PORT}/json/close/${created.id}`).catch(() => {});
     } else {
@@ -221,6 +229,8 @@ const ok =
     ['連携済み', '未ログイン', '不明'].includes(checks.popupCookieState) &&
     (checks.popupModuleState === 'なし' ||
         /^\d+\/\d+ 件が有効$/.test(checks.popupModuleState || '')) &&
+    checks.popupRunStateRendered === true &&
+    /^(未接続|接続中|最終既知)/.test(checks.popupRunStateConn || '') &&
     checks.offSiteStatusEl === false &&
     checks.offSiteAtc === 'undefined';
 console.log(ok ? 'PASS' : 'FAIL');

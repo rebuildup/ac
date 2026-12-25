@@ -226,10 +226,12 @@ fn pairing_fragment_roundtrip_shape() {
 }
 
 #[test]
-fn login_url_carries_both_fragments() {
-    let url = login_url(41000, "tok", 0);
+fn login_url_carries_pairing_fragments() {
+    let url = login_url(41000, "tok", "state-tok", 0, "trial-1");
     assert!(url.starts_with("https://atcoder.jp/login#atc-login=41000.tok.0"));
+    assert!(url.contains("&atc-trial=trial-1"));
     assert!(url.contains("&atc-service=41000.tok"));
+    assert!(url.contains("&atc-state=41000.state-tok"));
 }
 
 #[test]

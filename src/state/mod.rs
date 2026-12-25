@@ -24,7 +24,7 @@ pub(crate) use credentials::{
     save_session_handle_for_generation,
 };
 pub use credentials::{clear_session, load_session, load_session_handle, save_new_session};
-pub(crate) use lock::{lock_state, lock_submit};
+pub(crate) use lock::{FileLock, acquire_file_lock, lock_state, lock_submit};
 
 /// Name of the per-root state directory.
 pub const ATC_DIR_NAME: &str = ".atc";
@@ -34,8 +34,14 @@ pub const ATC_DIR_NAME: &str = ".atc";
 pub struct BridgeInfo {
     /// Loopback port the bridge listens on.
     pub port: u16,
-    /// Service token required on bridge endpoints.
+    /// Service token required on the bridge's `/auth/*` endpoints.
     pub service_token: String,
+    /// Read-only token accepted on `GET /state` (and rejected
+    /// everywhere else). Empty only in `bridge.json` files written
+    /// before scoped tokens existed; [`crate::bridge::Bridge::start`]
+    /// fills it on the next start.
+    #[serde(default)]
+    pub state_token: String,
 }
 
 /// An atc root located on disk: the directory owning `.atc/`.
@@ -164,11 +170,23 @@ mod tests {
         let info = BridgeInfo {
             port: 41000,
             service_token: "tok".to_owned(),
+            state_token: "state-tok".to_owned(),
         };
         save_bridge(&root, &info).expect("save bridge");
         let loaded = load_bridge(&root).expect("load bridge");
         assert_eq!(loaded.port, 41000);
         assert_eq!(loaded.service_token, "tok");
+        assert_eq!(loaded.state_token, "state-tok");
+
+        // `bridge.json` files written before scoped tokens have no
+        // `state_token` key — they must still load.
+        std::fs::write(
+            root.bridge_file(),
+            r#"{"port":41001,"service_token":"old"}"#,
+        )
+        .expect("write legacy bridge.json");
+        let legacy = load_bridge(&root).expect("load legacy bridge");
+        assert_eq!(legacy.state_token, "");
     }
 
     #[test]

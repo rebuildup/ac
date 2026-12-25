@@ -53,6 +53,10 @@ pub(super) const EXTENSION_FILES: &[(&str, &str)] = &[
         include_str!("../resources/modules/result-notifier.js"),
     ),
     (
+        "modules/run-status.js",
+        include_str!("../resources/modules/run-status.js"),
+    ),
+    (
         "main/perf-graph.js",
         include_str!("../resources/main/perf-graph.js"),
     ),

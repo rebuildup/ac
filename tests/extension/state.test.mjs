@@ -162,7 +162,7 @@ function stateFetch(status, body) {
 
 async function pair(h) {
     await h.send({
-        type: 'atc-service-pairing',
+        type: 'atc-state-pairing',
         port: PAIRING.port,
         token: PAIRING.token,
     });
@@ -202,7 +202,7 @@ test('bridge failure keeps last-known snapshot marked unreachable', async () => 
         state: PROJECT_STATE,
     };
     const h = makeHarness(stateFetch(500, {}), {
-        'atc.service.pairings': [
+        'atc.state.pairings': [
             { port: PAIRING.port, token: PAIRING.token },
         ],
         'atc.state.cache': { [PAIRING.port]: seeded },
@@ -217,7 +217,7 @@ test('bridge failure keeps last-known snapshot marked unreachable', async () => 
 
 test('401 from /state drops the stale pairing and its snapshot', async () => {
     const h = makeHarness(stateFetch(401, {}), {
-        'atc.service.pairings': [
+        'atc.state.pairings': [
             { port: PAIRING.port, token: PAIRING.token },
         ],
         'atc.state.cache': {
@@ -231,7 +231,7 @@ test('401 from /state drops the stale pairing and its snapshot', async () => {
         },
     });
     await flush();
-    const pairings = h.local['atc.service.pairings'];
+    const pairings = h.local['atc.state.pairings'];
     assert.ok(
         !pairings || pairings.length === 0,
         'stale pairing must be removed'
@@ -241,17 +241,17 @@ test('401 from /state drops the stale pairing and its snapshot', async () => {
     assert.equal(res.projects.length, 0);
 });
 
-test('pairing rotation keeps only the newest token per port', async () => {
+test('state pairing rotation keeps only the newest token per port', async () => {
     const h = makeHarness(stateFetch(200, PROJECT_STATE));
     await pair(h);
     const NEW_TOKEN = 'b'.repeat(48);
     await h.send({
-        type: 'atc-service-pairing',
+        type: 'atc-state-pairing',
         port: PAIRING.port,
         token: NEW_TOKEN,
     });
     await flush();
-    const pairings = h.local['atc.service.pairings'];
+    const pairings = h.local['atc.state.pairings'];
     assert.equal(pairings.length, 1);
     assert.equal(pairings[0].token, NEW_TOKEN);
     // The rotated pairing polls with the new token.
@@ -288,4 +288,72 @@ test('dataAt tracks last success while fetchedAt tracks attempts', async () => {
     assert.equal(first.reachable, true);
     assert.ok(Number.isFinite(first.dataAt));
     assert.ok(first.dataAt <= first.fetchedAt);
+});
+
+test('in-flight response from a rotated-out pairing cannot overwrite the snapshot', async () => {
+    const TOKEN_A = 'a'.repeat(48);
+    const TOKEN_B = 'b'.repeat(48);
+    const resolvers = {};
+    const fetchImpl = (url, opts) => {
+        const u = String(url);
+        if (!u.includes('/state')) {
+            return new Promise(() => {});
+        }
+        const token = String(opts.headers.Authorization).replace('Bearer ', '');
+        return new Promise((resolve) => {
+            resolvers[token] = resolve;
+        });
+    };
+    const h = makeHarness(fetchImpl);
+    await h.send({
+        type: 'atc-state-pairing',
+        port: PAIRING.port,
+        token: TOKEN_A,
+    });
+    await flush();
+    assert.ok(resolvers[TOKEN_A], 'generation A must have an in-flight fetch');
+
+    // Rotate the pairing while A's fetch is still pending.
+    await h.send({
+        type: 'atc-state-pairing',
+        port: PAIRING.port,
+        token: TOKEN_B,
+    });
+    await flush();
+    assert.ok(resolvers[TOKEN_B], 'generation B must have an in-flight fetch');
+
+    // A's stale response lands first — it must be discarded.
+    resolvers[TOKEN_A]({ status: 200, json: async () => PROJECT_STATE });
+    await flush();
+    // B's fresh response lands — it owns the snapshot.
+    resolvers[TOKEN_B]({
+        status: 200,
+        json: async () => ({
+            ...PROJECT_STATE,
+            project: { id: 'bbbbbbbbbbbbbbbb' },
+        }),
+    });
+    await flush();
+
+    const res = await h.send({ type: 'atc-state-query' });
+    assert.equal(res.projects.length, 1);
+    assert.equal(res.projects[0].projectId, 'bbbbbbbbbbbbbbbb');
+});
+
+test('non-v1 or future-dated projections are rejected as unreachable', async () => {
+    for (const bad of [
+        { ...PROJECT_STATE, version: 2 },
+        { ...PROJECT_STATE, generated_at_ms: Date.now() + 3600_000 },
+        { ...PROJECT_STATE, project: { id: '' } },
+        { version: 1 },
+    ]) {
+        const h = makeHarness(stateFetch(200, bad));
+        await pair(h);
+        const res = await h.send({ type: 'atc-state-query' });
+        assert.equal(
+            res.projects.length,
+            0,
+            `malformed projection must not be cached: ${JSON.stringify(bad).slice(0, 60)}`
+        );
+    }
 });

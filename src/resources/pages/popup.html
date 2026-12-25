@@ -14,11 +14,35 @@
   h1 { font-size: 14px; margin: 0 0 2px; }
   .version { color: #6e7781; font-size: 11px; margin: 0 0 10px; }
   .row { display: flex; justify-content: space-between; gap: 8px; padding: 3px 0; }
+  .row[hidden] { display: none; }
   .row .k { color: #57606a; }
   .state-ok { color: #1a7f37; font-weight: 600; }
   .state-warn { color: #9a6700; font-weight: 600; }
   .state-off { color: #6e7781; }
   .modules { margin-top: 10px; padding-top: 8px; border-top: 1px solid #d0d7de; color: #57606a; }
+  .runstate { margin-top: 10px; padding-top: 8px; border-top: 1px solid #d0d7de; }
+  .runstate .sec-title { font-size: 11px; color: #57606a; margin: 0 0 4px; }
+  select {
+    font: inherit;
+    max-width: 100%;
+    padding: 2px 4px;
+    border: 1px solid #d0d7de;
+    border-radius: 6px;
+    background: #fff;
+  }
+  .prob {
+    padding: 5px 0;
+    border-top: 1px solid #eee;
+    font-size: 12px;
+  }
+  .prob .pid { font-weight: 600; font-family: ui-monospace, monospace; }
+  .prob .sum { color: #444c56; }
+  .prob .meta { color: #8c959f; font-size: 11px; }
+  .prob.live .pid { color: #1a7f37; }
+  .prob.stale { opacity: .75; }
+  .runstate .meta { color: #8c959f; font-size: 11px; }
+  .jobs { margin: 2px 0 0 12px; padding: 0; list-style: none; color: #57606a; font-size: 11px; }
+  .jobs li { padding: 1px 0; }
   button {
     margin-top: 10px;
     width: 100%;
@@ -39,6 +63,12 @@
 <div class="row"><span class="k">submit 連携</span><span id="pair-state">…</span></div>
 <div class="row"><span class="k">ページ補助</span><span id="module-state">…</span></div>
 <div class="modules" id="module-note"></div>
+<div class="runstate">
+  <p class="sec-title">atc 実行状態（読み取り専用）</p>
+  <div class="row"><span class="k">接続</span><span id="runstate-conn">…</span></div>
+  <div class="row" id="project-row" hidden><span class="k">project</span><select id="project-select"></select></div>
+  <div id="runstate-body"></div>
+</div>
 <button id="open-options" type="button">設定を開く</button>
 <script src="../catalog.js"></script>
 <script src="../settings.js"></script>

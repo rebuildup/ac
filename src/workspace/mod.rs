@@ -32,8 +32,7 @@ pub use scope::{Scope, ScopeKind, find_root, require_root, scope_here};
 /// tracked. Written by [`init_project`] and re-applied by runtime
 /// code when missing so roots created before an entry was added
 /// still keep new runtime files untracked (#768).
-pub(crate) const ATC_GITIGNORE: &str =
-    "credentials/\nbridge.json\nactivities/\nresults/\ncache/\nworkspace.lock\nsubmit/\n";
+pub(crate) const ATC_GITIGNORE: &str = "credentials/\nbridge.json\nbridge.start.lock\nactivities/\nresults/\ncache/\nworkspace.lock\nsubmit/\n";
 
 /// Contest-package `.gitignore` content: only Cargo build output.
 pub(crate) const CONTEST_GITIGNORE: &str = "/target\n";

@@ -66,6 +66,15 @@ globalThis.atcCatalog = [
         urlPrefixes: ['/contests/'],
     },
     {
+        id: 'run-status',
+        title: 'atc 実行状態表示',
+        description:
+            '問題ページ・問題一覧に、atc のサンプル実行と atc 記録の公式判定をコンパクトに表示します（ブリッジ接続時のみ）',
+        group: 'contest',
+        defaultEnabled: true,
+        urlPrefixes: ['/contests/'],
+    },
+    {
         id: 'difficulty-display',
         title: 'AtCoder Problems 難易度表示',
         description:
