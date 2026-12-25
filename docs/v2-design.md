@@ -461,10 +461,12 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
   stderr・ログ・TUI・リポジトリのいずれにも出さない。
   bridge は loopback bind・body size 上限・Host 検査・CORS origin
   制限を行う。
-- **拡張機能側の視覚的ステータス**: 拡張は badge / popup /
-  AtCoder ページ上の最小ステータス表示で「待機・接続済み・完了・
-  エラー」を常時確認できるようにする。atc 側の CLI/TUI 出力だけに
-  状態を依存させない。
+- **拡張機能側の視覚的ステータス**: 常時の状態面は toolbar
+  badge と action popup(セッション連携・submit pairing・
+  module 有効数・設定への導線)に置く。AtCoder ページ上には
+  bridge 動作中(Turnstile mint)だけ一時的な toast を出し、
+  「待機」「未連携」をページへ常設しない。atc 側の CLI/TUI
+  出力だけに状態を依存させない。
 - **MV3 Service Worker スリープ対策**: `http://127.0.0.1:<port>` への
   `fetch` は `host_permissions` が効く **Service Worker
   (`background.js`)** が担う(content script からのクロスオリジン
@@ -491,7 +493,7 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
   `settings.js`(`chrome.storage.local` の `atc.settings` への
   読み書きと既定値 merge)、`modules.js`(content script 内の
   registry/lifecycle)、`modules/<id>.js`(機能本体)、
-  `options.html`/`options.js`(拡張の options ページ)。
+  `pages/options.html`/`pages/options.js`(拡張の options ページ)、`pages/popup.html`/`pages/popup.js`(action popup の状態表示)。
 - 各モジュールは catalog entry(id/title/description/
   defaultEnabled/requiresPermission/urlPrefixes/排他 modes)
   と behavior 登録の組で定義し、URL scope・初期化/解除・設定を

@@ -810,6 +810,27 @@ async function openTaskTabs(message, sender, sendResponse) {
     sendResponse({ ok: true, opened, requested: valid.length });
 }
 
+// --- action popup state -------------------------------------------------
+// The popup asks for a read-only snapshot: whether an AtCoder session
+// cookie is visible to the browser (same check the badge uses) and
+// whether any service pairing is stored. No tokens or ports leave the
+// worker — only booleans.
+
+async function popupState() {
+    let cookieState = 'unknown';
+    try {
+        const cookies = await chrome.cookies.getAll({
+            domain: COOKIE_DOMAIN_SUFFIX,
+            name: COOKIE_NAME,
+        });
+        cookieState = cookies.length > 0 ? 'synced' : 'anonymous';
+    } catch {
+        cookieState = 'unknown';
+    }
+    const pairings = await readServicePairings();
+    return { cookieState, servicePaired: pairings.length > 0 };
+}
+
 // --- messages ------------------------------------------------------------
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
@@ -848,6 +869,12 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         );
         sendResponse({ ok: true });
         return false;
+    }
+    if (message.type === 'atc-popup-state') {
+        popupState()
+            .then(sendResponse)
+            .catch(() => sendResponse({ cookieState: 'unknown', servicePaired: false }));
+        return true;
     }
     if (message.type === 'atc-open-tabs') {
         openTaskTabs(message, _sender, sendResponse);

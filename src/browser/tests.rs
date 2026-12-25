@@ -98,8 +98,10 @@ fn manifest_references(manifest: &serde_json::Value) -> Vec<String> {
     refs
 }
 
-/// `src="…"` / `href="…"` references inside exported HTML pages.
-fn html_references(html: &str) -> Vec<String> {
+/// `src="…"` / `href="…"` references inside an exported HTML page,
+/// resolved against the page's own export path so `../shared.js` and
+/// `local.js` both compare correctly with the flat export names.
+fn html_references(page: &str, html: &str) -> Vec<String> {
     let document = scraper::Html::parse_document(html);
     let selector = scraper::Selector::parse("script[src], link[href]").expect("selector parses");
     document
@@ -108,9 +110,27 @@ fn html_references(html: &str) -> Vec<String> {
             node.value()
                 .attr("src")
                 .or_else(|| node.value().attr("href"))
-                .map(str::to_owned)
+                .map(|reference| resolve_page_ref(page, reference))
         })
         .collect()
+}
+
+fn resolve_page_ref(page: &str, reference: &str) -> String {
+    if let Some(rooted) = reference.strip_prefix('/') {
+        return rooted.trim_start_matches('/').to_owned();
+    }
+    let mut parts: Vec<&str> = page.split('/').collect();
+    parts.pop();
+    for segment in reference.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
 }
 
 #[test]
@@ -157,7 +177,7 @@ fn extension_manifest_references_exist() {
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("html"))
         {
-            for reference in html_references(contents) {
+            for reference in html_references(name, contents) {
                 reachable.insert(reference);
             }
         }
