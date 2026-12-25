@@ -490,6 +490,326 @@ async function handleChallenge(pairing, job) {
     }
 }
 
+// --- restricted read-only fetch proxy -----------------------------------
+//
+// Page-assist modules may need public data that the page's CSP
+// connect-src would block (e.g. kenkoooo.com). This handler is not a
+// generic proxy: it accepts GET requests to an explicit route table
+// only, never forwards cookies or credentials, refuses redirects,
+// bounds the response size, and only answers senders that are our
+// content script running in the top frame of an atcoder.jp page.
+
+const FETCH_PROXY_TIMEOUT_MS = 15000;
+const FETCH_PROXY_MAX_BYTES = 32 * 1024 * 1024;
+
+// Each route pins host + exact path shape + the only query keys the
+// modules legitimately send. Anything else is rejected before fetch.
+const FETCH_PROXY_ROUTES = [
+    {
+        host: 'kenkoooo.com',
+        routes: [
+            {
+                path: /^\/atcoder\/resources\/(?:contests|problems|problem-models)\.json$/,
+                params: [],
+            },
+            {
+                path: /^\/atcoder\/atcoder-api\/v3\/user\/submission_count$/,
+                params: ['user', 'from_second', 'to_second'],
+            },
+            {
+                path: /^\/atcoder\/atcoder-api\/v3\/user\/submissions$/,
+                params: ['user', 'from_second'],
+            },
+        ],
+    },
+    {
+        host: 'data.ac-predictor.com',
+        routes: [
+            { path: /^\/contest-details\.json$/, params: [] },
+            { path: /^\/aperfs\/[A-Za-z0-9_-]+\.json$/, params: [] },
+        ],
+    },
+];
+
+function atcoderTopFrameSender(sender) {
+    return (
+        sender &&
+        sender.tab &&
+        typeof sender.tab.id === 'number' &&
+        sender.frameId === 0 &&
+        typeof sender.url === 'string' &&
+        sender.url.startsWith('https://atcoder.jp/')
+    );
+}
+
+async function readBodyCapped(response) {
+    if (!response.body) {
+        const text = await response.text();
+        if (text.length > FETCH_PROXY_MAX_BYTES) {
+            throw new Error('response too large');
+        }
+        return text;
+    }
+    const reader = response.body.getReader();
+    const chunks = [];
+    let total = 0;
+    for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > FETCH_PROXY_MAX_BYTES) {
+            await reader.cancel();
+            throw new Error('response too large');
+        }
+        chunks.push(value);
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+        merged.set(chunk, offset);
+        offset += chunk.byteLength;
+    }
+    return new TextDecoder().decode(merged);
+}
+
+function fetchProxy(message, sender, sendResponse) {
+    if (!atcoderTopFrameSender(sender)) {
+        sendResponse({ ok: false, error: 'sender not allowed' });
+        return false;
+    }
+    let url;
+    try {
+        url = new URL(typeof message.url === 'string' ? message.url : '');
+    } catch {
+        sendResponse({ ok: false, error: 'invalid url' });
+        return false;
+    }
+    if (url.protocol !== 'https:' || url.username || url.password) {
+        sendResponse({ ok: false, error: 'url not allowed' });
+        return false;
+    }
+    const host = FETCH_PROXY_ROUTES.find((r) => r.host === url.hostname);
+    const route =
+        host &&
+        host.routes.find(
+            (r) =>
+                r.path.test(url.pathname) &&
+                [...url.searchParams.keys()].every((k) => r.params.includes(k))
+        );
+    if (!route) {
+        sendResponse({ ok: false, error: 'url not allowed' });
+        return false;
+    }
+    const headers = {};
+    if (message.headers && typeof message.headers === 'object') {
+        for (const key of ['if-none-match', 'accept']) {
+            const value = message.headers[key];
+            if (typeof value === 'string') headers[key] = value;
+        }
+    }
+    fetch(url.href, {
+        method: 'GET',
+        headers,
+        credentials: 'omit',
+        redirect: 'error',
+        signal: AbortSignal.timeout(FETCH_PROXY_TIMEOUT_MS),
+    })
+        .then(async (res) => {
+            const isRevalidate = res.status === 304;
+            sendResponse({
+                // ok = transport succeeded; callers interpret status
+                // (304 revalidation is a success, not an HTTP error).
+                ok: true,
+                status: res.status,
+                etag: res.headers.get('etag') || '',
+                body:
+                    res.ok || isRevalidate
+                        ? await readBodyCapped(res)
+                        : '',
+            });
+        })
+        .catch((error) => sendResponse({ ok: false, error: String(error) }));
+    return true;
+}
+
+// --- MAIN-world page modules ---------------------------------------------
+//
+// Catalog entries with `world: 'main'` need page globals (Vue
+// instances, CreateJS, page jQuery) that isolated content scripts
+// cannot see. modules.js reports the desired state; this worker
+// injects main/<id>.js into the MAIN world and pushes config through
+// atcMainConfigure. Module files are idempotent: they register
+// window.__atcMainModules[id] once per document and react to
+// onConfig({enabled, mode}) for later changes.
+
+// Serialized into the page by chrome.scripting.executeScript — must
+// stay self-contained (no closure references). Returns false when the
+// live document URL falls outside the module's urlPrefixes so the
+// caller can skip the module-file injection.
+function atcMainConfigure(id, config, urlPrefixes) {
+    const path = window.location ? window.location.pathname || '' : '';
+    const allowed =
+        !Array.isArray(urlPrefixes) ||
+        urlPrefixes.length === 0 ||
+        urlPrefixes.some(
+            (prefix) => typeof prefix === 'string' && path.startsWith(prefix)
+        );
+    if (!allowed) {
+        return false;
+    }
+    window.__atcMainConfig = window.__atcMainConfig || {};
+    window.__atcMainConfig[id] = config;
+    const modules = window.__atcMainModules || {};
+    const mod = modules[id];
+    if (mod && typeof mod.onConfig === 'function') {
+        try {
+            mod.onConfig(config);
+        } catch (error) {
+            console.warn('[atc-main:' + id + '] onConfig failed', error);
+        }
+    }
+    return true;
+}
+
+// The only catalog entries allowed to run in the MAIN world, mapped
+// to the exact file injected for each, plus the pathname prefixes
+// each may run under. Kept in sync with catalog.js `world: 'main'`
+// entries by contract test; never derive the file path or scope
+// from the message id.
+const MAIN_MODULE_FILES = {
+    'perf-graph': 'main/perf-graph.js',
+    'standings-analysis': 'main/standings-analysis.js',
+};
+const MAIN_MODULE_SCOPES = {
+    'perf-graph': ['/users/'],
+    'standings-analysis': ['/contests/'],
+};
+const MAIN_MODULE_IDS = new Set(Object.keys(MAIN_MODULE_FILES));
+
+async function syncMainModule(sender, message) {
+    const id = typeof message.id === 'string' ? message.id : '';
+    const documentId =
+        typeof sender.documentId === 'string' ? sender.documentId : '';
+    if (
+        !atcoderTopFrameSender(sender) ||
+        !MAIN_MODULE_IDS.has(id) ||
+        !documentId
+    ) {
+        return;
+    }
+    // The module's catalog urlPrefixes must cover the sender document;
+    // the same check runs again inside the target document below.
+    const prefixes = MAIN_MODULE_SCOPES[id] || [];
+    let senderPath = '';
+    try {
+        senderPath = new URL(sender.url).pathname;
+    } catch {
+        return;
+    }
+    if (
+        prefixes.length > 0 &&
+        !prefixes.some((prefix) => senderPath.startsWith(prefix))
+    ) {
+        return;
+    }
+    const config = {
+        enabled: message.enabled === true,
+        mode: typeof message.mode === 'string' ? message.mode : undefined,
+    };
+    // Pin the target to the exact document that sent the message: a
+    // same-tab or same-origin navigation invalidates the documentId
+    // and the injection fails instead of landing in the new document.
+    // InjectionTarget requires tabId; documentIds is an additional
+    // constraint, not a substitute.
+    const target = {
+        tabId: sender.tab.id,
+        documentIds: [documentId],
+    };
+    let scopeOk = false;
+    try {
+        const results = await chrome.scripting.executeScript({
+            target,
+            world: 'MAIN',
+            func: atcMainConfigure,
+            args: [id, config, prefixes],
+        });
+        scopeOk = !!(results && results[0] && results[0].result === true);
+    } catch {
+        // Document navigated away or cannot be scripted; the next
+        // reconcile on the new document retries.
+        return;
+    }
+    if (!config.enabled || !scopeOk) {
+        return;
+    }
+    try {
+        await chrome.scripting.executeScript({
+            target,
+            world: 'MAIN',
+            files: [MAIN_MODULE_FILES[id]],
+        });
+    } catch (error) {
+        console.warn(`[atc] main module inject failed: ${id}`, error);
+    }
+}
+
+// --- atc-open-tabs -------------------------------------------------------
+// The all-open module asks the worker to open the official task list.
+// window.open() bursts are popup-blocked once the user gesture is
+// spent on a fetch, so tabs are created here instead. Every URL must
+// match the strict task-page shape for the sender's own contest;
+// anything else is dropped.
+
+const OPEN_TABS_MAX = 20;
+const TASK_URL_RE =
+    /^https:\/\/atcoder\.jp\/contests\/([A-Za-z0-9_-]+)\/tasks\/[A-Za-z0-9_-]+\/?$/;
+
+// Tabs may only be opened for the contest the sender is actually on:
+// derive the contest id from the sender document's own URL and drop
+// every candidate that names a different contest.
+function senderContestId(sender) {
+    try {
+        const m = /^\/contests\/([^/]+)/.exec(new URL(sender.url).pathname);
+        return m ? m[1] : null;
+    } catch {
+        return null;
+    }
+}
+
+async function openTaskTabs(message, sender, sendResponse) {
+    if (!atcoderTopFrameSender(sender)) {
+        sendResponse({ ok: false, error: 'sender not allowed', opened: 0 });
+        return;
+    }
+    const contestId = senderContestId(sender);
+    if (!contestId) {
+        sendResponse({ ok: false, error: 'no contest context', opened: 0 });
+        return;
+    }
+    const urls = Array.isArray(message.urls) ? message.urls : [];
+    const valid = [];
+    const seen = new Set();
+    for (const url of urls) {
+        if (typeof url !== 'string') continue;
+        const m = TASK_URL_RE.exec(url);
+        if (!m || m[1] !== contestId) continue;
+        if (seen.has(url)) continue;
+        seen.add(url);
+        valid.push(url);
+        if (valid.length >= OPEN_TABS_MAX) break;
+    }
+    let opened = 0;
+    for (const url of valid) {
+        try {
+            await chrome.tabs.create({ url, active: false });
+            opened += 1;
+        } catch (error) {
+            console.warn('[atc] open-task tab failed', url, error);
+        }
+    }
+    sendResponse({ ok: true, opened, requested: valid.length });
+}
+
 // --- messages ------------------------------------------------------------
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
@@ -518,6 +838,20 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         attemptDelivery();
         sendResponse({ ok: true });
         return false;
+    }
+    if (message.type === 'atc-fetch') {
+        return fetchProxy(message, _sender, sendResponse);
+    }
+    if (message.type === 'atc-main-module') {
+        syncMainModule(_sender, message).catch((error) =>
+            console.warn('[atc] main module sync failed', error)
+        );
+        sendResponse({ ok: true });
+        return false;
+    }
+    if (message.type === 'atc-open-tabs') {
+        openTaskTabs(message, _sender, sendResponse);
+        return true;
     }
     if (message.type === 'atc-service-pairing') {
         const port = Number(message.port);

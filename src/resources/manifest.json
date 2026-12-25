@@ -1,21 +1,52 @@
 {
   "manifest_version": 3,
-  "name": "atc bridge",
-  "version": "0.1.0",
-  "description": "AtCoder session bridge for the atc CLI",
+  "name": "atc",
+  "version": "3.1.0",
+  "description": "AtCoder companion for the atc CLI: session bridge and page-assist modules",
   "permissions": ["alarms", "cookies", "scripting", "storage"],
   "host_permissions": [
     "https://atcoder.jp/*",
+    "https://kenkoooo.com/*",
+    "https://data.ac-predictor.com/*",
     "http://127.0.0.1/*"
   ],
   "background": {
     "service_worker": "background.js"
   },
   "action": {},
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
+  },
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "vendor/katex/katex.min.css",
+        "vendor/katex/fonts/*.woff2"
+      ],
+      "matches": ["https://atcoder.jp/*"]
+    }
+  ],
   "content_scripts": [
     {
       "matches": ["https://atcoder.jp/*"],
-      "js": ["content.js"],
+      "js": [
+        "catalog.js",
+        "settings.js",
+        "modules.js",
+        "vendor/katex/katex.min.js",
+        "vendor/katex/auto-render.min.js",
+        "modules/dropdown-tasks.js",
+        "modules/all-open.js",
+        "modules/language-buttons.js",
+        "modules/user-colorizer.js",
+        "modules/performance-colorizer.js",
+        "modules/difficulty-display.js",
+        "modules/all-editorials.js",
+        "modules/ac-predictor.js",
+        "modules/result-notifier.js",
+        "content.js"
+      ],
       "run_at": "document_start",
       "all_frames": false
     }

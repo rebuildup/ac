@@ -23,7 +23,7 @@ cd atcoder
 
 | 利用する版 | 作業ディレクトリで実行 |
 | --- | --- |
-| v3.0.0 | `mise use github:rebuildup/atc@3.0.0` |
+| v3.1.0 | `mise use github:rebuildup/atc@3.1.0` |
 
 `mise` を有効にしたシェルで `atc --version` を実行し、選んだ版を確認します。別のコマンドが起動する場合は `mise exec -- atc --version` で確認できます。
 
@@ -32,7 +32,7 @@ cd atcoder
 パッケージ名は [`atcoder-cli`](https://crates.io/crates/atcoder-cli)、実行ファイル名は `atc` です。crates.io の同名パッケージ `atc` は別のプロジェクトです。以下でバージョンを指定できます。
 
 ```sh
-cargo install atcoder-cli --version 3.0.0 --locked
+cargo install atcoder-cli --version 3.1.0 --locked
 ```
 
 ### リリースアーカイブで導入する場合
@@ -41,19 +41,19 @@ cargo install atcoder-cli --version 3.0.0 --locked
 
 | 環境 | アーカイブ |
 | --- | --- |
-| macOS（Apple Silicon） | `atc-v3.0.0-aarch64-apple-darwin.tar.gz` |
-| macOS（Intel） | `atc-v3.0.0-x86_64-apple-darwin.tar.gz` |
-| Linux（x86_64） | `atc-v3.0.0-x86_64-unknown-linux-gnu.tar.gz` |
-| Windows（x86_64） | `atc-v3.0.0-x86_64-pc-windows-msvc.zip` |
+| macOS（Apple Silicon） | `atc-v3.1.0-aarch64-apple-darwin.tar.gz` |
+| macOS（Intel） | `atc-v3.1.0-x86_64-apple-darwin.tar.gz` |
+| Linux（x86_64） | `atc-v3.1.0-x86_64-unknown-linux-gnu.tar.gz` |
+| Windows（x86_64） | `atc-v3.1.0-x86_64-pc-windows-msvc.zip` |
 
 アーカイブと同じページにある `SHA256SUMS.txt` でチェックサムを確認します。**ダウンロードまたはチェックサム確認に失敗した場合は、展開も配置も行わないでください。** 確認できたら展開し、`atc`（Windows は `atc.exe`）を PATH の通った**実在する**ディレクトリに置きます。
 
 ```sh
-# macOS / Linux の例(v3.0.0・Apple Silicon の場合)
-curl -LO https://github.com/rebuildup/atc/releases/download/v3.0.0/atc-v3.0.0-aarch64-apple-darwin.tar.gz
-curl -LO https://github.com/rebuildup/atc/releases/download/v3.0.0/SHA256SUMS.txt
+# macOS / Linux の例(v3.1.0・Apple Silicon の場合)
+curl -LO https://github.com/rebuildup/atc/releases/download/v3.1.0/atc-v3.1.0-aarch64-apple-darwin.tar.gz
+curl -LO https://github.com/rebuildup/atc/releases/download/v3.1.0/SHA256SUMS.txt
 grep aarch64-apple-darwin SHA256SUMS.txt | shasum -a 256 -c   # OK と出ることを確認してから次へ
-tar -xzf atc-v3.0.0-aarch64-apple-darwin.tar.gz
+tar -xzf atc-v3.1.0-aarch64-apple-darwin.tar.gz
 mkdir -p ~/.local/bin                                        # 配置先が存在することを確認
 install -m 755 atc ~/.local/bin/atc                          # PATH の通ったディレクトリに置き換えてください
 ```
@@ -61,18 +61,18 @@ install -m 755 atc ~/.local/bin/atc                          # PATH の通った
 Windows では PowerShell で同じ契約を確認します。
 
 ```powershell
-curl.exe -LO https://github.com/rebuildup/atc/releases/download/v3.0.0/atc-v3.0.0-x86_64-pc-windows-msvc.zip
-curl.exe -LO https://github.com/rebuildup/atc/releases/download/v3.0.0/SHA256SUMS.txt
+curl.exe -LO https://github.com/rebuildup/atc/releases/download/v3.1.0/atc-v3.1.0-x86_64-pc-windows-msvc.zip
+curl.exe -LO https://github.com/rebuildup/atc/releases/download/v3.1.0/SHA256SUMS.txt
 $line = (Get-Content SHA256SUMS.txt | Select-String 'x86_64-pc-windows-msvc' | Select-Object -First 1).Line
 $expected = ($line -split '\s+')[0]
-$actual = (Get-FileHash .\atc-v3.0.0-x86_64-pc-windows-msvc.zip -Algorithm SHA256).Hash.ToLower()
+$actual = (Get-FileHash .\atc-v3.1.0-x86_64-pc-windows-msvc.zip -Algorithm SHA256).Hash.ToLower()
 if ($expected -ne $actual) { throw "checksum mismatch; do not extract" }
 # 一致したら:
-Expand-Archive .\atc-v3.0.0-x86_64-pc-windows-msvc.zip -DestinationPath .
+Expand-Archive .\atc-v3.1.0-x86_64-pc-windows-msvc.zip -DestinationPath .
 # atc.exe を PATH の通った実在するディレクトリへ移動
 ```
 
-`atc --version` で `atc 3.0.0` と表示されれば完了です。
+`atc --version` で `atc 3.1.0` と表示されれば完了です。
 
 ## 過去問を解く
 
@@ -148,9 +148,15 @@ Get-Content -Raw cases/a/sample_1.in | cargo run --quiet --bin a
 
 ## ログインと提出
 
-1. 作業ディレクトリで `atc login` を実行します。
-2. 初回は Chrome の `chrome://extensions` でデベロッパーモードを有効にし、「パッケージ化されていない拡張機能を読み込む」から表示された `.atc/browser-extension/` を選びます。
-3. 拡張機能を読み込んだブラウザで、端末に表示されたペアリング URL を開き、AtCoder へのログインを完了します。端末で接続結果を確認してください。
+1. 作業ディレクトリで `atc extension` を実行し、ブラウザ拡張を `.atc/browser-extension/` に書き出します。
+2. 初回は Chrome の `chrome://extensions` でデベロッパーモードを有効にし、「パッケージ化されていない拡張機能を読み込む」から表示されたディレクトリを選びます。atc を更新したら `atc extension` を再実行し、同じ拡張機能の「再読み込み」を押します。
+3. `atc login` を実行し、端末に表示されたペアリング URL を開いて AtCoder へのログインを完了します。端末で接続結果を確認してください。
+
+拡張機能には AtCoder ページを直接補助するモジュールが含まれ、chrome://extensions の「詳細」→「拡張機能のオプション」から機能ごとに ON/OFF を切り替えられます。モジュールはログインや bridge の起動なしで動作するため、ページ補助だけを使う場合は拡張機能の読み込みだけで初期設定は完了します。atc を更新したら `atc extension` を再実行して同梱ファイルを更新し、拡張機能を再読み込みしてください。
+
+これまで Tampermonkey で同等のユーザースクリプトを使っていた場合は、拡張機能側のモジュールと二重に動作しないよう、対象のスクリプトを Tampermonkey 上で無効化してください（これはユーザー操作です。cargo-compete 連携は本バージョンの対象外です）。
+
+拡張機能に同梱される第三者コードのライセンス表示は `THIRD_PARTY_LICENSES.txt`（エクスポート先の `.atc/browser-extension/` 内）と `docs/third-party-licenses.md` を参照してください。
 
 **次のコマンドは AtCoder に実際に提出します。** 問題と保存済みの解答を確認し、提出するときだけ実行してください。提出後は判定結果を待ちます。
 

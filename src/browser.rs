@@ -1,20 +1,18 @@
 //! Browser handoff: pairing URL, default-browser launch, and
 //! exporting the bundled MV3 extension into `.atc/browser-extension/`.
 
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::error::{AppError, Result, io};
-use crate::state::WorkspaceRoot;
+use crate::error::{AppError, Result};
 
-/// Extension files embedded in the binary.
-const EXTENSION_FILES: &[(&str, &str)] = &[
-    ("manifest.json", include_str!("resources/manifest.json")),
-    ("background.js", include_str!("resources/background.js")),
-    ("content.js", include_str!("resources/content.js")),
-];
+mod extension;
+#[cfg(test)]
+mod tests;
+
+pub use extension::export_extension;
+pub(crate) use extension::extension_files;
 
 /// Login pairing fragment value: `atc-login=<port>.<token>.<expiresAtMs>`.
 /// `ttl_secs == 0` yields `expiresAtMs = 0` (no expiry) — the bridge
@@ -106,56 +104,4 @@ fn windows_open_argv(url: &str) -> (&'static str, Vec<String>) {
         "rundll32",
         vec!["url.dll,FileProtocolHandler".to_owned(), url.to_owned()],
     )
-}
-
-/// Writes the bundled MV3 extension into `.atc/browser-extension/`,
-/// returning the directory. Existing files are overwritten.
-///
-/// # Errors
-///
-/// I/O failures.
-pub fn export_extension(project: &WorkspaceRoot) -> Result<PathBuf> {
-    let dir = project.atc_dir().join("browser-extension");
-    project.check_state_path(&dir)?;
-    fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
-    for (name, contents) in EXTENSION_FILES {
-        let path = dir.join(name);
-        project.check_state_path(&path)?;
-        fs::write(&path, contents).map_err(|e| io(&path, e))?;
-    }
-    Ok(dir)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pairing_fragment_roundtrip_shape() {
-        let frag = pairing_fragment(41000, "tok.en", 3600);
-        assert!(frag.starts_with("atc-login=41000.tok.en."));
-        assert!(frag.len() > "atc-login=41000.tok.en.".len());
-        // ttl 0 → no expiry marker.
-        assert!(pairing_fragment(1, "t", 0).ends_with(".0"));
-    }
-
-    #[test]
-    fn login_url_carries_both_fragments() {
-        let url = login_url(41000, "tok", 0);
-        assert!(url.starts_with("https://atcoder.jp/login#atc-login=41000.tok.0"));
-        assert!(url.contains("&atc-service=41000.tok"));
-    }
-
-    #[test]
-    fn windows_open_argv_preserves_fragment_and_ampersand() {
-        let url = format!(
-            "https://atcoder.jp/login#{}&atc-service=1.t",
-            pairing_fragment(1, "t", 0)
-        );
-        let (program, args) = windows_open_argv(&url);
-        assert_eq!(program, "rundll32");
-        assert_eq!(args, vec!["url.dll,FileProtocolHandler".to_owned(), url]);
-        // The URL must arrive as ONE argument: no shell re-splitting.
-        assert_eq!(args.len(), 2);
-    }
 }

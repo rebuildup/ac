@@ -40,6 +40,7 @@ fn main() {
         Command::Init { dir } => commands::init::run(dir, json),
         Command::Doctor => commands::doctor::run(json),
         Command::Login => commands::login::run(json),
+        Command::Extension => commands::extension::run(json),
         Command::Logout => commands::logout::run(json),
         Command::Join { target } => commands::join::run(&target, json),
         Command::Get { problem } => commands::get::run(problem.as_deref(), json),
