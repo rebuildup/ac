@@ -127,6 +127,9 @@ pub(crate) fn run_tests(
         Ok(targets) if targets.len() == 1 => Some(targets[0].key()),
         _ => None,
     };
+    // Best-effort: make `.atc/` run state reachable to the paired
+    // extension while this command runs; never fatal.
+    crate::bridge::ensure_state(root);
     let writer = crate::activity::ActivityWriter::begin(root, "test", problem_key.as_deref());
     let result = run_tests_inner(root, scope, problem, case, timeout, &|text| {
         writer.phase(text);

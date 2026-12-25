@@ -55,6 +55,9 @@ pub(crate) struct SubmitReport {
 pub fn run(problem: Option<&str>, language: Option<&str>, json: bool) -> Result<()> {
     let ui = Ui::detect(json);
     let root = require_root()?;
+    // Make `.atc/` run state reachable to the paired extension for
+    // the duration of this command; best-effort, never fatal.
+    crate::bridge::ensure_state(&root);
     let scope = scope_here(&root)?;
     let started = Instant::now();
     let spinner = ui.spinner("fetching submit form");
@@ -276,6 +279,12 @@ fn submit_solution_inner(
 }
 
 /// Runs the bridge + extension Turnstile exchange for `sitekey`.
+///
+/// The bridge slot comes from [`crate::bridge::ensure`]: an
+/// in-process bridge uses the shared-memory job maps; a bridge owned
+/// by another `atc` process (e.g. a resident TUI) is driven through
+/// the authenticated `/auth/turnstile/*` relay endpoints, so neither
+/// process steals `bridge.json` or the other's auth path.
 fn acquire_turnstile(
     root: &WorkspaceRoot,
     problem: &ProblemRef,
@@ -283,16 +292,27 @@ fn acquire_turnstile(
     phase: &(dyn Fn(&str) + Sync),
     note: &(dyn Fn(&str) + Sync),
 ) -> Result<String> {
-    let bridge = Bridge::start(root)?;
-    let request_id = bridge.request_turnstile(sitekey)?;
+    let slot = crate::bridge::ensure(root)?;
     let problem_url = problem.url().to_owned();
-    let wake_url = format!(
-        "{problem_url}#{}",
-        crate::browser::turnstile_fragment(bridge.info().port, &bridge.info().service_token)
-    );
-    phase("waiting for Turnstile token (browser)");
     let extension_dir = root.atc_dir().join("browser-extension");
-    await_turnstile(&bridge, &request_id, &wake_url, &extension_dir, note)
+    if let Some(bridge) = slot.owned() {
+        let request_id = bridge.request_turnstile(sitekey)?;
+        let wake_url = format!(
+            "{problem_url}#{}",
+            crate::browser::turnstile_fragment(bridge.info().port, &bridge.info().service_token)
+        );
+        phase("waiting for Turnstile token (browser)");
+        await_turnstile(bridge, &request_id, &wake_url, &extension_dir, note)
+    } else {
+        let info = slot.info().clone();
+        let request_id = info.turnstile_request_remote(sitekey)?;
+        let wake_url = format!(
+            "{problem_url}#{}",
+            crate::browser::turnstile_fragment(info.port, &info.service_token)
+        );
+        phase("waiting for Turnstile token (browser)");
+        await_turnstile_remote(&info, &request_id, &wake_url, &extension_dir, note)
+    }
 }
 
 /// Waits for the extension's Turnstile answer. Gives an already-open
@@ -313,6 +333,47 @@ fn await_turnstile(
     loop {
         if let Some(result) = bridge.take_turnstile(request_id) {
             return result.map_err(AppError::env);
+        }
+        if !woken && started.elapsed() >= WAKE_GRACE {
+            woken = true;
+            note(&format!(
+                "opening the problem page to wake the MV3 extension for Turnstile — the submission itself is posted directly by atc; you can close that tab once authentication completes\n{wake_url}"
+            ));
+            if let Err(err) = crate::browser::open_url(wake_url) {
+                note(&format!(
+                    "could not open a browser automatically ({err}); open the URL above manually"
+                ));
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(AppError::env(format!(
+                "timed out waiting for the browser Turnstile token; the atc extension must be loaded (chrome://extensions → Load unpacked → {}) and an atcoder.jp tab open\nif the extension is installed, open this URL in that browser and retry:\n{wake_url}",
+                extension_dir.display()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Remote variant of [`await_turnstile`]: identical wake/timeout
+/// semantics, but polls the owning process's bridge over the
+/// authenticated `/auth/turnstile/await` long-poll instead of the
+/// in-process job map.
+fn await_turnstile_remote(
+    info: &crate::state::BridgeInfo,
+    request_id: &str,
+    wake_url: &str,
+    extension_dir: &std::path::Path,
+    note: &(dyn Fn(&str) + Sync),
+) -> Result<String> {
+    let started = Instant::now();
+    let deadline = started + TURNSTILE_TIMEOUT;
+    let mut woken = false;
+    loop {
+        match info.turnstile_await_remote(request_id, Duration::from_secs(2))? {
+            Some(Ok(token)) => return Ok(token),
+            Some(Err(error)) => return Err(AppError::env(error)),
+            None => {}
         }
         if !woken && started.elapsed() >= WAKE_GRACE {
             woken = true;

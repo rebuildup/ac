@@ -73,6 +73,7 @@ pub(crate) fn refresh_targets(
     let targets = select_problems(scope, problem)?;
     // Activity key: single target only, same convention as `atc test`.
     let problem_key = (targets.len() == 1).then(|| targets[0].key());
+    crate::bridge::ensure_state(root);
     let writer = crate::activity::ActivityWriter::begin(root, "get", problem_key.as_deref());
     let result = refresh_targets_inner(root, &targets, &|text| {
         writer.phase(text);

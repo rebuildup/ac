@@ -9,12 +9,32 @@
 //! - `POST /auth/turnstile/result` — extension delivers the minted
 //!   token.
 //! - `GET  /health` — liveness probe for `atc doctor`.
+//! - `GET  /state` — read-only projection of `.atc/activities/` +
+//!   `.atc/results/` for the paired extension (design doc §state-sync).
+//! - `POST /auth/turnstile/request` + `GET /auth/turnstile/await` —
+//!   token-authenticated Turnstile job relay so a *second* `atc`
+//!   process can drive the extension through a bridge it does not own.
+//! - `GET  /auth/session?wait_ms=` — long-poll for an imported session
+//!   so `atc login` works through a bridge owned by another process.
 //!
 //! The server binds `127.0.0.1` only and persists coordinates to
 //! `.atc/bridge.json` (mode 0600).
+//!
+//! Lifecycle: [`ensure`] gives every state-producing command
+//! (`test`/`get`/`join`, and `submit`/`login` through the same slot)
+//! a reachable bridge without stealing one owned by another `atc`
+//! process. An in-process bridge is kept alive for the process
+//! lifetime; a foreign live bridge is used read-only-ish through the
+//! authenticated HTTP endpoints above, so CLI↔TUI and CLI↔CLI
+//! parallelism never fights over `bridge.json` or Turnstile jobs.
 
+mod ensure;
 mod guard;
 mod http;
+#[cfg(test)]
+mod tests;
+
+pub(crate) use ensure::{ensure, ensure_state};
 
 use std::collections::HashMap;
 use std::net::TcpListener;
@@ -44,6 +64,8 @@ pub type MintAnswer = std::result::Result<String, String>;
 
 /// Mutable bridge state shared with connection threads.
 pub struct Shared {
+    /// Workspace this bridge serves; `/state` projects its `.atc/`.
+    pub project: WorkspaceRoot,
     /// Pending Turnstile mint requests: id → sitekey.
     pub pending_turnstile: Mutex<HashMap<String, String>>,
     /// Minted tokens (or mint errors) keyed by request id.
@@ -114,6 +136,7 @@ impl Bridge {
         };
         save_bridge(project, &info)?;
         let state = Arc::new(Shared {
+            project: project.clone(),
             pending_turnstile: Mutex::new(HashMap::new()),
             results: Mutex::new(HashMap::new()),
             imported: Mutex::new(None),
@@ -210,7 +233,7 @@ fn wait_for(cell: &Mutex<Option<String>>, timeout: Duration, what: &str) -> Resu
 
 /// `true` when `port` answers the bridge `/health` probe — i.e. a
 /// live `atc` process owns it. Any failure counts as dead.
-fn bridge_alive(port: u16) -> bool {
+pub(super) fn bridge_alive(port: u16) -> bool {
     ureq::get(&format!("http://127.0.0.1:{port}/health"))
         .timeout(Duration::from_secs(2))
         .call()
@@ -244,7 +267,7 @@ fn bind_free() -> Result<TcpListener> {
     ))
 }
 
-fn random_token() -> Result<String> {
+pub(super) fn random_token() -> Result<String> {
     let mut bytes = [0u8; 24];
     getrandom::fill(&mut bytes)
         .map_err(|e| AppError::env(format!("cannot generate random token: {e}")))?;

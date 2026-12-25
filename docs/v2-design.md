@@ -479,6 +479,48 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
   待ち、応答がなければ `#atc-turnstile=` 付き URL を端末に表示して
   待機する。一定時間応答がない場合はハングせず明確なエラーを返す。
 
+### ブラウザ向け状態 projection(#860)
+
+拡張が CLI/TUI の実行状態を表示するための読み取り専用契約。
+`.atc/activities/`・`.atc/results/` が唯一の SSOT であり、
+ブラウザ側に独自の状態を書き込む経路は作らない。
+
+- **提供経路**: 既存の loopback bridge に `GET /state` を追加する
+  (service token 認証、`/health` 以外の全 endpoint と同じ
+  Host/Origin/Bearer 検査)。応答は whitelist 投影
+  (`activity::projection`)で、`project.id`(workspace root の
+  canonical path への FNV-1a/64、不透明・安定)、
+  `generated_at_ms`、`activities[]`(kind/problem/phase/active/
+  live/source/route/notice/error + 各 timestamp)、`results[]`
+  (contest/task/test 集計/submits)のみを含む。自由記述フィールドは
+  workspace root・home directory を `~` に redact する。
+  `CaseResult` の `cmd`/`expected`/`actual`/`stderr`・cookie・
+  credential・token・ローカル絶対パスは投影に含めない。
+- **lifecycle/ownership**: `bridge::ensure` がプロセスごとに
+  1 回だけ bridge slot を解決する。`bridge.json` が指す bridge が
+  生きていれば `Remote` としてその座標を再利用し(他プロセスの
+  bridge を奪わない)、無ければ自プロセスが `Owned` で起動して
+  プロセス終了まで serve する。`test`/`get`/`join`/`submit`/
+  TUI worker のコマンドコアは `ensure_state` を best-effort で
+  呼び、bridge 起動失敗でコマンド自体を失敗させない。
+  `submit`/`login` は `ensure` の slot を使い、`Owned` なら
+  従来の in-process job map、`Remote` なら認証付き HTTP relay
+  (`POST /auth/turnstile/request`・`GET /auth/turnstile/await`・
+  `GET /auth/session`)で Turnstile/session をやり取りする。
+  これにより TUI 常駐中の CLI submit/login や CLI↔CLI 並行でも
+  `bridge.json`・Turnstile job・auth 経路を奪い合わない。
+- **鮮度と帰属**: `live` は `activity_live`(active かつ heartbeat
+  10s 以内)で計算する。bridge が落ちた後は拡張は最後に取得した
+  projection を `generated_at_ms` 付きの最終既知として扱い、live
+  と偽らない。`problem` は衝突しない `contest/task` キーで、
+  ページの contest/task と確実に対応付けられる場合のみ表示し、
+  対応不能時は unknown/選択提示に留める(推測で結合しない)。
+  ローカル sample PASS は公式判定ではなく、公式 verdict は
+  `submits[].submission_id` を持つ記録にのみ対応する。
+- **禁止事項**: 状態表示のための全タブ broadcast・任意パス読み・
+  URL proxy・コマンド実行・自動 test/submit・自動 atc 起動は
+  行わない。拡張側 consumer は #859 の UI 契約に従う。
+
 ### ページ補助モジュール(#37 / release-3.1.0)
 
 同一の単一 MV3 拡張に、bridge とは独立した AtCoder ページ補助

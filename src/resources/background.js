@@ -300,8 +300,216 @@ function startServicePolling() {
     readServicePairings().then((pairings) => {
         for (const pairing of pairings) {
             pollLoop(pairing);
+            stateLoop(pairing);
         }
     });
+}
+
+// --- run-state projection (#860) ----------------------------------------
+//
+// The SW is the ONLY fetcher of `GET /state`: one bounded poll per
+// service pairing, results cached in `chrome.storage.local` so the
+// last-known snapshot survives a service-worker restart. Content
+// scripts and the popup pull snapshots through `atc-state-query`;
+// state never triggers a broadcast to every tab, and a failed fetch
+// keeps the previous snapshot marked unreachable — never live.
+
+const STATE_POLL_MS = 3000;
+const STATE_CACHE_KEY = 'atc.state.cache';
+const STATE_ERROR_BACKOFF_MS = 5000;
+const activeStatePolls = new Set();
+// port -> { projectId, fetchedAt, reachable, state }
+const stateCache = new Map();
+
+async function readStateCache() {
+    try {
+        const stored = await chrome.storage.local.get(STATE_CACHE_KEY);
+        const entries = stored[STATE_CACHE_KEY];
+        if (!entries || typeof entries !== 'object') {
+            return {};
+        }
+        const out = {};
+        for (const [port, entry] of Object.entries(entries)) {
+            if (
+                entry &&
+                typeof entry.projectId === 'string' &&
+                Number.isFinite(entry.fetchedAt) &&
+                typeof entry.reachable === 'boolean' &&
+                entry.state &&
+                typeof entry.state === 'object'
+            ) {
+                out[port] = entry;
+            }
+        }
+        return out;
+    } catch (error) {
+        console.warn('[atc-state] cannot read cache', error);
+        return {};
+    }
+}
+
+async function writeStateCache(port, entry) {
+    try {
+        const all = await readStateCache();
+        all[port] = entry;
+        await chrome.storage.local.set({ [STATE_CACHE_KEY]: all });
+    } catch (error) {
+        console.warn('[atc-state] cannot write cache', error);
+    }
+}
+
+async function loadStateCache() {
+    const entries = await readStateCache();
+    for (const [port, entry] of Object.entries(entries)) {
+        stateCache.set(Number(port), entry);
+    }
+}
+
+function snapshotFor(reachable, state, projectId) {
+    return {
+        projectId,
+        fetchedAt: Date.now(),
+        reachable,
+        state: state || null,
+    };
+}
+
+// Persist at most every STATE_PERSIST_MS, or immediately when
+// reachability flips — storage.local must survive SW restarts but
+// does not need a write per poll.
+const STATE_PERSIST_MS = 30 * 1000;
+
+async function persistState(port, entry, force, lastPersistAt) {
+    if (!force && Date.now() - lastPersistAt < STATE_PERSIST_MS) {
+        return lastPersistAt;
+    }
+    await writeStateCache(port, entry);
+    return Date.now();
+}
+
+async function stateLoop(pairing) {
+    if (activeStatePolls.has(pairing.port)) {
+        return;
+    }
+    activeStatePolls.add(pairing.port);
+    let lastPersistAt = 0;
+    try {
+        for (;;) {
+            const current = await readServicePairings();
+            if (
+                !current.some(
+                    (p) => p.port === pairing.port && p.token === pairing.token
+                )
+            ) {
+                return;
+            }
+            const previous = stateCache.get(pairing.port);
+            let wait = STATE_POLL_MS;
+            try {
+                const response = await fetch(
+                    `http://127.0.0.1:${pairing.port}/state`,
+                    {
+                        headers: {
+                            Authorization: `Bearer ${pairing.token}`,
+                        },
+                    }
+                );
+                if (response.status === 200) {
+                    const state = await response.json().catch(() => null);
+                    const projectId =
+                        state && state.project ? state.project.id : null;
+                    if (typeof projectId === 'string') {
+                        const entry = snapshotFor(true, state, projectId);
+                        stateCache.set(pairing.port, entry);
+                        lastPersistAt = await persistState(
+                            pairing.port,
+                            entry,
+                            !previous || !previous.reachable,
+                            lastPersistAt
+                        );
+                    } else if (previous) {
+                        // Malformed projection: keep last-known, mark
+                        // unreachable rather than trusting garbage.
+                        const entry = {
+                            ...previous,
+                            reachable: false,
+                            fetchedAt: Date.now(),
+                        };
+                        stateCache.set(pairing.port, entry);
+                        lastPersistAt = await persistState(
+                            pairing.port,
+                            entry,
+                            previous.reachable,
+                            lastPersistAt
+                        );
+                    }
+                } else if (response.status === 401) {
+                    // Bridge rotated its service token; same handling
+                    // as the Turnstile poll — drop the stale pairing.
+                    await removeServicePairing(pairing.port);
+                    return;
+                } else {
+                    wait = STATE_ERROR_BACKOFF_MS;
+                    if (previous && previous.reachable) {
+                        const entry = {
+                            ...previous,
+                            reachable: false,
+                            fetchedAt: Date.now(),
+                        };
+                        stateCache.set(pairing.port, entry);
+                        lastPersistAt = await persistState(
+                            pairing.port,
+                            entry,
+                            true,
+                            lastPersistAt
+                        );
+                    }
+                }
+            } catch {
+                // Bridge down between commands: keep last-known and
+                // retry — the snapshot stays marked unreachable.
+                wait = STATE_ERROR_BACKOFF_MS;
+                if (previous && previous.reachable) {
+                    const entry = {
+                        ...previous,
+                        reachable: false,
+                        fetchedAt: Date.now(),
+                    };
+                    stateCache.set(pairing.port, entry);
+                    lastPersistAt = await persistState(
+                        pairing.port,
+                        entry,
+                        true,
+                        lastPersistAt
+                    );
+                }
+            }
+            await sleep(wait);
+        }
+    } finally {
+        activeStatePolls.delete(pairing.port);
+    }
+}
+
+// `atc-state-query` → latest snapshots, deduplicated by projectId
+// (several pairings can front the same project; freshest wins).
+// Never includes tokens, ports, or paths — only what /state itself
+// already exposes plus reachability metadata.
+function stateQuery(sendResponse) {
+    const byProject = new Map();
+    for (const entry of stateCache.values()) {
+        if (!entry.projectId) continue;
+        const prev = byProject.get(entry.projectId);
+        if (!prev || entry.fetchedAt > prev.fetchedAt) {
+            byProject.set(entry.projectId, {
+                projectId: entry.projectId,
+                fetchedAt: entry.fetchedAt,
+                reachable: entry.reachable,
+                state: entry.state,
+            });
+        }
+    }
+    sendResponse({ ok: true, projects: [...byProject.values()] });
 }
 
 async function atcoderTabId() {
@@ -891,9 +1099,16 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         ) {
             // Always (re)start polling: the message itself just woke the
             // service worker, so an existing loop may have died with it.
-            storeServicePairing(port, token.toLowerCase()).then(startServicePolling);
+            storeServicePairing(port, token.toLowerCase()).then(() => {
+                startServicePolling();
+                stateLoop({ port, token: token.toLowerCase() });
+            });
         }
         sendResponse({ ok: true });
+        return false;
+    }
+    if (message.type === 'atc-state-query') {
+        stateQuery(sendResponse);
         return false;
     }
     return false;
@@ -913,4 +1128,4 @@ if (chrome.alarms) {
 }
 chrome.runtime.onStartup?.addListener?.(startServicePolling);
 chrome.runtime.onInstalled?.addListener?.(startServicePolling);
-startServicePolling();
+loadStateCache().then(startServicePolling);
