@@ -33,22 +33,17 @@
 
 globalThis.atcCatalog = [
     {
-        id: 'dropdown-tasks',
-        title: '問題タブのドロップダウン',
+        id: 'problem-nav',
+        title: '問題ナビゲーション',
         description:
-            'コンテストページの問題タブにホバーすると全問題一覧を表示します',
+            '問題タブにホバーすると全問題一覧を表示します。list-open モードでは一覧の末尾から明示操作で最大20件を一括オープンできます（旧 dropdown-tasks + all-open 統合）',
         group: 'contest',
         defaultEnabled: true,
         urlPrefixes: ['/contests/'],
-    },
-    {
-        id: 'all-open',
-        title: '全ての問題を一括オープン',
-        description:
-            '「全ての問題」タブから最大20件の問題ページを一括で開きます',
-        group: 'contest',
-        defaultEnabled: true,
-        urlPrefixes: ['/contests/'],
+        modes: [
+            { id: 'list-open', label: '一覧 + 一括オープン' },
+            { id: 'list', label: '一覧のみ' },
+        ],
     },
     {
         id: 'language-buttons',

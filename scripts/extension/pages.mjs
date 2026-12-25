@@ -110,7 +110,7 @@ const COMMON = `(() => {
     lang: document.documentElement.lang || null,
     pill: text('#atc-status-pill') || null,
     navTabs: qa('.nav.nav-tabs, #contest-nav-tabs').length,
-    allOpen: qa('.nav.nav-tabs a').some(a => a.textContent.includes('全ての問題')),
+    openAllItem: qa('.atcoder-dropdown-tasks .dropdown-menu li.atc-pn-openall').length,
     dropdownCaret: !!q('.atcoder-dropdown-tasks .caret'),
     dropdownItems: qa('.atcoder-dropdown-tasks .dropdown-menu li').length,
     difficultyCircles: qa('.topcoder-like-circle, .difficulty-unavailable').length,

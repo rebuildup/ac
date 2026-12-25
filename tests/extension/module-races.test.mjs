@@ -72,14 +72,6 @@ function fakeElement(tag) {
     };
 }
 
-function makeNav() {
-    const nav = fakeElement('ul');
-    nav.className = 'nav nav-tabs';
-    // children[2] is the reference slot the module inserts before.
-    nav.children = [fakeElement('li'), fakeElement('li'), fakeElement('li')];
-    return nav;
-}
-
 function loadModule(file, sandbox) {
     const ctx = vm.createContext(sandbox);
     let registered = null;
@@ -108,80 +100,194 @@ function tasksResponse() {
     };
 }
 
-// --- all-open -------------------------------------------------------
+// --- problem-nav -----------------------------------------------------
+//
+// The merged module fetches the tasks document once at init (dropdown
+// items + the list-open action share it). The stale-generation
+// contract: a fetch started under a destroyed generation must not
+// populate the new generation's menu.
 
-test('all-open: stale in-flight open sends no tabs and touches no DOM', async () => {
-    const nav = makeNav();
-    const sends = [];
-    const held = deferred();
+const TASK_ROWS = [
+    { num: 'A', name: 'Problem A', label: 'abc350_a' },
+    { num: 'B', name: 'Problem B', label: 'abc350_b' },
+    { num: 'C', name: 'Problem C', label: 'abc350_c' },
+];
+
+let CONNECTED_ROOT = null;
+
+function navElement(tag) {
+    const el = fakeElement(tag);
+    Object.defineProperty(el, 'isConnected', {
+        get() {
+            let n = this;
+            while (n.parentNode) n = n.parentNode;
+            return CONNECTED_ROOT !== null && n === CONNECTED_ROOT;
+        },
+    });
+    el.getBoundingClientRect = () => ({ top: 0, height: 40 });
+    el.scrollIntoView = () => {};
+    el._qs = {};
+    el.querySelector = (sel) => el._qs[sel] || null;
+    el.querySelectorAll = () => [];
+    return el;
+}
+
+function makeProblemNavDom() {
+    CONNECTED_ROOT = {};
+    const root = navElement('html');
+    root.parentNode = CONNECTED_ROOT;
+
+    const tabLink = navElement('a');
+    tabLink.href = 'https://atcoder.jp/contests/abc350/tasks';
+    const tasksTab = navElement('li');
+    tasksTab._qs = { a: tabLink };
+    tasksTab.appendChild(tabLink);
+    const otherLi = navElement('li');
+    const list = navElement('ul');
+    list.appendChild(otherLi);
+    list.appendChild(tasksTab);
+    list.appendChild(navElement('li'));
+    const navTabs = navElement('div');
+    navTabs.id = 'contest-nav-tabs';
+    navTabs._qs = { 'ul > li:nth-child(2)': tasksTab };
+    navTabs.appendChild(list);
+    root.appendChild(navTabs);
+
+    // Parsed tasks document: rows drive the dropdown items; the
+    // a[href] set drives the list-open URL validation.
+    const rows = TASK_ROWS.map((t) => {
+        const anchor = {
+            href: `https://atcoder.jp/contests/abc350/tasks/${t.label}`,
+        };
+        return {
+            cells: [
+                {
+                    textContent: t.num,
+                    querySelector: () => anchor,
+                },
+                { textContent: t.name },
+            ],
+        };
+    });
+    const linkAnchors = TASK_ROWS.map((t) => ({
+        getAttribute: () => `/contests/abc350/tasks/${t.label}`,
+    }));
+    const doc = {
+        querySelectorAll: (sel) =>
+            sel === 'a[href]' ? linkAnchors : rows,
+    };
+    return { root, navTabs, tasksTab, tabLink, doc };
+}
+
+function problemNavSandbox(dom, fetchImpl, sends) {
+    const adopted = [];
     const sandbox = {
         console,
         URL,
         setTimeout,
         clearTimeout,
+        CSSStyleSheet: class {
+            replaceSync() {}
+        },
+        DOMParser: class {
+            parseFromString() {
+                return dom.doc;
+            }
+        },
         window: {},
         document: {
-            querySelector: (sel) => (sel === '.nav.nav-tabs' ? nav : null),
-            createElement: (tag) => fakeElement(tag),
+            adoptedStyleSheets: adopted,
+            getElementById: (id) =>
+                id === 'contest-nav-tabs' ? dom.navTabs : null,
+            createElement: (tag) => navElement(tag),
         },
-        fetch: () => held.promise,
+        fetch: fetchImpl,
         chrome: {
             runtime: {
                 sendMessage: async (msg) => {
                     sends.push(msg);
-                    return { ok: true, opened: msg.urls.length };
+                    return { opened: msg.urls.length };
                 },
             },
-        },
-        DOMParser: class {
-            parseFromString(html) {
-                const links = [];
-                for (const m of html.matchAll(/href="([^"]+)"/g)) {
-                    links.push({ getAttribute: () => m[1] });
-                }
-                return { querySelectorAll: () => links };
-            }
         },
     };
     sandbox.window = sandbox;
     sandbox.window.location = {
-        pathname: '/contests/abc350/tasks',
+        pathname: '/contests/abc350',
         origin: 'https://atcoder.jp',
-        href: 'https://atcoder.jp/contests/abc350/tasks',
+        href: 'https://atcoder.jp/contests/abc350',
     };
-    const mod = loadModule('modules/all-open.js', sandbox);
+    return sandbox;
+}
 
-    mod.init();
-    const firstLink = nav.children.find((c) => c.tag === 'li')?.children?.[0]
-        || nav.children[nav.children.length - 1].children[0];
-    assert.ok(firstLink, 'all-open must insert its tab link');
+test('problem-nav: stale init fetch cannot populate the new menu', async () => {
+    const dom = makeProblemNavDom();
+    const sends = [];
+    const held = deferred();
+    let fetchCount = 0;
+    const sandbox = problemNavSandbox(dom, () => {
+        fetchCount += 1;
+        return fetchCount === 1 ? held.promise : Promise.resolve(tasksResponse());
+    }, sends);
+    const mod = loadModule('modules/problem-nav.js', sandbox);
 
-    // Click -> fetch goes in flight (held).
-    firstLink.listeners.click({ preventDefault() {} });
-    await new Promise((r) => setImmediate(r));
+    mod.init({ settings: { mode: 'list-open' } });
+    const staleMenu = dom.tasksTab.children.find(
+        (c) => c.className === 'dropdown-menu'
+    );
+    assert.ok(staleMenu, 'init must append the dropdown menu');
 
-    // OFF then ON while the fetch is still pending.
+    // OFF then ON while the first fetch is still pending.
     mod.destroy();
-    mod.init();
-    const secondLink = nav.children[nav.children.length - 1].children[0];
-    assert.notEqual(secondLink, firstLink, 're-init must build a new element');
+    mod.init({ settings: { mode: 'list-open' } });
+    const liveMenu = dom.tasksTab.children.find(
+        (c) => c.className === 'dropdown-menu' && c !== staleMenu
+    );
+    assert.ok(liveMenu, 're-init must build a new menu element');
+    assert.equal(staleMenu.isConnected, false, 'destroy must disconnect the old menu');
 
-    // Release the stale fetch; the old continuation must not open
-    // tabs or repaint the new element.
+    // Release the stale fetch; its continuation must bail on
+    // !menu.isConnected and leave the live menu alone.
     held.resolve(tasksResponse());
     await new Promise((r) => setTimeout(r, 20));
+    assert.equal(staleMenu.children.length, 0, 'stale fetch must not fill the old menu');
+    assert.equal(
+        liveMenu.children.filter((li) => li.className !== 'atc-pn-openall').length,
+        TASK_ROWS.length,
+        'live menu lists every task'
+    );
 
-    assert.equal(sends.length, 0, 'stale generation must not send atc-open-tabs');
-    assert.equal(secondLink.textContent, '全ての問題');
-
-    // Positive path: the live generation still opens and labels.
-    sandbox.fetch = async () => tasksResponse();
-    secondLink.listeners.click({ preventDefault() {} });
+    // The list-open item performs the explicit multi-tab open.
+    const openLi = liveMenu.children.find(
+        (li) => li.className === 'atc-pn-openall'
+    );
+    assert.ok(openLi, 'list-open mode adds the open-all item');
+    const openLink = openLi.children[0];
+    openLink.listeners.click({ preventDefault() {} });
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(sends.length, 1);
     assert.equal(sends[0].type, 'atc-open-tabs');
-    assert.equal(sends[0].urls.length, 3);
-    assert.match(secondLink.textContent, /3件オープン/);
+    assert.equal(sends[0].urls.length, TASK_ROWS.length);
+    assert.match(openLink.textContent, /3件オープン済み/);
+});
+
+test('problem-nav: list mode omits the open-all item', async () => {
+    const dom = makeProblemNavDom();
+    const sends = [];
+    const sandbox = problemNavSandbox(dom, async () => tasksResponse(), sends);
+    const mod = loadModule('modules/problem-nav.js', sandbox);
+
+    mod.init({ settings: { mode: 'list' } });
+    await new Promise((r) => setTimeout(r, 20));
+    const menu = dom.tasksTab.children.find(
+        (c) => c.className === 'dropdown-menu'
+    );
+    assert.ok(menu);
+    assert.equal(menu.children.length, TASK_ROWS.length);
+    assert.ok(
+        !menu.children.some((li) => li.className === 'atc-pn-openall'),
+        'list mode must not offer bulk open'
+    );
 });
 
 // --- all-editorials ---------------------------------------------------

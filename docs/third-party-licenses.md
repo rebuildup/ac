@@ -42,7 +42,7 @@ client-side; no remote script loading.
 
 | Module | Upstream | Author | Version |
 |---|---|---|---|
-| `modules/dropdown-tasks.js` | Greasy Fork #529085 | magurofly | 2026-07-04 |
+| `modules/problem-nav.js` | Greasy Fork #529085 | magurofly | 2026-07-04 |
 | `modules/user-colorizer.js` | Greasy Fork #397710 | morio_prog | 1.3 |
 | `main/standings-analysis.js` | Greasy Fork #398439 | RTnF | 0.2.1 |
 
@@ -62,6 +62,6 @@ Concrete differences from each upstream version:
 
 | Module | Upstream (version checked) | Author | Basis / differences |
 |---|---|---|---|
-| `modules/all-open.js` | GF #387471 `atcoder_all_open` v1.0.9 | hotman | Upstream hops through an `?all_open=yes` intermediate page and reads the first `.table-striped` table; this port fetches the official `/contests/<id>/tasks` document, keeps only strict same-origin `/contests/<id>/tasks/<label>` links (max 20, sender's own contest only, enforced again in the service worker), and creates the tabs via `chrome.tabs.create`. |
+| `modules/problem-nav.js` | GF #387471 `atcoder_all_open` v1.0.9 | hotman | Upstream hops through an `?all_open=yes` intermediate page and reads the first `.table-striped` table; this port fetches the official `/contests/<id>/tasks` document once at init, keeps only strict same-origin `/contests/<id>/tasks/<label>` links (max 20, sender's own contest only, enforced again in the service worker), and creates the tabs via `chrome.tabs.create`. The bulk-open action lives inside the same dropdown as the task list (#859 merge of the former `all-open` module). |
 | `modules/language-buttons.js` | GF #421663 `AtCoderLanguageButtons` v0.3.0 | magurofly | Upstream is jQuery + `GM_getValue`/`GM_setValue` + bootstrap.js modal; this port is vanilla DOM, `chrome.storage.local`, and a hand-built modal. |
 | `modules/all-editorials.js` | GF #416554 `View All Editorials` v1.5.0 | w0mbat | Upstream lazy-loads KaTeX, code-prettify and jquery.timeago from CDNs; remote script loading is not permitted here, so the same KaTeX release AtCoder itself serves is bundled instead (see Bundled renderer above) and math renders for real. code-prettify and timeago remain absent: code blocks display formatted but without syntax colors, and timestamps stay absolute (recorded functional differences). Queue pacing (200 ms) and IntersectionObserver lazy expansion are behavioral spec only. |
