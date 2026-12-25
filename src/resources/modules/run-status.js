@@ -36,7 +36,11 @@
     }
 
     function contestFromPath() {
-        const m = /^\/contests\/([^/]+)\/?$/.exec(window.location.pathname || '');
+        // Task-list pages live at /contests/<id>/tasks; the contest
+        // landing page is /contests/<id>.
+        const m = /^\/contests\/([^/]+)(?:\/tasks)?\/?$/.exec(
+            window.location.pathname || ''
+        );
         return m ? m[1] : null;
     }
 
