@@ -183,7 +183,11 @@
                 `rgba(0,0,0,0) ${fillRatio * 100}%)`;
         }
         const cls = `topcoder-like-circle ${big ? 'topcoder-like-circle-big' : ''} rating-circle atc-dd`;
-        const content = extra ? `Difficulty: ${extra}` : `Difficulty: ${rating}`;
+        // The value is AtCoder Problems' community estimate, not an
+        // official AtCoder rating — the tooltip must say so.
+        const content = extra
+            ? `推定難易度（非公式）: ${extra}`
+            : `推定難易度（非公式）: ${rating}`;
         return `<span class="${cls}" style="border-color:${borderColor};background:${background};" title="${content}"></span>`;
     };
     const difficultyCircle = (difficulty, big = true, extra = '') => {
@@ -191,7 +195,7 @@
             const cls =
                 `glyphicon glyphicon-question-sign aria-hidden='true' ` +
                 `difficulty-unavailable ${big ? 'difficulty-unavailable-icon-big' : 'difficulty-unavailable-icon'} atc-dd`;
-            return `<span class="${cls}" title="Difficulty is unavailable."></span>`;
+            return `<span class="${cls}" title="推定難易度を取得できません（AtCoder Problems にデータなし）"></span>`;
         }
         return topcoderLikeCircle(getColor(difficulty), difficulty, big, extra);
     };
@@ -749,7 +753,7 @@
                 const experimental = model?.is_experimental ? '🧪' : '';
                 problemStatusEl.insertAdjacentHTML(
                     'beforeend',
-                    `<span class="atc-dd-status"> / Difficulty: <span style="font-weight:bold" class="${cls}">${experimental}${value}</span></span>`
+                    `<span class="atc-dd-status"> / 推定難易度（非公式）: <span style="font-weight:bold" class="${cls}">${experimental}${value}</span></span>`
                 );
 
                 if (submissions.length > 0) {
