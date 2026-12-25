@@ -33,22 +33,17 @@
 
 globalThis.atcCatalog = [
     {
-        id: 'dropdown-tasks',
-        title: '問題タブのドロップダウン',
+        id: 'problem-nav',
+        title: '問題ナビゲーション',
         description:
-            'コンテストページの問題タブにホバーすると全問題一覧を表示します',
+            '問題タブにホバーすると全問題一覧を表示します。list-open モードでは一覧の末尾から明示操作で最大20件を一括オープンできます（旧 dropdown-tasks + all-open 統合）',
         group: 'contest',
         defaultEnabled: true,
         urlPrefixes: ['/contests/'],
-    },
-    {
-        id: 'all-open',
-        title: '全ての問題を一括オープン',
-        description:
-            '「全ての問題」タブから最大20件の問題ページを一括で開きます',
-        group: 'contest',
-        defaultEnabled: true,
-        urlPrefixes: ['/contests/'],
+        modes: [
+            { id: 'list-open', label: '一覧 + 一括オープン' },
+            { id: 'list', label: '一覧のみ' },
+        ],
     },
     {
         id: 'language-buttons',
@@ -66,6 +61,9 @@ globalThis.atcCatalog = [
             '自分の提出の判定が確定したときページ上に通知を表示します',
         group: 'contest',
         defaultEnabled: true,
+        // Only contest pages can host the submissions/me status
+        // feed the module polls; nothing to do elsewhere.
+        urlPrefixes: ['/contests/'],
     },
     {
         id: 'difficulty-display',
@@ -83,6 +81,10 @@ globalThis.atcCatalog = [
             '順位表・ユーザーページ・問題ページに推定パフォーマンス/レートを表示します（非公式予測）。full は拡張順位表・バーチャル対応、minimal は順位表のみ',
         group: 'analysis',
         defaultEnabled: true,
+        // Scoped to contest + user pages only: the estimator must
+        // never appear on the contests index, login, settings, or
+        // other unrelated atcoder.jp pages (audit #858).
+        urlPrefixes: ['/contests/', '/users/'],
         modes: [
             { id: 'full', label: 'フル（拡張順位表・バーチャル含む）' },
             { id: 'minimal', label: 'ミニマル（順位表のみ）' },

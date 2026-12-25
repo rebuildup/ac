@@ -517,6 +517,15 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
   対応不能時は unknown/選択提示に留める(推測で結合しない)。
   ローカル sample PASS は公式判定ではなく、公式 verdict は
   `submits[].submission_id` を持つ記録にのみ対応する。
+- **通知 identity**: `result-notifier` の確定通知は
+  `(contest, submission_id, verdict)` を共通 event identity とし、
+  `chrome.storage.local` ではなくページ `localStorage` の共有
+  ledger(`atc.result-notifier-notified`)で claim する。同期的な
+  read-check-write は same-origin タブ間で atomic なので、
+  複数タブが同じ WJ→確定遷移を poll しても toast は 1 回だけ。
+  ledger key は `results[].submits[]` が持つ公式判定 identity と
+  同じ tuple であり、CLI/TUI 側の記録と拡張通知が同一イベントを
+  指す。TTL 30 日・上限 500 件で prune する。
 - **禁止事項**: 状態表示のための全タブ broadcast・任意パス読み・
   URL proxy・コマンド実行・自動 test/submit・自動 atc 起動は
   行わない。拡張側 consumer は #859 の UI 契約に従う。
@@ -555,17 +564,22 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
   `EXTENSION_FILES` に含め、manifest/html からの参照と
   ファイル集合の一致をテストで強制する。manifest version は
   crate version と一致させる。
-- release-3.1.0 時点の搭載モジュール(#826): `dropdown-tasks`、
-  `all-open`、`language-buttons`、`user-colorizer`、
+- release-3.1.0 時点の搭載モジュール(#826): `problem-nav`
+  (#859 で `dropdown-tasks` + `all-open` を統合)、
+  `language-buttons`、`user-colorizer`、
   `performance-colorizer`、`difficulty-display`、
   `all-editorials`(#826)。#827 で `ac-predictor`(full/minimal を
   1 モジュールの排他 mode として統合)、`result-notifier`、
   `standings-analysis`、`perf-graph` を追加。各モジュール冒頭
   コメントに upstream の出典(Greasy Fork ID・作者・版・
   ライセンス)と移植時の相違を記録し、機能対応表は Issue #37 の
-  移行表が正本。`all-open` は公式 `/contests/<id>/tasks` 文書から
-  タスク一覧を取得し、タブ生成は service worker の
-  `chrome.tabs.create`(最大20件・strict URL 検証)に委譲する。
+  移行表が正本。`problem-nav` は公式 `/contests/<id>/tasks`
+  文書からタスク一覧を init 時に1回取得し、dropdown 項目と
+  `list-open` mode の一括オープン(最大20件・strict URL 検証・
+  タブ生成は service worker の `chrome.tabs.create`、部分失敗は
+  N/M 表示)を同一 UI に収める。旧 `dropdown-tasks`/`all-open`
+  の保存済み設定は `settings.js` の normalize で `problem-nav`
+  へ1回だけ移行する。
   `ac-predictor` の Estimator は閲覧中プロフィール
   `/users/<name>` の公開履歴のみを使い、それ以外のページや
   履歴取得失敗時は通知を出して入力を無効化する。
@@ -610,13 +624,15 @@ release-3.2.0 での契約変更:
   設定は拡張アイコン(popup/options)とページ内の最小コンテキスト
   表示へ集約する(#857)。公式 nav・時計・フォームを隠す/覆う
   CSS/DOM 操作は行わない。
-- `ac-predictor` と `result-notifier` は現行すべての atcoder.jp
-  ページへ注入されているため、関連ページ(contest standings・
-  `/users/<name>`・提出/結果関連)へのスコープ限定を #859 で行う。
+- `ac-predictor` と `result-notifier` は全 atcoder.jp ページへの
+  広域注入を #859 で関連パス prefix へスコープ限定した
+  (`urlPrefixes` 必須化は catalog contract test で強制)。
   無関係ページでは module DOM を一切注入しない。
-- `dropdown-tasks` と `all-open` は「問題ナビゲーション」1 UI に
-  統合する(#859)。native nav と公式リンクは維持し、複数タブを
-  開くのは明示操作のみ、20 件上限と部分失敗の表示契約は継続。
+- `dropdown-tasks` と `all-open` は「問題ナビゲーション」1 UI
+  (`problem-nav`、#859 で実装済み)に統合した。native nav と
+  公式リンクは維持し、複数タブを開くのは dropdown 内の明示
+  クリックのみ、20 件上限と部分失敗の N/M 表示、取得失敗時の
+  再試行項目の契約は継続する。
 - `/contests/<id>/submissions`・`/standings`・`/standings/virtual`
   は過去コンテストでも `/login` へリダイレクトされる(2026-12-25
   実測)。これらに依存する機能の実サイト検証は #597 の実

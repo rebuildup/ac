@@ -21,12 +21,8 @@ pub(super) const EXTENSION_FILES: &[(&str, &str)] = &[
     ("settings.js", include_str!("../resources/settings.js")),
     ("modules.js", include_str!("../resources/modules.js")),
     (
-        "modules/dropdown-tasks.js",
-        include_str!("../resources/modules/dropdown-tasks.js"),
-    ),
-    (
-        "modules/all-open.js",
-        include_str!("../resources/modules/all-open.js"),
+        "modules/problem-nav.js",
+        include_str!("../resources/modules/problem-nav.js"),
     ),
     (
         "modules/language-buttons.js",

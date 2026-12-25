@@ -58,6 +58,11 @@
     // it started in and must not touch the DOM after it changes, so
     // OFF -> ON cannot be polluted by the previous run's continuations.
     let generation = 0;
+    // Fetch timestamps recorded by xfetch (Cache API header on hits,
+    // Date.now() on fresh bodies) so the UI can mark how old the
+    // unofficial estimate data is (#859).
+    const fetchStamps = new Map();
+    let modelsDataStamp = '';
     const injectedClasses = new Map();
     const moduleState = { hideDifficulty: false };
     const stateLoaded = chrome.storage.local
@@ -183,7 +188,12 @@
                 `rgba(0,0,0,0) ${fillRatio * 100}%)`;
         }
         const cls = `topcoder-like-circle ${big ? 'topcoder-like-circle-big' : ''} rating-circle atc-dd`;
-        const content = extra ? `Difficulty: ${extra}` : `Difficulty: ${rating}`;
+        // The value is AtCoder Problems' community estimate, not an
+        // official AtCoder rating — the tooltip must say so, and mark
+        // the data's fetch date when known.
+        const prefix =
+            `推定難易度（非公式${modelsDataStamp ? `・${modelsDataStamp}時点` : ''}）`;
+        const content = extra ? `${prefix}: ${extra}` : `${prefix}: ${rating}`;
         return `<span class="${cls}" style="border-color:${borderColor};background:${background};" title="${content}"></span>`;
     };
     const difficultyCircle = (difficulty, big = true, extra = '') => {
@@ -191,7 +201,7 @@
             const cls =
                 `glyphicon glyphicon-question-sign aria-hidden='true' ` +
                 `difficulty-unavailable ${big ? 'difficulty-unavailable-icon-big' : 'difficulty-unavailable-icon'} atc-dd`;
-            return `<span class="${cls}" title="Difficulty is unavailable."></span>`;
+            return `<span class="${cls}" title="推定難易度を取得できません（AtCoder Problems にデータなし）"></span>`;
         }
         return topcoderLikeCircle(getColor(difficulty), difficulty, big, extra);
     };
@@ -287,18 +297,30 @@
         );
         if (res.status === 304 && store) {
             const hit = await store.match(cacheKey);
-            if (hit) return hit.json();
+            if (hit) {
+                fetchStamps.set(
+                    url,
+                    Number(hit.headers.get('x-atc-fetched-at')) || Date.now()
+                );
+                return hit.json();
+            }
         }
         if (res.status < 200 || res.status >= 300) {
             throw new Error(`fetch ${url}: ${res.status}`);
         }
         const text = await res.text();
+        const fetchedAt = Date.now();
+        fetchStamps.set(url, fetchedAt);
         if (store) {
             try {
                 await store.put(
                     cacheKey,
                     new Response(text, {
-                        headers: { 'x-atc-etag': etag, 'content-type': 'application/json' },
+                        headers: {
+                            'x-atc-etag': res.etag,
+                            'x-atc-fetched-at': String(fetchedAt),
+                            'content-type': 'application/json',
+                        },
                     })
                 );
             } catch {
@@ -306,6 +328,15 @@
             }
         }
         return JSON.parse(text);
+    }
+
+    function stampLabel(url) {
+        const ts = fetchStamps.get(url);
+        if (!ts) return '';
+        const d = new Date(ts);
+        const mm = String(d.getMonth() + 1).padStart(2, '0');
+        const dd = String(d.getDate()).padStart(2, '0');
+        return `${mm}/${dd}`;
     }
 
     // ---------- submissions via atcoder-api v3 + IDB cache -----------
@@ -687,6 +718,7 @@
             xfetch(`${RESOURCES}/problems.json`),
             xfetch(`${RESOURCES}/problem-models.json`),
         ]);
+        modelsDataStamp = stampLabel(`${RESOURCES}/problem-models.json`);
         const problemModels = addTypical90Difficulty(
             rawModels && typeof rawModels === 'object' ? rawModels : {},
             Array.isArray(problems) ? problems : []
@@ -749,7 +781,7 @@
                 const experimental = model?.is_experimental ? '🧪' : '';
                 problemStatusEl.insertAdjacentHTML(
                     'beforeend',
-                    `<span class="atc-dd-status"> / Difficulty: <span style="font-weight:bold" class="${cls}">${experimental}${value}</span></span>`
+                    `<span class="atc-dd-status"> / 推定難易度（非公式${modelsDataStamp ? `・${modelsDataStamp}時点` : ''}）: <span style="font-weight:bold" class="${cls}">${experimental}${value}</span></span>`
                 );
 
                 if (submissions.length > 0) {

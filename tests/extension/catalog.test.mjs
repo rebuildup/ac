@@ -26,12 +26,15 @@ function entryFile(entry) {
         : `modules/${entry.id}.js`;
 }
 
-function makeContext(pathname = '/contests/abc351/tasks/abc351_a') {
+function makeContext(pathname = '/contests/abc351/tasks/abc351_a', stored) {
     const sandbox = {
         chrome: {
             storage: {
                 local: {
-                    get: async () => ({}),
+                    get: async (key) =>
+                        key === 'atc.settings' && stored !== undefined
+                            ? { [key]: stored }
+                            : {},
                     set: async () => {},
                 },
                 onChanged: { addListener() {} },
@@ -106,6 +109,26 @@ test('catalog ids and behavior files correspond 1:1', () => {
         .sort();
     const catalogIds = Array.from(ctx.atcCatalog, (e) => e.id).sort();
     assert.deepEqual(diskIds, catalogIds);
+});
+
+test('every module declares an explicit page scope', () => {
+    // Audit #858: an empty urlPrefixes means "every atcoder.jp page"
+    // and produced over-broad injection (ac-predictor estimator on the
+    // contests index/login, result-notifier everywhere). Every module
+    // must name the path prefixes it may run under.
+    const ctx = makeContext();
+    for (const entry of ctx.atcCatalog) {
+        assert.ok(
+            Array.isArray(entry.urlPrefixes) && entry.urlPrefixes.length > 0,
+            `${entry.id} must declare non-empty urlPrefixes`
+        );
+        for (const prefix of entry.urlPrefixes) {
+            assert.ok(
+                typeof prefix === 'string' && prefix.startsWith('/'),
+                `${entry.id} urlPrefix must be a path prefix, got ${prefix}`
+            );
+        }
+    }
 });
 
 test('manifest content_scripts covers isolated modules only', () => {
@@ -271,6 +294,50 @@ test('every behavior file registers or stays side-effect free at load', () => {
             );
         }
     }
+});
+
+test('legacy dropdown-tasks/all-open settings migrate to problem-nav', async () => {
+    // #859: the two retired modules merged into problem-nav. Stored
+    // legacy flags map onto the new entry once, then the unknown ids
+    // are dropped like any other stale key.
+    const ctx = makeContext('/contests/abc351', {
+        version: 1,
+        modules: {
+            'dropdown-tasks': { enabled: true },
+            'all-open': { enabled: true },
+        },
+    });
+    const settings = await ctx.atcSettings.load();
+    // Values cross the vm realm boundary, so compare fields rather
+    // than deepStrictEqual on the foreign-prototype object.
+    assert.equal(settings.modules['problem-nav'].enabled, true);
+    assert.equal(settings.modules['problem-nav'].mode, 'list-open');
+    assert.equal(settings.modules['dropdown-tasks'], undefined);
+    assert.equal(settings.modules['all-open'], undefined);
+
+    const ctx2 = makeContext('/contests/abc351', {
+        version: 1,
+        modules: {
+            'dropdown-tasks': { enabled: false },
+            'all-open': { enabled: false },
+        },
+    });
+    const settings2 = await ctx2.atcSettings.load();
+    assert.equal(settings2.modules['problem-nav'].enabled, false);
+    assert.equal(settings2.modules['problem-nav'].mode, 'list');
+
+    // An explicit problem-nav choice is never overwritten by stale
+    // legacy keys.
+    const ctx3 = makeContext('/contests/abc351', {
+        version: 1,
+        modules: {
+            'problem-nav': { enabled: false, mode: 'list' },
+            'all-open': { enabled: true },
+        },
+    });
+    const settings3 = await ctx3.atcSettings.load();
+    assert.equal(settings3.modules['problem-nav'].enabled, false);
+    assert.equal(settings3.modules['problem-nav'].mode, 'list');
 });
 
 test('module init on a contest task page is isolated per module', async () => {

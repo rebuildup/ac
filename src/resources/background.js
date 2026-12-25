@@ -962,7 +962,7 @@ async function syncMainModule(sender, message) {
 }
 
 // --- atc-open-tabs -------------------------------------------------------
-// The all-open module asks the worker to open the official task list.
+// The problem-nav module asks the worker to open the official task list.
 // window.open() bursts are popup-blocked once the user gesture is
 // spent on a fetch, so tabs are created here instead. Every URL must
 // match the strict task-page shape for the sender's own contest;
