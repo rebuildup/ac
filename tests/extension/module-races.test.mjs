@@ -374,3 +374,147 @@ test('all-editorials: stale pump unobserves only its own observer', async () => 
     assert.deepEqual(obs1.unobserved, [link], 'old observer unobserves its link');
     assert.deepEqual(obs2.unobserved, [], 'new observer must not be touched by stale completion');
 });
+
+// --- result-notifier cross-tab verdict dedupe (#859) -----------------
+//
+// The shared localStorage ledger keyed by (contest, submission id,
+// verdict) — the same identity `.atc/results/` records — must let
+// exactly one of several same-origin tabs toast a WJ->final
+// transition. Two module instances in separate vm contexts share one
+// localStorage object, standing in for two browser tabs.
+
+function fakeStorage() {
+    const map = new Map();
+    return {
+        getItem: (k) => (map.has(k) ? map.get(k) : null),
+        setItem: (k, v) => map.set(k, String(v)),
+        removeItem: (k) => map.delete(k),
+        _map: map,
+    };
+}
+
+function resultNotifierSandbox(storage) {
+    const timers = [];
+    const body = fakeElement('body');
+    const head = fakeElement('head');
+    const row = {
+        querySelector: (sel) =>
+            sel === '.label' ? { textContent: 'WJ' } : null,
+        querySelectorAll: (sel) =>
+            sel.includes('/submissions/')
+                ? [{ getAttribute: () => '/contests/abc350/submissions/123' }]
+                : [],
+    };
+    const document = {
+        readyState: 'complete',
+        hasFocus: () => true,
+        head,
+        body,
+        documentElement: fakeElement('html'),
+        createElement: (tag) => fakeElement(tag),
+        querySelectorAll: (sel) =>
+            sel.includes('table-responsive') ? [row] : [],
+    };
+    const sandbox = {
+        console,
+        document,
+        localStorage: storage,
+        DOMParser: class {
+            parseFromString(html) {
+                if (html.includes('<span>')) {
+                    return {
+                        querySelector: (sel) =>
+                            sel === 'span' ? { textContent: 'AC' } : null,
+                        body: {
+                            children: [
+                                {},
+                                { textContent: '12 ms' },
+                                { textContent: '3.1 MB' },
+                            ],
+                        },
+                    };
+                }
+                return {
+                    querySelector: (sel) =>
+                        sel === 'table td:nth-child(2)'
+                            ? { querySelector: () => fakeElement('a') }
+                            : null,
+                };
+            }
+        },
+        fetch: async (url) => {
+            if (url.includes('status/json')) {
+                return {
+                    ok: true,
+                    json: async () => ({
+                        Result: { 123: { Html: '<span>AC</span>' } },
+                    }),
+                };
+            }
+            return { ok: true, text: async () => '<html>problem</html>' };
+        },
+        setTimeout: (fn) => {
+            timers.push(fn);
+            return timers.length;
+        },
+        clearTimeout: () => {},
+        setInterval: () => 0,
+        clearInterval: () => {},
+        Promise,
+        JSON,
+        Date,
+        Number,
+        RegExp,
+        Set,
+        Map,
+        Object,
+        Array,
+        String,
+        Error,
+        isNaN,
+        parseInt,
+        parseFloat,
+    };
+    sandbox.window = sandbox;
+    sandbox.window.location = {
+        href: 'https://atcoder.jp/contests/abc350/submissions/me',
+    };
+    sandbox.addEventListener = () => {};
+    sandbox.removeEventListener = () => {};
+    return { sandbox, timers, body };
+}
+
+function notificationCount(body) {
+    const container = body.children.find(
+        (c) => c.id === 'atc-result-notifier-container'
+    );
+    if (!container) return 0;
+    return container.children.filter(
+        (c) => c.className === 'atc-result-notification'
+    ).length;
+}
+
+test('result-notifier: shared verdict ledger dedupes across tabs', async () => {
+    const storage = fakeStorage();
+    const tab1 = resultNotifierSandbox(storage);
+    const mod1 = loadModule('modules/result-notifier.js', tab1.sandbox);
+    mod1.init();
+    await tab1.timers.shift()(); // first poll: WJ -> AC
+
+    assert.equal(notificationCount(tab1.body), 1, 'first tab toasts once');
+    const ledger = JSON.parse(storage.getItem('atc.result-notifier-notified'));
+    assert.ok(ledger['abc350:123:AC'], 'ledger claims the verdict identity');
+
+    // Second tab on the same origin re-collects the same WJ row and
+    // polls the same finalized verdict.
+    const tab2 = resultNotifierSandbox(storage);
+    const mod2 = loadModule('modules/result-notifier.js', tab2.sandbox);
+    mod2.init();
+    await tab2.timers.shift()();
+
+    assert.equal(
+        notificationCount(tab2.body),
+        0,
+        'second tab must not re-toast a claimed verdict'
+    );
+});

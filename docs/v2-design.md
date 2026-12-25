@@ -517,6 +517,15 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
   対応不能時は unknown/選択提示に留める(推測で結合しない)。
   ローカル sample PASS は公式判定ではなく、公式 verdict は
   `submits[].submission_id` を持つ記録にのみ対応する。
+- **通知 identity**: `result-notifier` の確定通知は
+  `(contest, submission_id, verdict)` を共通 event identity とし、
+  `chrome.storage.local` ではなくページ `localStorage` の共有
+  ledger(`atc.result-notifier-notified`)で claim する。同期的な
+  read-check-write は same-origin タブ間で atomic なので、
+  複数タブが同じ WJ→確定遷移を poll しても toast は 1 回だけ。
+  ledger key は `results[].submits[]` が持つ公式判定 identity と
+  同じ tuple であり、CLI/TUI 側の記録と拡張通知が同一イベントを
+  指す。TTL 30 日・上限 500 件で prune する。
 - **禁止事項**: 状態表示のための全タブ broadcast・任意パス読み・
   URL proxy・コマンド実行・自動 test/submit・自動 atc 起動は
   行わない。拡張側 consumer は #859 の UI 契約に従う。
