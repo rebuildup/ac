@@ -14,7 +14,7 @@ silently tolerating drift.
 - Requirements / milestone state: GitHub Issues (#590 parent;
   #592/#593/#594 TUI contract, #595 distribution, #596 release
   identity, #597 dogfooding fixes, #598 this sync).
-- Released source state: `main` (v3.0.0, `atc`). Ticket work integrates on
+- Released source state: `main` (v3.1.0, `atc`). Ticket work integrates on
   the active `release-x-y-z` candidate branch via number-only
   ticket branches; `main` only moves through the §11 promotion
   contract.
