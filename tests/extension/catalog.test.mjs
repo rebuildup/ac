@@ -326,6 +326,19 @@ test('legacy dropdown-tasks/all-open settings migrate to problem-nav', async () 
     assert.equal(settings2.modules['problem-nav'].enabled, false);
     assert.equal(settings2.modules['problem-nav'].mode, 'list');
 
+    // A missing legacy key means "never touched", i.e. the old
+    // defaultEnabled: true — dropdown off + all-open absent still
+    // migrates to an enabled list-open nav.
+    const ctx2b = makeContext('/contests/abc351', {
+        version: 1,
+        modules: {
+            'dropdown-tasks': { enabled: false },
+        },
+    });
+    const settings2b = await ctx2b.atcSettings.load();
+    assert.equal(settings2b.modules['problem-nav'].enabled, true);
+    assert.equal(settings2b.modules['problem-nav'].mode, 'list-open');
+
     // An explicit problem-nav choice is never overwritten by stale
     // legacy keys.
     const ctx3 = makeContext('/contests/abc351', {
