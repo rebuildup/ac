@@ -62,7 +62,10 @@ globalThis.atcSettings = (() => {
             // defaults ON, all-open only counts when explicitly on);
             // the bulk-open action survives only as list-open mode.
             const ddOn = !legacyNav || legacyNav.enabled !== false;
-            const aoOn = !!legacyOpen && legacyOpen.enabled === true;
+            // all-open also defaulted ON: a stored entry whose
+            // `enabled` is missing or non-boolean means "never
+            // touched", i.e. on — same convention as legacyNav.
+            const aoOn = !!legacyOpen && legacyOpen.enabled !== false;
             storedModules['problem-nav'] = {
                 enabled: ddOn || aoOn,
                 mode: aoOn ? 'list-open' : 'list',

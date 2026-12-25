@@ -712,7 +712,7 @@ try {
             await s.clickSel(OPEN_ALL_SEL);
             const okLabel = await waitFor(
                 s.client,
-                `(() => { const t = document.querySelector('${OPEN_ALL_SEL}'); return t && /件オープン/.test(t.textContent) ? t.textContent : null; })()`,
+                `(() => { const t = document.querySelector('${OPEN_ALL_SEL}'); return t && /件オープン済み/.test(t.textContent) ? t.textContent : null; })()`,
                 s.ctxId,
                 60000
             );
@@ -738,7 +738,7 @@ try {
             await s.clickSel(OPEN_ALL_SEL);
             const capLabel = await waitFor(
                 s.client,
-                `(() => { const t = document.querySelector('${OPEN_ALL_SEL}'); return t && /件オープン/.test(t.textContent) ? t.textContent : null; })()`,
+                `(() => { const t = document.querySelector('${OPEN_ALL_SEL}'); return t && /\\/\\d+件\\）/.test(t.textContent) ? t.textContent : null; })()`,
                 s.ctxId,
                 60000
             );
@@ -767,7 +767,7 @@ try {
             await s.clickSel(OPEN_ALL_SEL);
             const partLabel = await waitFor(
                 s.client,
-                `(() => { const t = document.querySelector('${OPEN_ALL_SEL}'); return t && /\\/\\d+件オープン/.test(t.textContent) ? t.textContent : null; })()`,
+                `(() => { const t = document.querySelector('${OPEN_ALL_SEL}'); return t && /\\/\\d+件\\）/.test(t.textContent) ? t.textContent : null; })()`,
                 s.ctxId,
                 60000
             );
@@ -798,7 +798,7 @@ try {
                 await s.clickSel(OPEN_ALL_SEL);
                 const label = await waitFor(
                     s.client,
-                    `(() => { const t = document.querySelector('${OPEN_ALL_SEL}'); return t && /件オープン/.test(t.textContent) ? t.textContent : null; })()`,
+                    `(() => { const t = document.querySelector('${OPEN_ALL_SEL}'); return t && /件オープン済み/.test(t.textContent) ? t.textContent : null; })()`,
                     s.ctxId,
                     60000
                 );
@@ -828,14 +828,14 @@ judge('problemNavClick', 'failOpenedNoTabs', t.failNewTabs === 0, {});
 judge(
     'problemNavClick',
     'okLabelCount',
-    typeof t.okLabel === 'string' && /[1-9]\d*件オープン/.test(t.okLabel),
+    typeof t.okLabel === 'string' && /[1-9]\d*件オープン済み/.test(t.okLabel),
     {}
 );
 judge('problemNavClick', 'tabUrlsMatchTasks', t.urlSetsEqual === true, {});
 judge(
     'problemNavClick',
     'overLimitCapped',
-    t.overLimitTabs === 20 && /20件オープン/.test(t.overLimitLabel || ''),
+    t.overLimitTabs === 20 && /\(20\/\d+件\)/.test(t.overLimitLabel || ''),
     {}
 );
 judge(
@@ -843,7 +843,7 @@ judge(
     'partialLabelShown',
     t.sendMessageStubbed === true &&
         typeof t.partialLabel === 'string' &&
-        /\/\d+件オープン/.test(t.partialLabel) &&
+        /\/\d+件\）/.test(t.partialLabel) &&
         t.partialTabs === 3,
     {}
 );
@@ -941,7 +941,7 @@ judge('problemNavClick', 'problemPageOpensTasks', navOut.problemPageOpensTasks?.
             await s.clickSel(OPEN_ALL_SEL);
             const retryLabel = await waitFor(
                 s.client,
-                `(() => { const t = document.querySelector('${OPEN_ALL_SEL}'); return t && /件オープン/.test(t.textContent) ? t.textContent : null; })()`,
+                `(() => { const t = document.querySelector('${OPEN_ALL_SEL}'); return t && /件オープン済み/.test(t.textContent) ? t.textContent : null; })()`,
                 s.ctxId,
                 60000
             );

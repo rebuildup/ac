@@ -1,14 +1,14 @@
-// extension-pages.mjs — per-page live probe for the #858 module
+// extension/pages.mjs — per-page live probe for the #858 module
 // audit. Opens each URL in a CDP-driven Chrome that already has the
 // unpacked extension loaded, waits for the isolated content-script
 // world, and records which module-owned DOM each page actually
 // renders. Login-walled destinations are recorded as observed
 // (loginWall), never bypassed.
 //
-// Usage: node scripts/extension-pages.mjs <cdp-port>
+// Usage: node scripts/extension/pages.mjs <cdp-port>
 const PORT = process.argv[2];
 if (!PORT) {
-    console.error('usage: node scripts/extension-pages.mjs <cdp-port>');
+    console.error('usage: node scripts/extension/pages.mjs <cdp-port>');
     process.exit(2);
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));

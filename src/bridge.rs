@@ -256,6 +256,12 @@ impl Bridge {
     pub fn take_turnstile(&self, id: &str) -> Option<MintAnswer> {
         http::turnstile_answer(&self.state, id)
     }
+
+    /// Cancels an unanswered job — call when the waiter gives up so
+    /// the extension never mints a token nobody will consume.
+    pub fn cancel_turnstile(&self, id: &str) {
+        http::cancel_turnstile(&self.state, id);
+    }
 }
 
 impl Drop for Bridge {

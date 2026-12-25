@@ -156,6 +156,54 @@ fn turnstile_relay_roundtrip_for_remote_process() {
 }
 
 #[test]
+fn turnstile_cancel_removes_only_unanswered_jobs() {
+    let (_dir, project) = temp_project();
+    let bridge = Bridge::start(&project).expect("bridge");
+    let info = bridge.info().clone();
+
+    let (status, body) = post(
+        &info,
+        "/auth/turnstile/request",
+        &json!({"sitekey": "0xKEY"}),
+    );
+    assert_eq!(status, 200);
+    let id = body.unwrap()["id"].as_str().unwrap().to_owned();
+
+    // Cancel before any answer: the job is gone for poll/await.
+    let (status, _) = post(&info, "/auth/turnstile/cancel", &json!({"id": id}));
+    assert_eq!(status, 200);
+    let (status, _) = get(&info, &format!("/auth/turnstile/await?id={id}&wait_ms=0"));
+    assert_eq!(status, 404);
+    // A late result for the cancelled job is rejected.
+    let (status, _) = post(
+        &info,
+        "/auth/turnstile/result",
+        &json!({"id": id, "token": "late"}),
+    );
+    assert_eq!(status, 404);
+
+    // An answered job cannot be cancelled — its answer stays
+    // re-fetchable until the TTL.
+    let (_status, body) = post(
+        &info,
+        "/auth/turnstile/request",
+        &json!({"sitekey": "0xKEY"}),
+    );
+    let id2 = body.unwrap()["id"].as_str().unwrap().to_owned();
+    let (status, _) = post(
+        &info,
+        "/auth/turnstile/result",
+        &json!({"id": id2, "token": "tok"}),
+    );
+    assert_eq!(status, 200);
+    let (status, _) = post(&info, "/auth/turnstile/cancel", &json!({"id": id2}));
+    assert_eq!(status, 404);
+    let (status, body) = get(&info, &format!("/auth/turnstile/await?id={id2}&wait_ms=0"));
+    assert_eq!(status, 200);
+    assert_eq!(body.unwrap()["token"], "tok");
+}
+
+#[test]
 fn session_relay_is_epoch_scoped() {
     let (_dir, project) = temp_project();
     let bridge = Bridge::start(&project).expect("bridge");

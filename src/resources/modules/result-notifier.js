@@ -24,8 +24,11 @@
 //    identity — (contest, submission id, verdict), the same tuple
 //    `.atc/results/` records — so several atcoder.jp tabs polling
 //    the same WJ->final transition produce exactly one toast. The
-//    claim's read-check-write is synchronous, which makes it atomic
-//    across same-origin tabs.
+//    getItem->setItem pair is not atomic across renderer processes
+//    (each storage call is a separate IPC another tab can
+//    interleave), so claims run inside a navigator.locks critical
+//    section when Web Locks is available; without it the synchronous
+//    claim remains as a best-effort fallback.
 
 'use strict';
 
@@ -139,9 +142,10 @@
 
     // Claims (contest, submission id, verdict) in the shared ledger.
     // Returns false when another tab already notified this exact
-    // verdict. Synchronous localStorage access makes the
-    // check-and-set atomic across tabs — no await between read and
-    // write.
+    // verdict. The ledger update itself stays synchronous; the
+    // navigator.locks wrapper serializes the whole read-check-write
+    // across tabs so two renderers cannot interleave between the
+    // getItem and setItem IPCs.
     function claimNotification(contestName, id, verdict) {
         const key = `${contestName}:${id}:${verdict}`;
         const now = Date.now();
@@ -175,6 +179,25 @@
         return true;
     }
 
+    // Serializes claimNotification across same-origin tabs via Web
+    // Locks. Falls back to the direct synchronous claim where
+    // navigator.locks is unavailable (older browsers, test
+    // harnesses).
+    async function claimNotificationExclusive(contestName, id, verdict) {
+        const locks =
+            typeof navigator !== 'undefined' && navigator.locks
+                ? navigator.locks
+                : null;
+        if (!locks || typeof locks.request !== 'function') {
+            return claimNotification(contestName, id, verdict);
+        }
+        let claimed = false;
+        await locks.request('atc-result-notifier-ledger', () => {
+            claimed = claimNotification(contestName, id, verdict);
+        });
+        return claimed;
+    }
+
     async function reloadWJ(contestName, id, jsonData) {
         if (!jsonData[id]) return id;
         const html = new DOMParser().parseFromString(jsonData[id].Html, 'text/html');
@@ -190,7 +213,15 @@
                 usedMemory = body.children[2].textContent || '';
             }
             const problemName = await requestProblemName(contestName, id);
-            if (!claimNotification(contestName, id, resultStatus)) {
+            // The fetch above can span a settings toggle or page
+            // teardown: claiming now would burn the verdict's 30-day
+            // ledger slot for a toast this generation can never
+            // display, suppressing every other tab. Bail before the
+            // claim, not after.
+            if (!active || pollGeneration !== generation) {
+                return null;
+            }
+            if (!(await claimNotificationExclusive(contestName, id, resultStatus))) {
                 return null;
             }
             notify(problemName, contestName, id, resultStatus, resultLabel, execTime, usedMemory);

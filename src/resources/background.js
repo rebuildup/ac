@@ -390,15 +390,29 @@ async function readStateCache() {
     }
 }
 
+// Cache writes are serialized through this chain: every stateLoop
+// reads-modifies-writes the same STATE_CACHE_KEY, and concurrent
+// read→write pairs would otherwise let the later write resurrect a
+// stale snapshot and drop a sibling port's entry.
+let stateCacheWriteQueue = Promise.resolve();
+
+function enqueueStateCacheWrite(work) {
+    const run = stateCacheWriteQueue.then(work, work);
+    stateCacheWriteQueue = run.catch(() => {});
+    return run;
+}
+
 async function writeStateCache(port, entry) {
     try {
-        const all = await readStateCache();
-        if (entry) {
-            all[port] = entry;
-        } else {
-            delete all[port];
-        }
-        await chrome.storage.local.set({ [STATE_CACHE_KEY]: all });
+        await enqueueStateCacheWrite(async () => {
+            const all = await readStateCache();
+            if (entry) {
+                all[port] = entry;
+            } else {
+                delete all[port];
+            }
+            await chrome.storage.local.set({ [STATE_CACHE_KEY]: all });
+        });
     } catch (error) {
         console.warn('[atc-state] cannot write cache', error);
     }
@@ -415,7 +429,11 @@ async function dropStateCache(port) {
 async function loadStateCache() {
     const entries = await readStateCache();
     for (const [port, entry] of Object.entries(entries)) {
-        stateCache.set(Number(port), entry);
+        // A persisted `reachable: true` describes the moment it was
+        // written, not now — the bridge may have exited while the
+        // service worker was dead. Restore last-known *data* but
+        // mark it unreachable until the next successful /state.
+        stateCache.set(Number(port), { ...entry, reachable: false });
     }
     // Snapshots whose pairing no longer exists are unreachable
     // forever — prune them instead of serving ghosts after a
@@ -783,9 +801,16 @@ async function handleChallenge(pairing, job) {
         );
         if (response.ok) {
             broadcastStatus(minted.token ? 'done' : 'error');
+        } else {
+            // Bridge rejected the result (job gone/expired): the
+            // mint is over either way — never leave 'challenging'.
+            broadcastStatus('error');
         }
     } catch (error) {
         console.warn('[atc-service] cannot deliver challenge result', error);
+        // Bridge unreachable mid-challenge: the toast contract is
+        // transient — report the terminal error state.
+        broadcastStatus('error');
     }
 }
 

@@ -15,11 +15,11 @@
 // absence of any permanent status element, the service worker, the
 // action popup, and the options page.
 //
-// Usage: node scripts/extension-smoke.mjs <debug-port>
+// Usage: node scripts/extension/smoke.mjs <debug-port>
 
 const PORT = process.argv[2];
 if (!PORT) {
-    console.error('usage: node scripts/extension-smoke.mjs <debug-port>');
+    console.error('usage: node scripts/extension/smoke.mjs <debug-port>');
     process.exit(2);
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -69,6 +69,18 @@ async function evaluate(client, expression, contextId) {
         throw new Error(`eval failed: ${JSON.stringify(result.exceptionDetails)}`);
     }
     return result.result.value;
+}
+
+// Polls until `expr` evaluates truthy or ~10s elapse; used where the
+// page needs async render (popup.js) before values can be asserted.
+async function waitForEval(client, expr, timeoutMs = 10000) {
+    const end = Date.now() + timeoutMs;
+    while (Date.now() < end) {
+        const v = await evaluate(client, expr).catch(() => null);
+        if (v) return v;
+        await sleep(250);
+    }
+    return null;
 }
 
 const deadline = Date.now() + 60000;
@@ -159,6 +171,14 @@ checks.serviceWorker = sw ? sw.url : null;
         await sleep(1000);
         const pop = connect(created.webSocketDebuggerUrl);
         await pop.ready;
+        // The static HTML ships '…' placeholders; wait for popup.js
+        // render() to replace them, then require the real labels —
+        // a non-rendered popup must not pass as a string.
+        const rendered = await waitForEval(
+            pop,
+            `document.getElementById('cookie-state')?.textContent !== '…' && document.getElementById('module-state')?.textContent !== '…'`
+        );
+        checks.popupRendered = rendered;
         checks.popupCookieState = await evaluate(pop, `document.getElementById('cookie-state')?.textContent || null`);
         checks.popupModuleState = await evaluate(pop, `document.getElementById('module-state')?.textContent || null`);
         pop.ws.close();
@@ -197,8 +217,10 @@ const ok =
     checks.permanentPillAbsent === true &&
     checks.serviceWorker &&
     typeof checks.optionsVersion === 'string' &&
-    typeof checks.popupCookieState === 'string' &&
-    typeof checks.popupModuleState === 'string' &&
+    checks.popupRendered === true &&
+    ['連携済み', '未ログイン', '不明'].includes(checks.popupCookieState) &&
+    (checks.popupModuleState === 'なし' ||
+        /^\d+\/\d+ 件が有効$/.test(checks.popupModuleState || '')) &&
     checks.offSiteStatusEl === false &&
     checks.offSiteAtc === 'undefined';
 console.log(ok ? 'PASS' : 'FAIL');

@@ -129,6 +129,7 @@ fn route(
         ("POST", "/auth/import") => route_import(state, body, stream),
         ("GET", "/auth/session") => route_session(query, state, stream),
         ("POST", "/auth/turnstile/request") => route_ts_request(state, body, stream),
+        ("POST", "/auth/turnstile/cancel") => route_ts_cancel(state, body, stream),
         ("GET", "/auth/turnstile/poll") => route_poll(query, state, stream),
         ("GET", "/auth/turnstile/await") => route_ts_await(query, state, stream),
         ("POST", "/auth/turnstile/result") => route_result(state, body, stream),
@@ -233,6 +234,37 @@ fn route_ts_request(state: &Shared, body: &[u8], stream: &mut TcpStream) -> Resu
             Err(err) => write_json(stream, 500, &json!({"error": err.to_string()})),
         },
         None => write_json(stream, 400, &json!({"error": "missing sitekey"})),
+    }
+}
+
+/// Removes an unanswered job: a waiter that timed out must not
+/// leave a mint request the extension will happily service for a
+/// dead caller. Answered jobs are left alone (the answer may still
+/// be re-fetched by a caller whose response was lost).
+pub(super) fn cancel_turnstile(state: &Shared, id: &str) -> bool {
+    let mut jobs = state
+        .turnstile_jobs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    sweep_jobs(&mut jobs);
+    match jobs.get(id) {
+        Some(job) if job.answer.is_none() => {
+            jobs.remove(id);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// `POST /auth/turnstile/cancel {id}`: remote counterpart of
+/// [`Bridge::cancel_turnstile`].
+fn route_ts_cancel(state: &Shared, body: &[u8], stream: &mut TcpStream) -> Result<()> {
+    let id = serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|v| v.get("id").and_then(Value::as_str).map(str::to_owned));
+    match id {
+        Some(id) if cancel_turnstile(state, &id) => write_json(stream, 200, &json!({"ok": true})),
+        _ => write_json(stream, 404, &json!({"error": "unknown or answered id"})),
     }
 }
 

@@ -351,6 +351,10 @@ fn await_turnstile(
             }
         }
         if Instant::now() >= deadline {
+            // Do not leave a mint request for a dead waiter: the
+            // extension would otherwise service it and open an
+            // AtCoder tab nobody consumes.
+            bridge.cancel_turnstile(request_id);
             return Err(AppError::env(format!(
                 "timed out waiting for the browser Turnstile token; the atc extension must be loaded (chrome://extensions → Load unpacked → {}) and an atcoder.jp tab open\nif the extension is installed, open this URL in that browser and retry:\n{wake_url}",
                 extension_dir.display()
@@ -392,6 +396,7 @@ fn await_turnstile_remote(
             }
         }
         if Instant::now() >= deadline {
+            info.turnstile_cancel_remote(request_id);
             return Err(AppError::env(format!(
                 "timed out waiting for the browser Turnstile token; the atc extension must be loaded (chrome://extensions → Load unpacked → {}) and an atcoder.jp tab open\nif the extension is installed, open this URL in that browser and retry:\n{wake_url}",
                 extension_dir.display()
