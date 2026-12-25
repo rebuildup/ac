@@ -433,8 +433,11 @@ class Cache {
         this.cacheData.set(key, content);
     }
     get(key) {
-        if (!this.has(key)) {
-            throw new Error(`invalid key: ${key}`);
+        const expire = this.cacheExpires.get(key);
+        if (expire === undefined || Date.now() > expire) {
+            this.cacheExpires.delete(key);
+            this.cacheData.delete(key);
+            return undefined;
         }
         return this.cacheData.get(key);
     }
@@ -499,14 +502,16 @@ const StandingsWrapper$2 = class StandingsWrapper {
 const STANDINGS_CACHE_DURATION$2 = 10 * 1000;
 const cache$4 = new Cache(STANDINGS_CACHE_DURATION$2);
 async function getExtendedStandings(contestScreenName) {
-    if (!cache$4.has(contestScreenName)) {
+    let data = cache$4.get(contestScreenName);
+    if (data === undefined) {
         const result = await fetch(`https://atcoder.jp/contests/${contestScreenName}/standings/extended/json`);
         if (!result.ok) {
             throw new Error(`Failed to fetch extended standings: ${result.status}`);
         }
-        cache$4.set(contestScreenName, await result.json());
+        data = await result.json();
+        cache$4.set(contestScreenName, data);
     }
-    return new StandingsWrapper$2(cache$4.get(contestScreenName));
+    return new StandingsWrapper$2(data);
 }
 addHandler((content, path) => {
     const match = path.match(/^\/contests\/([^/]*)\/standings\/extended\/json$/);
@@ -1110,14 +1115,16 @@ const HISTORY_CACHE_DURATION = 60 * 60 * 1000;
 const cache$3 = new Cache(HISTORY_CACHE_DURATION);
 async function getHistory(userScreenName, contestType = "algorithm") {
     const key = `${userScreenName}:${contestType}`;
-    if (!cache$3.has(key)) {
+    let data = cache$3.get(key);
+    if (data === undefined) {
         const result = await fetch(`https://atcoder.jp/users/${userScreenName}/history/json?contestType=${contestType}`);
         if (!result.ok) {
             throw new Error(`Failed to fetch history: ${result.status}`);
         }
-        cache$3.set(key, await result.json());
+        data = await result.json();
+        cache$3.set(key, data);
     }
-    return new HistoriesWrapper(cache$3.get(key));
+    return new HistoriesWrapper(data);
 }
 
 // @ts-nocheck
@@ -1407,14 +1414,16 @@ class ResultsWrapper {
 const RESULTS_CACHE_DURATION = 10 * 1000;
 const cache$2 = new Cache(RESULTS_CACHE_DURATION);
 async function getResults(contestScreenName) {
-    if (!cache$2.has(contestScreenName)) {
+    let data = cache$2.get(contestScreenName);
+    if (data === undefined) {
         const result = await fetch(`https://atcoder.jp/contests/${contestScreenName}/results/json`);
         if (!result.ok) {
             throw new Error(`Failed to fetch results: ${result.status}`);
         }
-        cache$2.set(contestScreenName, await result.json());
+        data = await result.json();
+        cache$2.set(contestScreenName, data);
     }
-    return new ResultsWrapper(cache$2.get(contestScreenName));
+    return new ResultsWrapper(data);
 }
 addHandler((content, path) => {
     const match = path.match(/^\/contests\/([^/]*)\/results\/json$/);
@@ -1489,14 +1498,16 @@ const StandingsWrapper$1 = class StandingsWrapper {
 const STANDINGS_CACHE_DURATION$1 = 10 * 1000;
 const cache$1 = new Cache(STANDINGS_CACHE_DURATION$1);
 async function getStandings(contestScreenName) {
-    if (!cache$1.has(contestScreenName)) {
+    let data = cache$1.get(contestScreenName);
+    if (data === undefined) {
         const result = await fetch(`https://atcoder.jp/contests/${contestScreenName}/standings/json`);
         if (!result.ok) {
             throw new Error(`Failed to fetch standings: ${result.status}`);
         }
-        cache$1.set(contestScreenName, await result.json());
+        data = await result.json();
+        cache$1.set(contestScreenName, data);
     }
-    return new StandingsWrapper$1(cache$1.get(contestScreenName));
+    return new StandingsWrapper$1(data);
 }
 addHandler((content, path) => {
     const match = path.match(/^\/contests\/([^/]*)\/standings\/json$/);
@@ -1763,14 +1774,16 @@ const STANDINGS_CACHE_DURATION = 10 * 1000;
 const cache = new Cache(STANDINGS_CACHE_DURATION);
 async function getVirtualStandings(contestScreenName, showGhost) {
     const cacheKey = createCacheKey(contestScreenName, showGhost);
-    if (!cache.has(cacheKey)) {
+    let data = cache.get(cacheKey);
+    if (data === undefined) {
         const result = await fetch(`https://atcoder.jp/contests/${contestScreenName}/standings/virtual/json${showGhost ? "?showGhost=true" : ""}`);
         if (!result.ok) {
             throw new Error(`Failed to fetch standings: ${result.status}`);
         }
-        cache.set(cacheKey, await result.json());
+        data = await result.json();
+        cache.set(cacheKey, data);
     }
-    return new StandingsWrapper(cache.get(cacheKey));
+    return new StandingsWrapper(data);
 }
 addHandler((content, path) => {
     const match = path.match(/^\/contests\/([^/]*)\/standings\/virtual\/json(\?showGhost=true)?$/);

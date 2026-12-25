@@ -34,11 +34,11 @@ function withNow(now, fn) {
     }
 }
 
-test('unregistered key: has() false, get() throws, maps stay empty', () => {
+test('unregistered key: has() false, get() returns undefined, maps stay empty', () => {
     const Cache = loadCacheClass();
     const cache = new Cache(1000);
     assert.equal(cache.has('missing'), false);
-    assert.throws(() => cache.get('missing'), /invalid key/);
+    assert.equal(cache.get('missing'), undefined);
     assert.equal(cache.cacheExpires.size, 0);
     assert.equal(cache.cacheData.size, 0);
 });
@@ -64,13 +64,21 @@ test('boundary: entry is still valid exactly at the expiry instant', () => {
     });
 });
 
-test('expired entry: has() false, get() throws, both maps evict the key', () => {
+test('expiry between has() and get() returns undefined instead of throwing', () => {
+    const Cache = loadCacheClass();
+    const cache = new Cache(1000);
+    withNow(5000, () => cache.set('k', 'v'));
+    withNow(5999, () => assert.equal(cache.has('k'), true));
+    withNow(6001, () => assert.equal(cache.get('k'), undefined));
+});
+
+test('expired entry: has() false, get() returns undefined, both maps evict the key', () => {
     const Cache = loadCacheClass();
     const cache = new Cache(1000);
     withNow(5000, () => cache.set('k', 'old'));
     withNow(6001, () => {
         assert.equal(cache.has('k'), false);
-        assert.throws(() => cache.get('k'), /invalid key/);
+        assert.equal(cache.get('k'), undefined);
         assert.equal(cache.cacheExpires.has('k'), false);
         assert.equal(cache.cacheData.has('k'), false);
     });
@@ -91,18 +99,18 @@ test('after re-set: has() true again with the new value and extended expiry', ()
     withNow(7002, () => assert.equal(cache.has('k'), false));
 });
 
-test('every cache fetch path re-checks has() so expired entries refetch', () => {
+test('every cache fetch path reads through get() so expired entries refetch', () => {
     const src = readFileSync(MODULE, 'utf8');
     const names = [...src.matchAll(/const (cache\$?\d*) = new Cache\(/g)].map(
         (m) => m[1]
     );
     assert.ok(names.length >= 4, `expected >=4 Cache instances, got ${names.length}`);
     for (const name of names) {
-        assert.match(
-            src,
-            new RegExp(`!${name.replace('$', '\\$')}\\.has\\(`),
-            `${name} fetch path must guard on has()`
-        );
+        const start = src.indexOf(`let data = ${name}.get(`);
+        assert.notEqual(start, -1, `${name} fetch path must read through get()`);
+        const block = src.slice(start, start + 800);
+        assert.match(block, /if \(data === undefined\)/, `${name} must refetch on a cache miss`);
+        assert.match(block, /await fetch\(/, `${name} must fetch on a cache miss`);
     }
 });
 
@@ -121,6 +129,6 @@ test('expired keys in sibling caches do not affect live entries', () => {
         assert.equal(a.has('k'), true);
         assert.equal(a.get('k'), 'a1');
         assert.equal(b.has('k'), false); // b expired at 100
-        assert.throws(() => b.get('k'), /invalid key/);
+        assert.equal(b.get('k'), undefined);
     });
 });
