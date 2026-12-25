@@ -556,6 +556,31 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
   永続化が必要な表示設定はページ origin の localStorage に
   閉じる(`perf-graph` の showPerformance)。
 
+#### release-3.2.0 UX 再設計(#856–#860 / #858 監査)
+
+現行 AtCoder への適合性を実測した採否表は
+[extension-audit-3-2-0.md](extension-audit-3-2-0.md) が正本。
+release-3.2.0 での契約変更:
+
+- `#atc-status-pill` の全ページ常駐「待機」表示は廃止し、状態と
+  設定は拡張アイコン(popup/options)とページ内の最小コンテキスト
+  表示へ集約する(#857)。公式 nav・時計・フォームを隠す/覆う
+  CSS/DOM 操作は行わない。
+- `ac-predictor` と `result-notifier` は現行すべての atcoder.jp
+  ページへ注入されているため、関連ページ(contest standings・
+  `/users/<name>`・提出/結果関連)へのスコープ限定を #859 で行う。
+  無関係ページでは module DOM を一切注入しない。
+- `dropdown-tasks` と `all-open` は「問題ナビゲーション」1 UI に
+  統合する(#859)。native nav と公式リンクは維持し、複数タブを
+  開くのは明示操作のみ、20 件上限と部分失敗の表示契約は継続。
+- `/contests/<id>/submissions`・`/standings`・`/standings/virtual`
+  は過去コンテストでも `/login` へリダイレクトされる(2026-12-25
+  実測)。これらに依存する機能の実サイト検証は #597 の実
+  アカウント受入まで NOT_RUN とし、fixture 合格と区別する。
+- ブラウザ表示状態は `.atc/activities/`・`.atc/results/` の
+  読み取り専用 projection に限定し、ブラウザ独自の状態 SSOT・
+  書き込み経路は作らない(#860)。
+
 ### プラットフォーム差分
 
 - ファイルロック・atomic write はクロスプラットフォーム実装
