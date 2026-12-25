@@ -80,6 +80,18 @@ test('every catalog entry has a behavior file on disk', () => {
     }
 });
 
+test('every catalog entry declares a purpose group', () => {
+    const ctx = makeContext();
+    for (const entry of ctx.atcCatalog) {
+        assert.equal(
+            typeof entry.group,
+            'string',
+            `${entry.id} must declare a group for the options page`
+        );
+        assert.ok(entry.group.length > 0, `${entry.id} group must not be empty`);
+    }
+});
+
 test('catalog ids and behavior files correspond 1:1', () => {
     const ctx = makeContext();
     const diskIds = [

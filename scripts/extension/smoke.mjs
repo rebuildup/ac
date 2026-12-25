@@ -11,8 +11,9 @@
 //
 // This script expects that state already exists: an atcoder.jp page
 // target plus the loaded extension. It reloads the page so content
-// scripts inject, then verifies the bridge pill, the module
-// framework globals, the service worker, and the options page.
+// scripts inject, then verifies the module framework globals, the
+// absence of any permanent status element, the service worker, the
+// action popup, and the options page.
 //
 // Usage: node scripts/extension-smoke.mjs <debug-port>
 
@@ -118,11 +119,11 @@ checks.atcModules = await evaluate(client, 'typeof globalThis.atcModules', extCo
 checks.atcSettings = await evaluate(client, 'typeof globalThis.atcSettings', extContext);
 checks.atcCatalogIsArray = await evaluate(client, 'Array.isArray(globalThis.atcCatalog)', extContext);
 checks.extensionId = await evaluate(client, 'chrome.runtime.id', extContext);
-checks.pillInDom = await evaluate(client, '!!document.getElementById("atc-status-pill")');
-checks.statusPill = await evaluate(client, `(() => {
-    const el = document.getElementById('atc-status-pill');
-    return el ? el.textContent : null;
-})()`, extContext);
+checks.permanentPillAbsent = await evaluate(
+    client,
+    'document.getElementById("atc-status-pill") === null && document.getElementById("atc-status-toast") === null',
+    extContext
+);
 
 const list2 = await targets();
 const sw = list2.find(
@@ -132,7 +133,7 @@ checks.serviceWorker = sw ? sw.url : null;
 
 {
     const created = await fetch(
-        `http://127.0.0.1:${PORT}/json/new?${encodeURIComponent(`chrome-extension://${checks.extensionId}/options.html`)}`,
+        `http://127.0.0.1:${PORT}/json/new?${encodeURIComponent(`chrome-extension://${checks.extensionId}/pages/options.html`)}`,
         { method: 'PUT' }
     ).then((r) => r.json()).catch(() => null);
     if (created && created.webSocketDebuggerUrl) {
@@ -147,8 +148,28 @@ checks.serviceWorker = sw ? sw.url : null;
     }
 }
 
+// The action popup must render its state rows from the service
+// worker snapshot and the shared settings store.
+{
+    const created = await fetch(
+        `http://127.0.0.1:${PORT}/json/new?${encodeURIComponent(`chrome-extension://${checks.extensionId}/pages/popup.html`)}`,
+        { method: 'PUT' }
+    ).then((r) => r.json()).catch(() => null);
+    if (created && created.webSocketDebuggerUrl) {
+        await sleep(1000);
+        const pop = connect(created.webSocketDebuggerUrl);
+        await pop.ready;
+        checks.popupCookieState = await evaluate(pop, `document.getElementById('cookie-state')?.textContent || null`);
+        checks.popupModuleState = await evaluate(pop, `document.getElementById('module-state')?.textContent || null`);
+        pop.ws.close();
+        await fetch(`http://127.0.0.1:${PORT}/json/close/${created.id}`).catch(() => {});
+    } else {
+        checks.popupError = 'could not open popup page';
+    }
+}
+
 // Negative scope check: a non-AtCoder page must not see the content
-// script globals or the status pill.
+// script globals or any status element.
 {
     const other = await client.send('Target.createTarget', { url: 'https://example.com/' });
     await sleep(3000);
@@ -157,7 +178,10 @@ checks.serviceWorker = sw ? sw.url : null;
     if (otherPage) {
         const oc = connect(otherPage.webSocketDebuggerUrl);
         await oc.ready;
-        checks.offSitePill = await evaluate(oc, '!!document.getElementById("atc-status-pill")');
+        checks.offSiteStatusEl = await evaluate(
+            oc,
+            '!!document.getElementById("atc-status-pill") || !!document.getElementById("atc-status-toast")'
+        );
         checks.offSiteAtc = await evaluate(oc, 'typeof globalThis.atcModules');
         oc.ws.close();
         await client.send('Target.closeTarget', { targetId: other.targetId });
@@ -170,10 +194,12 @@ const ok =
     checks.atcSettings === 'object' &&
     checks.atcCatalogIsArray === true &&
     typeof checks.extensionId === 'string' &&
-    checks.pillInDom === true &&
+    checks.permanentPillAbsent === true &&
     checks.serviceWorker &&
     typeof checks.optionsVersion === 'string' &&
-    checks.offSitePill === false &&
+    typeof checks.popupCookieState === 'string' &&
+    typeof checks.popupModuleState === 'string' &&
+    checks.offSiteStatusEl === false &&
     checks.offSiteAtc === 'undefined';
 console.log(ok ? 'PASS' : 'FAIL');
 client.ws.close();

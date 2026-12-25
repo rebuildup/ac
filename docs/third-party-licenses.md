@@ -7,7 +7,7 @@ version, license) in its header comment.
 
 The canonical license notice that ships inside the exported
 extension is `src/resources/THIRD_PARTY_LICENSES.txt` (referenced
-from `options.html` and exported by `atc extension`, so it
+from `pages/options.html` and exported by `atc extension`, so it
 is also embedded in the `atc` binary via `include_str!`). This
 document summarizes the same inventory for review.
 

@@ -7,39 +7,66 @@
 //  - `atc-service=<port>.<token>`             persistent Turnstile pairing
 //  - `atc-turnstile=<port>.<token>`            wake-up ping for `atc submit`
 //
-// Also renders a minimal in-page status pill (待機 / 連携済み / 完了 /
-// エラー) driven by `atc-status` messages from the service worker.
+// Page feedback is deliberately minimal: no permanent status element
+// is rendered. A transient toast appears only while a bridge operation
+// is actually running (Turnstile mint) and disappears on its own, so
+// idle, unpaired, or disconnected states never masquerade as page
+// content. Persistent state lives in the action popup and badge.
 
 'use strict';
 
-const STATUS_LABELS = {
-    waiting: '待機',
-    connected: '連携済み',
-    challenging: 'Turnstile 認証中…',
-    done: 'Turnstile 完了（閉じてOK）',
-    error: 'エラー',
+const TOAST_LABELS = {
+    challenging: 'atc: Turnstile 認証中…',
+    done: 'atc: Turnstile 完了（閉じてOK）',
+    error: 'atc: エラー',
 };
+const TOAST_DISMISS_MS = 8000;
 
-let pill = null;
+let toast = null;
+let toastTimer = null;
 
-function ensurePill() {
-    if (pill || !document.documentElement) return pill;
-    pill = document.createElement('div');
-    pill.id = 'atc-status-pill';
-    pill.style.cssText =
-        'position:fixed;right:12px;bottom:12px;z-index:2147483647;' +
-        'padding:4px 10px;border-radius:12px;font:12px/1.4 sans-serif;' +
-        'background:#1f2328;color:#f0f6fc;opacity:.85;pointer-events:none;';
-    (document.body || document.documentElement).appendChild(pill);
-    return pill;
+function showToast(state) {
+    const label = TOAST_LABELS[state];
+    if (!label) {
+        hideToast();
+        return;
+    }
+    if (!toast && document.documentElement) {
+        toast = document.createElement('div');
+        toast.id = 'atc-status-toast';
+        toast.setAttribute('role', 'status');
+        toast.style.cssText =
+            'position:fixed;left:50%;bottom:16px;transform:translateX(-50%);' +
+            'z-index:2147483647;padding:6px 14px;border-radius:14px;' +
+            'font:13px/1.5 system-ui,sans-serif;pointer-events:none;' +
+            'background:#1f2328;color:#f0f6fc;opacity:.92;' +
+            'box-shadow:0 2px 8px rgba(0,0,0,.25);';
+        (document.body || document.documentElement).appendChild(toast);
+    }
+    if (!toast) return;
+    toast.textContent = label;
+    toast.style.background =
+        state === 'error' ? '#cf222e' : state === 'done' ? '#1a7f37' : '#1f2328';
+    if (toastTimer !== null) {
+        clearTimeout(toastTimer);
+        toastTimer = null;
+    }
+    // Terminal states dismiss themselves; 'challenging' stays until
+    // the operation resolves (done/error) or the page unloads.
+    if (state !== 'challenging') {
+        toastTimer = setTimeout(hideToast, TOAST_DISMISS_MS);
+    }
 }
 
-function setStatus(state) {
-    const el = ensurePill();
-    if (!el) return;
-    el.textContent = `atc: ${STATUS_LABELS[state] || state}`;
-    el.style.background =
-        state === 'error' ? '#cf222e' : state === 'done' ? '#1a7f37' : '#1f2328';
+function hideToast() {
+    if (toastTimer !== null) {
+        clearTimeout(toastTimer);
+        toastTimer = null;
+    }
+    if (toast) {
+        toast.remove();
+        toast = null;
+    }
 }
 
 function send(message) {
@@ -83,11 +110,10 @@ function captureFragments() {
 
 chrome.runtime.onMessage.addListener((message) => {
     if (message && message.type === 'atc-status' && typeof message.state === 'string') {
-        setStatus(message.state);
+        showToast(message.state);
     }
 });
 
-setStatus('waiting');
 captureFragments();
 window.addEventListener('hashchange', captureFragments);
 window.addEventListener('load', captureFragments);
