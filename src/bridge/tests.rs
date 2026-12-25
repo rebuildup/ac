@@ -169,12 +169,17 @@ fn ensure_stale_bridge_json_falls_back_to_owned() {
     .expect("save bridge");
     assert!(load_bridge(&project).is_some());
 
-    match ensure(&project).expect("ensure") {
-        EnsureSlot::Owned(_) => {}
+    // NOTE: port 1 is only "dead" where binding it fails (Unix
+    // privileged ports). Bridge::start reuses prev.port whenever it
+    // can bind — Windows allows low ports — so the owned bridge may
+    // legitimately keep port 1. The contract under test is that
+    // bridge.json ends up describing the live owned bridge.
+    let owned_info = match ensure(&project).expect("ensure") {
+        EnsureSlot::Owned(bridge) => bridge.info().clone(),
         EnsureSlot::Remote(_) => panic!("dead bridge.json must not yield Remote"),
-    }
-    // bridge.json now describes the live owned bridge.
+    };
     let info = load_bridge(&project).expect("bridge.json");
-    assert_ne!(info.port, 1);
+    assert_eq!(info.port, owned_info.port);
+    assert_eq!(info.service_token, owned_info.service_token);
     assert_eq!(get(&info, "/health").0, 200);
 }
