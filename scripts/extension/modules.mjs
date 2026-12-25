@@ -662,8 +662,17 @@ try {
                 60000
             );
             const capUrls = await s.newTabUrls(beforeCap);
+            // Only the synthetic task URLs prove the cap; unrelated
+            // page targets (stray tabs on a shared debug Chrome) must
+            // not count against it.
+            const capTaskRe = new RegExp(
+                `/contests/${ALL_OPEN_CONTEST}/tasks/t\\d\\d$`
+            );
+            const capTaskUrls = capUrls.filter((u) => capTaskRe.test(u));
             allOpenOut.tasks.overLimitLabel = capLabel;
-            allOpenOut.tasks.overLimitTabs = capUrls.length;
+            allOpenOut.tasks.overLimitTabs = capTaskUrls.length;
+            allOpenOut.tasks.overLimitStrayTabs =
+                capUrls.length - capTaskUrls.length;
             await s.closeNewTabs(beforeCap);
             await evaluate(s.client, `window.fetch = window.__atcOrigFetch; true`, s.ctxId);
 
@@ -996,7 +1005,7 @@ judge('allOpenClick', 'problemPageOpensTasks', allOpenOut.problemPageOpensTasks?
                 30000
             );
             out.aCrownAndClass = aOk === true;
-            const bOk = await evaluate(
+            const bOk = await waitFor(
                 client,
                 `(() => {
                     const a = document.querySelector('a[href="/users/fixture_b"]');
@@ -1005,10 +1014,11 @@ judge('allOpenClick', 'problemPageOpensTasks', allOpenOut.problemPageOpensTasks?
                     return prev && prev.tagName === 'SPAN' &&
                         !document.querySelector('img[src*="crown_bronze"]');
                 })()`,
-                ctxId
-            ).catch((e) => `ERROR: ${e.message}`);
+                ctxId,
+                30000
+            );
             out.bDotNoCrown = bOk === true;
-            const cOk = await evaluate(
+            const cOk = await waitFor(
                 client,
                 `(() => {
                     const a = document.querySelector('a[href="/users/fixture_c"]');
@@ -1016,8 +1026,9 @@ judge('allOpenClick', 'problemPageOpensTasks', allOpenOut.problemPageOpensTasks?
                     const prev = a.previousElementSibling;
                     return prev && prev.tagName === 'SPAN';
                 })()`,
-                ctxId
-            ).catch((e) => `ERROR: ${e.message}`);
+                ctxId,
+                30000
+            );
             out.cOutOfRankDot = cOk === true;
             // Teardown must remove every class/node the module added.
             await evaluate(
