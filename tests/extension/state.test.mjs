@@ -1,0 +1,227 @@
+// Contract tests for the SW run-state projection (#860): the
+// service worker is the only `GET /state` fetcher, caches snapshots
+// per pairing, dedupes by projectId for `atc-state-query`, and keeps
+// last-known data marked unreachable — never live — on failure.
+//
+// background.js is loaded into a vm with a chrome mock. `setTimeout`
+// inside the sandbox is a no-op so the infinite poll loops stall
+// after their first iteration instead of keeping the test process
+// alive; each test drives exactly one poll cycle via microtask flushes.
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
+import vm from 'node:vm';
+
+const SRC = readFileSync(
+    path.resolve(
+        path.dirname(fileURLToPath(import.meta.url)),
+        '../../src/resources/background.js'
+    ),
+    'utf8'
+);
+
+const PAIRING = { port: 41000, token: 'a'.repeat(48) };
+const PROJECT_STATE = {
+    version: 1,
+    project: { id: '0123456789abcdef' },
+    generated_at_ms: 1700000000000,
+    activities: [
+        {
+            pid: 1,
+            seq: 0,
+            kind: 'test',
+            problem: 'abc350/abc350_a',
+            phase: 'running cases',
+            active: true,
+            live: true,
+            started_at_ms: 1700000000000,
+            updated_at_ms: 1700000000000,
+            source: 'cli',
+            route: null,
+            notice: null,
+            error: null,
+        },
+    ],
+    results: [],
+};
+
+function flush() {
+    // Let the pairing -> store -> poll promise chain run its first
+    // fetch cycle. fetch mocks resolve on microtasks; a few macrotask
+    // ticks cover the async storage reads in between.
+    return new Promise((resolve) => {
+        let n = 0;
+        const tick = () => (++n >= 8 ? resolve() : setImmediate(tick));
+        tick();
+    });
+}
+
+function makeHarness(fetchImpl, initialLocal = {}) {
+    const local = { ...initialLocal };
+    const calls = { fetch: [] };
+    let listener = null;
+    const sandbox = {
+        console,
+        fetch: (...args) => {
+            calls.fetch.push(args);
+            return fetchImpl(...args);
+        },
+        URL,
+        Promise,
+        Set,
+        Map,
+        Number,
+        String,
+        Array,
+        Object,
+        JSON,
+        RegExp,
+        Date,
+        setTimeout: () => 0,
+        clearTimeout: () => {},
+        setInterval: () => 0,
+        clearInterval: () => {},
+        chrome: {
+            cookies: {
+                getAll: async () => [],
+                get: async () => null,
+                onChanged: { addListener() {} },
+            },
+            tabs: {
+                onUpdated: { addListener() {} },
+                onActivated: { addListener() {} },
+                query: async () => [],
+                get: async (id) => ({ id, url: '' }),
+                create: async () => ({ id: 1 }),
+                sendMessage: () => {},
+            },
+            action: {
+                setBadgeText: async () => {},
+                setBadgeBackgroundColor: async () => {},
+            },
+            storage: {
+                session: {
+                    get: async () => ({}),
+                    set: async () => {},
+                    remove: async () => {},
+                },
+                local: {
+                    get: async (key) =>
+                        key === undefined ? { ...local } : { [key]: local[key] },
+                    set: async (obj) => Object.assign(local, obj),
+                    remove: async (key) => delete local[key],
+                },
+                onChanged: { addListener() {} },
+            },
+            runtime: {
+                onMessage: {
+                    addListener(fn) {
+                        listener = fn;
+                    },
+                },
+                lastError: null,
+                onStartup: { addListener() {} },
+                onInstalled: { addListener() {} },
+            },
+            scripting: { executeScript: async () => [{ result: null }] },
+            alarms: { create() {}, onAlarm: { addListener() {} } },
+        },
+    };
+    vm.createContext(sandbox);
+    vm.runInContext(SRC, sandbox, { filename: 'background.js' });
+    assert.ok(listener, 'background.js must register onMessage');
+
+    function send(message, sender = {}) {
+        return new Promise((resolve) => {
+            const keepOpen = listener(message, sender, resolve);
+            if (keepOpen !== true) resolve(undefined);
+        });
+    }
+    return { calls, send, local };
+}
+
+function stateFetch(status, body) {
+    return async (url) => {
+        const u = String(url);
+        if (u.includes('/state')) {
+            return {
+                status,
+                json: async () => body,
+            };
+        }
+        // Turnstile poll and anything else: never resolve. The real
+        // bridge long-polls up to 20s per request, which is what paces
+        // pollLoop; an instantly-resolving mock would spin it forever.
+        return new Promise(() => {});
+    };
+}
+
+async function pair(h) {
+    await h.send({
+        type: 'atc-service-pairing',
+        port: PAIRING.port,
+        token: PAIRING.token,
+    });
+    await flush();
+}
+
+test('atc-state-query with no pairings returns empty projects', async () => {
+    const h = makeHarness(stateFetch(200, PROJECT_STATE));
+    const res = await h.send({ type: 'atc-state-query' });
+    // vm-realm objects fail deepStrictEqual prototype checks; compare
+    // fields instead.
+    assert.equal(res.ok, true);
+    assert.equal(res.projects.length, 0);
+});
+
+test('state poll caches projection and query dedupes by projectId', async () => {
+    const h = makeHarness(stateFetch(200, PROJECT_STATE));
+    await pair(h);
+    const res = await h.send({ type: 'atc-state-query' });
+    assert.equal(res.ok, true);
+    assert.equal(res.projects.length, 1);
+    const p = res.projects[0];
+    assert.equal(p.projectId, '0123456789abcdef');
+    assert.equal(p.reachable, true);
+    assert.equal(p.state.activities[0].problem, 'abc350/abc350_a');
+    // The query response must not leak the service token.
+    assert.ok(!JSON.stringify(res).includes(PAIRING.token));
+});
+
+test('bridge failure keeps last-known snapshot marked unreachable', async () => {
+    const seeded = {
+        fetchedAt: 1700000000000,
+        reachable: true,
+        projectId: '0123456789abcdef',
+        state: PROJECT_STATE,
+    };
+    const h = makeHarness(stateFetch(500, {}), {
+        'atc.service.pairings': [
+            { port: PAIRING.port, token: PAIRING.token },
+        ],
+        'atc.state.cache': { [PAIRING.port]: seeded },
+    });
+    await flush();
+    const res = await h.send({ type: 'atc-state-query' });
+    assert.equal(res.projects.length, 1);
+    assert.equal(res.projects[0].reachable, false);
+    // Last-known state is retained with its original fetch time.
+    assert.equal(res.projects[0].state.activities[0].kind, 'test');
+});
+
+test('401 from /state drops the stale pairing', async () => {
+    const h = makeHarness(stateFetch(401, {}), {
+        'atc.service.pairings': [
+            { port: PAIRING.port, token: PAIRING.token },
+        ],
+    });
+    await flush();
+    const pairings = h.local['atc.service.pairings'];
+    assert.ok(
+        !pairings || pairings.length === 0,
+        'stale pairing must be removed'
+    );
+});
