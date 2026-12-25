@@ -13,8 +13,12 @@ fn finish_does_not_wait_out_heartbeat() {
     };
     let started = std::time::Instant::now();
     ActivityWriter::begin(&project, "test", Some("a")).finish();
+    // The bound must stay below HEARTBEAT to prove `finish` did not
+    // wait out a full period, but thread spawn/scheduling jitter on
+    // shared CI runners can add a few hundred ms — 100ms of margin
+    // still discriminates a full-heartbeat wait.
     assert!(
-        started.elapsed() < Duration::from_millis(300),
+        started.elapsed() < HEARTBEAT.saturating_sub(Duration::from_millis(100)),
         "finish blocked {:?} on the heartbeat join",
         started.elapsed()
     );
