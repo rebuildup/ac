@@ -1,6 +1,15 @@
 //! HTTP serving layer of the loopback bridge: accept loop,
 //! request parsing, routing, and JSON responses.
+//!
+//! Turnstile jobs and session imports live in single-lock maps
+//! ([`super::Shared::turnstile_jobs`], [`super::Shared::imported`]):
+//! every read-modify-write is one synchronous critical section, so
+//! concurrent `/auth/turnstile/await` + `/auth/turnstile/result` can
+//! never observe a job that is neither pending nor answered, and a
+//! delivered answer stays re-readable until its TTL instead of being
+//! consumed before the response reaches the client.
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
@@ -10,8 +19,20 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::guard::{authorized, host_allowed, origin_allowed};
-use super::{MAX_BODY_BYTES, MAX_HEADER_BYTES, Shared};
+use super::{MAX_BODY_BYTES, MAX_HEADER_BYTES, Shared, TurnstileJob};
+use crate::activity::now_ms;
 use crate::error::{AppError, Result};
+
+/// Bridge protocol version surfaced on `/health`; peers refuse
+/// responders that do not speak it.
+pub(super) const PROTOCOL_VERSION: u32 = 1;
+/// Turnstile mint jobs expire after this — covers the 90 s client
+/// mint wait plus generous relay/extension latency, and prevents a
+/// timed-out or cancelled attempt's late answer from lingering (and
+/// being minted for) forever.
+const TURNSTILE_JOB_TTL_MS: u64 = 5 * 60 * 1000;
+/// Hard cap on live Turnstile jobs — bounds memory and mint churn.
+const MAX_TURNSTILE_JOBS: usize = 64;
 
 /// Accept loop: one thread per connection until `shutdown` is set.
 pub(super) fn serve(
@@ -103,7 +124,7 @@ fn route(
     stream: &mut TcpStream,
 ) -> Result<()> {
     match (method, path_only) {
-        ("GET", "/health") => write_json(stream, 200, &json!({"ok": true})),
+        ("GET", "/health") => route_health(state, stream),
         ("GET", "/state") => route_state(state, stream),
         ("POST", "/auth/import") => route_import(state, body, stream),
         ("GET", "/auth/session") => route_session(query, state, stream),
@@ -115,12 +136,87 @@ fn route(
     }
 }
 
+/// `GET /health`: liveness plus bridge identity — the opaque project
+/// id, protocol version, and per-instance id. Peers verifying a
+/// `Remote` slot require all three to match before trusting it.
+fn route_health(state: &Shared, stream: &mut TcpStream) -> Result<()> {
+    write_json(
+        stream,
+        200,
+        &json!({
+            "ok": true,
+            "project": crate::activity::projection::project_id(&state.project),
+            "proto": PROTOCOL_VERSION,
+            "instance": state.instance,
+        }),
+    )
+}
+
 /// `GET /state`: the read-only `.atc/` projection for the paired
-/// extension. Whitelisted fields only — see
+/// extension. Whitelisted typed fields only — see
 /// `activity::projection` for the schema and redaction contract.
 fn route_state(state: &Shared, stream: &mut TcpStream) -> Result<()> {
     let body = crate::activity::projection::project_state(&state.project);
     write_json(stream, 200, &body)
+}
+
+// --- turnstile job helpers (single-lock map) -----------------------------
+
+/// Sweeps expired jobs; called under the jobs lock by every accessor.
+fn sweep_jobs(jobs: &mut HashMap<String, TurnstileJob>) {
+    let now = now_ms();
+    jobs.retain(|_, job| now.saturating_sub(job.created_at_ms) <= TURNSTILE_JOB_TTL_MS);
+}
+
+/// Registers a mint job for `sitekey` (in-process or relayed).
+///
+/// # Errors
+/// Job map full.
+pub(super) fn register_turnstile(state: &Shared, sitekey: &str) -> Result<String> {
+    let id = super::random_token()?;
+    let mut jobs = state
+        .turnstile_jobs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    sweep_jobs(&mut jobs);
+    if jobs.len() >= MAX_TURNSTILE_JOBS {
+        return Err(AppError::env("too many pending Turnstile jobs"));
+    }
+    jobs.insert(
+        id.clone(),
+        TurnstileJob {
+            sitekey: sitekey.to_owned(),
+            answer: None,
+            created_at_ms: now_ms(),
+        },
+    );
+    Ok(id)
+}
+
+/// Peek at a job's delivered answer without consuming it.
+pub(super) fn turnstile_answer(state: &Shared, id: &str) -> Option<super::MintAnswer> {
+    let mut jobs = state
+        .turnstile_jobs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    sweep_jobs(&mut jobs);
+    jobs.get(id)?.answer.clone()
+}
+
+/// Stores the extension's answer for `id` if the job still exists.
+fn deliver_turnstile(state: &Shared, id: &str, answer: super::MintAnswer) -> bool {
+    let mut jobs = state
+        .turnstile_jobs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    sweep_jobs(&mut jobs);
+    match jobs.get_mut(id) {
+        Some(job) if job.answer.is_none() => {
+            job.answer = Some(answer);
+            true
+        }
+        _ => false,
+    }
 }
 
 /// `POST /auth/turnstile/request {sitekey}` → `{id}`: registers a
@@ -132,15 +228,8 @@ fn route_ts_request(state: &Shared, body: &[u8], stream: &mut TcpStream) -> Resu
         .and_then(|v| v.get("sitekey").and_then(Value::as_str).map(str::to_owned))
         .filter(|s| !s.is_empty());
     match sitekey {
-        Some(sitekey) => match super::random_token() {
-            Ok(id) => {
-                state
-                    .pending_turnstile
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(id.clone(), sitekey);
-                write_json(stream, 200, &json!({"id": id}))
-            }
+        Some(sitekey) => match register_turnstile(state, &sitekey) {
+            Ok(id) => write_json(stream, 200, &json!({"id": id})),
             Err(err) => write_json(stream, 500, &json!({"error": err.to_string()})),
         },
         None => write_json(stream, 400, &json!({"error": "missing sitekey"})),
@@ -148,8 +237,9 @@ fn route_ts_request(state: &Shared, body: &[u8], stream: &mut TcpStream) -> Resu
 }
 
 /// `GET /auth/turnstile/await?id=&wait_ms=`: bounded long-poll for a
-/// remotely registered job's answer. `200 {token|error}` on delivery,
-/// `204` while pending, `404` for an unknown id.
+/// remotely registered job's answer. Answers are peeked, not
+/// consumed: `200 {token|error}` on delivery (repeatable until the
+/// job TTL), `200 {}` while pending, `404` for an unknown/expired id.
 fn route_ts_await(query: &str, state: &Shared, stream: &mut TcpStream) -> Result<()> {
     let param = |key: &str| {
         query.split('&').find_map(|pair| {
@@ -167,63 +257,77 @@ fn route_ts_await(query: &str, state: &Shared, stream: &mut TcpStream) -> Result
         .min(25_000);
     let deadline = std::time::Instant::now() + Duration::from_millis(wait_ms);
     loop {
-        // Results first: `route_result` removes the pending entry
-        // before storing the answer, so a pending-miss must never
-        // mask a delivered result.
-        let answer = state
-            .results
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&id);
-        if let Some(answer) = answer {
-            state
-                .pending_turnstile
+        // Single lock: job lookup + answer read are atomic, so the
+        // result-registration path can never slip a job into the
+        // neither-pending-nor-answered gap.
+        let (exists, answer) = {
+            let mut jobs = state
+                .turnstile_jobs
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&id);
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            sweep_jobs(&mut jobs);
+            match jobs.get(&id) {
+                Some(job) => (true, job.answer.clone()),
+                None => (false, None),
+            }
+        };
+        if let Some(answer) = answer {
             return match answer {
                 Ok(token) => write_json(stream, 200, &json!({"token": token})),
                 Err(error) => write_json(stream, 200, &json!({"error": error})),
             };
         }
-        let pending = state
-            .pending_turnstile
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains_key(&id);
-        if !pending {
+        if !exists {
             return write_json(stream, 404, &json!({"error": "unknown id"}));
         }
         if std::time::Instant::now() >= deadline {
-            return write_json(stream, 204, &json!({}));
+            return write_json(stream, 200, &json!({}));
         }
         std::thread::sleep(Duration::from_millis(100));
     }
 }
 
-/// `GET /auth/session?wait_ms=`: long-poll for the session the
-/// extension imported, so `atc login` can run against a bridge owned
-/// by another process. Token-authenticated like every non-health
-/// endpoint; the value never leaves loopback.
+/// `GET /auth/session?wait_ms=&since=`: epoch-scoped long-poll for an
+/// imported session. `200 {session, epoch}` delivers the newest
+/// unconsumed import with `epoch > since` (consumed on delivery);
+/// `200 {epoch}` reports the current epoch when the wait elapses —
+/// the client re-syncs and retries. `since` is required so a caller
+/// can never accidentally accept a stale import.
 fn route_session(query: &str, state: &Shared, stream: &mut TcpStream) -> Result<()> {
-    let wait_ms = query
-        .split('&')
-        .find_map(|pair| pair.strip_prefix("wait_ms="))
+    let param = |key: &str| {
+        query.split('&').find_map(|pair| {
+            pair.strip_prefix(key)
+                .and_then(|v| v.strip_prefix('='))
+                .map(str::to_owned)
+        })
+    };
+    let Some(since) = param("since").and_then(|v| v.parse::<u64>().ok()) else {
+        return write_json(stream, 400, &json!({"error": "missing since"}));
+    };
+    let wait_ms = param("wait_ms")
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(0)
         .min(25_000);
     let deadline = std::time::Instant::now() + Duration::from_millis(wait_ms);
     loop {
-        let session = state
-            .imported
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if let Some(session) = session {
-            return write_json(stream, 200, &json!({"session": session}));
+        let delivered = {
+            let mut guard = state
+                .imported
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let fresh = matches!(&guard.pending, Some((epoch, _)) if *epoch > since);
+            if fresh { guard.pending.take() } else { None }
+        };
+        if let Some((epoch, session)) = delivered {
+            return write_json(stream, 200, &json!({"session": session, "epoch": epoch}));
         }
         if std::time::Instant::now() >= deadline {
-            return write_json(stream, 204, &json!({}));
+            let epoch = state
+                .imported
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .latest_epoch;
+            return write_json(stream, 200, &json!({"epoch": epoch}));
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -235,10 +339,12 @@ fn route_import(state: &Shared, body: &[u8], stream: &mut TcpStream) -> Result<(
         .and_then(|v| v.get("session").and_then(Value::as_str).map(str::to_owned));
     match session.filter(|s| !s.is_empty()) {
         Some(session) => {
-            *state
+            let mut guard = state
                 .imported
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(session);
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.latest_epoch += 1;
+            guard.pending = Some((guard.latest_epoch, session));
             write_json(stream, 200, &json!({"ok": true}))
         }
         None => write_json(stream, 400, &json!({"error": "missing session"})),
@@ -254,13 +360,16 @@ fn route_poll(query: &str, state: &Shared, stream: &mut TcpStream) -> Result<()>
         .min(25_000);
     let deadline = std::time::Instant::now() + Duration::from_millis(wait_ms);
     loop {
-        let pending = state
-            .pending_turnstile
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .next()
-            .map(|(id, sitekey)| (id.clone(), sitekey.clone()));
+        let pending = {
+            let mut jobs = state
+                .turnstile_jobs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            sweep_jobs(&mut jobs);
+            jobs.iter()
+                .find(|(_, job)| job.answer.is_none())
+                .map(|(id, job)| (id.clone(), job.sitekey.clone()))
+        };
         match pending {
             Some((id, sitekey)) => {
                 return write_json(stream, 200, &json!({"id": id, "sitekey": sitekey}));
@@ -290,20 +399,11 @@ fn route_result(state: &Shared, body: &[u8], stream: &mut TcpStream) -> Result<(
     });
     match parsed {
         Some((id, result)) => {
-            // Store the answer *before* clearing pending so
-            // `/auth/turnstile/await` (results-first) can never observe
-            // a job that is neither pending nor answered.
-            state
-                .results
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(id.clone(), result);
-            state
-                .pending_turnstile
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&id);
-            write_json(stream, 200, &json!({"ok": true}))
+            if deliver_turnstile(state, &id, result) {
+                write_json(stream, 200, &json!({"ok": true}))
+            } else {
+                write_json(stream, 404, &json!({"error": "unknown id"}))
+            }
         }
         None => write_json(stream, 400, &json!({"error": "missing id/token"})),
     }

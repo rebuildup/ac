@@ -68,6 +68,11 @@ fn can_launch(json: bool, stdin_tty: bool, stdout_tty: bool) -> bool {
 /// Terminal setup failures, project/state errors, I/O errors.
 pub fn run() -> Result<()> {
     let project = require_root()?;
+    // A resident TUI is a long-lived `atc` process: keep the bridge
+    // slot ensured so the extension can reach `/state` (and the
+    // Turnstile/session relays) for the whole session, not only
+    // while a worker command runs.
+    crate::bridge::ensure_state(&project);
     let guard = TerminalGuard::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))
         .map_err(|e| AppError::env(format!("terminal init failed: {e}")))?;

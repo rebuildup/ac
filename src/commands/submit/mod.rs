@@ -55,9 +55,6 @@ pub(crate) struct SubmitReport {
 pub fn run(problem: Option<&str>, language: Option<&str>, json: bool) -> Result<()> {
     let ui = Ui::detect(json);
     let root = require_root()?;
-    // Make `.atc/` run state reachable to the paired extension for
-    // the duration of this command; best-effort, never fatal.
-    crate::bridge::ensure_state(&root);
     let scope = scope_here(&root)?;
     let started = Instant::now();
     let spinner = ui.spinner("fetching submit form");
@@ -126,6 +123,11 @@ pub(crate) fn submit_solution(
     note: &(dyn Fn(&str) + Sync),
 ) -> Result<SubmitReport> {
     let problem_key = select_problem(scope, problem).ok().map(|p| p.key());
+    // Best-effort: make `.atc/` run state reachable to the paired
+    // extension while this command runs — in the shared core so CLI
+    // and TUI submits (including Turnstile-free ones) hold the same
+    // contract. Never fatal.
+    crate::bridge::ensure_state(root);
     let writer = crate::activity::ActivityWriter::begin(root, "submit", problem_key.as_deref());
     let result = submit_solution_inner(
         root,
@@ -255,6 +257,9 @@ fn submit_solution_inner(
     phase("locating submission");
     let submission_id =
         judge::discover_submission(&client, &problem, &before, &lang.name, source_len)?;
+    // The id is proven; publish it so the activity record (and the
+    // `/state` projection) can bind the official verdict exactly.
+    crate::activity::publish_submission_id(&submission_id);
     // The id is proven; verdict polling is unambiguous and may take
     // minutes, so the per-task lock is released first.
     drop(submit_lock);

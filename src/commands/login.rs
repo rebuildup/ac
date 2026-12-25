@@ -125,8 +125,14 @@ fn login_flow_inner(
     }
 
     phase("waiting for sign-in in the browser");
+    // Bind this attempt to imports delivered after now: a session
+    // imported for an earlier timed-out/superseded login is stale
+    // and must never be replayed here.
     let session = match slot.owned() {
-        Some(bridge) => bridge.wait_import(LOGIN_TIMEOUT)?,
+        Some(bridge) => {
+            let since = bridge.import_epoch();
+            bridge.wait_import(LOGIN_TIMEOUT, since)?
+        }
         None => slot.info().wait_imported_remote(LOGIN_TIMEOUT)?,
     };
     let client = Client::new(project.clone());

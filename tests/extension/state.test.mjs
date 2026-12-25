@@ -80,6 +80,7 @@ function makeHarness(fetchImpl, initialLocal = {}) {
         JSON,
         RegExp,
         Date,
+        AbortSignal,
         setTimeout: () => 0,
         clearTimeout: () => {},
         setInterval: () => 0,
@@ -192,8 +193,10 @@ test('state poll caches projection and query dedupes by projectId', async () => 
 });
 
 test('bridge failure keeps last-known snapshot marked unreachable', async () => {
+    const now = Date.now();
     const seeded = {
-        fetchedAt: 1700000000000,
+        fetchedAt: now,
+        dataAt: now,
         reachable: true,
         projectId: '0123456789abcdef',
         state: PROJECT_STATE,
@@ -212,11 +215,20 @@ test('bridge failure keeps last-known snapshot marked unreachable', async () => 
     assert.equal(res.projects[0].state.activities[0].kind, 'test');
 });
 
-test('401 from /state drops the stale pairing', async () => {
+test('401 from /state drops the stale pairing and its snapshot', async () => {
     const h = makeHarness(stateFetch(401, {}), {
         'atc.service.pairings': [
             { port: PAIRING.port, token: PAIRING.token },
         ],
+        'atc.state.cache': {
+            [PAIRING.port]: {
+                fetchedAt: Date.now(),
+                dataAt: Date.now(),
+                reachable: true,
+                projectId: '0123456789abcdef',
+                state: PROJECT_STATE,
+            },
+        },
     });
     await flush();
     const pairings = h.local['atc.service.pairings'];
@@ -224,4 +236,56 @@ test('401 from /state drops the stale pairing', async () => {
         !pairings || pairings.length === 0,
         'stale pairing must be removed'
     );
+    // The snapshot must be evicted too — no ghost project survives.
+    const res = await h.send({ type: 'atc-state-query' });
+    assert.equal(res.projects.length, 0);
+});
+
+test('pairing rotation keeps only the newest token per port', async () => {
+    const h = makeHarness(stateFetch(200, PROJECT_STATE));
+    await pair(h);
+    const NEW_TOKEN = 'b'.repeat(48);
+    await h.send({
+        type: 'atc-service-pairing',
+        port: PAIRING.port,
+        token: NEW_TOKEN,
+    });
+    await flush();
+    const pairings = h.local['atc.service.pairings'];
+    assert.equal(pairings.length, 1);
+    assert.equal(pairings[0].token, NEW_TOKEN);
+    // The rotated pairing polls with the new token.
+    const stateCalls = h.calls.fetch.filter(([url]) =>
+        String(url).includes('/state')
+    );
+    assert.ok(stateCalls.length > 0);
+    const lastHeaders = stateCalls.at(-1)[1].headers;
+    assert.equal(lastHeaders.Authorization, `Bearer ${NEW_TOKEN}`);
+});
+
+test('state query scopes by projectId', async () => {
+    const h = makeHarness(stateFetch(200, PROJECT_STATE));
+    await pair(h);
+    const all = await h.send({ type: 'atc-state-query' });
+    assert.equal(all.projects.length, 1);
+    const scoped = await h.send({
+        type: 'atc-state-query',
+        projectId: 'ffffffffffffffff',
+    });
+    assert.equal(scoped.projects.length, 0);
+    const hit = await h.send({
+        type: 'atc-state-query',
+        projectId: '0123456789abcdef',
+    });
+    assert.equal(hit.projects.length, 1);
+});
+
+test('dataAt tracks last success while fetchedAt tracks attempts', async () => {
+    const h = makeHarness(stateFetch(200, PROJECT_STATE));
+    await pair(h);
+    const res = await h.send({ type: 'atc-state-query' });
+    const first = res.projects[0];
+    assert.equal(first.reachable, true);
+    assert.ok(Number.isFinite(first.dataAt));
+    assert.ok(first.dataAt <= first.fetchedAt);
 });

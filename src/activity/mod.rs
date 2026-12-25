@@ -30,8 +30,10 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) mod projection;
 pub(crate) mod results;
+mod sweep;
 
 pub(crate) use results::{CaseResult, ProblemResults, read_results, record_submit, record_test};
+pub(crate) use sweep::{sweep_activities, sweep_records};
 
 use crate::state::{WorkspaceRoot, atomic_write};
 
@@ -55,6 +57,9 @@ thread_local! {
     static OP_SOURCE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
     /// Submission route published mid-flight by `submit`.
     static OP_ROUTE: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// Proven submission id published mid-flight by `submit`, so the
+    /// state projection can bind the official verdict precisely.
+    static OP_SUBMISSION_ID: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 /// Marks jobs started on this thread as TUI-spawned (`source: "tui"`).
@@ -68,6 +73,14 @@ pub(crate) fn set_op_source(source: &'static str) {
 /// activity write.
 pub(crate) fn publish_route(route: &str) {
     OP_ROUTE.with(|cell| *cell.borrow_mut() = Some(route.to_owned()));
+}
+
+/// Records the proven submission id for the activity file of this
+/// thread. Called by `submit` once `discover_submission` identifies
+/// the row; merged into subsequent activity writes so `/state` can
+/// correlate the official verdict to this exact job.
+pub(crate) fn publish_submission_id(id: &str) {
+    OP_SUBMISSION_ID.with(|cell| *cell.borrow_mut() = Some(id.to_owned()));
 }
 
 /// `.atc/activities/<pid>-<seq>.json` content.
@@ -106,6 +119,9 @@ pub(crate) struct Activity {
     /// Failure message of the last finished operation.
     #[serde(default)]
     pub error: Option<String>,
+    /// Proven `AtCoder` submission id once `submit` identifies it.
+    #[serde(default)]
+    pub submission_id: Option<String>,
     /// Last write time, unix ms (heartbeat target).
     #[serde(default)]
     pub updated_at_ms: u64,
@@ -134,17 +150,41 @@ pub(crate) fn now_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-/// Reads every `activities/<pid>-<seq>.json`; malformed files are
-/// skipped. Sorted by `started_at_ms` for stable display.
+/// Largest activity file read into memory — a bound against
+/// corrupt/oversized records.
+const MAX_ACTIVITY_FILE_BYTES: u64 = 512 * 1024;
+/// Directory entries scanned per `read_activities` call.
+const MAX_ACTIVITY_SCAN: usize = 8192;
+
+/// Reads every `activities/<pid>-<seq>.json`; malformed, oversized,
+/// or symlinked-outside-boundary files are skipped. Sorted by
+/// `started_at_ms` for stable display.
 #[must_use]
 pub(crate) fn read_activities(project: &WorkspaceRoot) -> Vec<ActivityRecord> {
     let mut out = Vec::new();
     let Ok(entries) = fs::read_dir(project.activities_dir()) else {
         return out;
     };
+    let mut scanned = 0usize;
     for entry in entries.flatten() {
+        scanned += 1;
+        if scanned > MAX_ACTIVITY_SCAN {
+            break;
+        }
         let path = entry.path();
+        if entry.file_type().is_ok_and(|t| t.is_symlink()) {
+            continue;
+        }
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        if project.check_state_path(&path).is_err() {
+            continue;
+        }
+        let oversized = entry
+            .metadata()
+            .map_or(true, |m| m.len() > MAX_ACTIVITY_FILE_BYTES);
+        if oversized {
             continue;
         }
         let (pid, seq) = path
@@ -186,6 +226,11 @@ fn sync_op_meta(activity: &mut Activity) {
             activity.route = Some(route);
         }
     }
+    if activity.submission_id.is_none() {
+        if let Some(id) = OP_SUBMISSION_ID.with(|cell| cell.borrow().clone()) {
+            activity.submission_id = Some(id);
+        }
+    }
 }
 
 fn write_activity(path: &Path, activity: &Activity) {
@@ -193,91 +238,6 @@ fn write_activity(path: &Path, activity: &Activity) {
         return;
     };
     let _ = atomic_write(path, &bytes, false);
-}
-
-/// Sweeps `activities/`: removes records whose heartbeat went stale
-/// (dead process) and finished records older than [`INACTIVE_TTL_MS`].
-/// Called on every [`ActivityWriter::begin`].
-pub(crate) fn sweep_activities(project: &WorkspaceRoot) {
-    let records = read_activities(project);
-    let _ = sweep_records(project, records);
-}
-
-/// Removes stale records from an already-read snapshot, sweeps
-/// `*.tmp` orphans, and returns the surviving records. Split from
-/// [`sweep_activities`] so the TUI sync loop can share one directory
-/// scan between sweeping and display.
-pub(crate) fn sweep_records(
-    project: &WorkspaceRoot,
-    mut records: Vec<ActivityRecord>,
-) -> Vec<ActivityRecord> {
-    let now = now_ms();
-    records.retain(|record| {
-        let activity = &record.activity;
-        let dead_active = activity.active && !activity_live(activity, now);
-        let old_finished =
-            !activity.active && now.saturating_sub(activity.updated_at_ms) > INACTIVE_TTL_MS;
-        if dead_active || old_finished {
-            // Never delete through a linked `activities/` — the file
-            // could live outside the workspace boundary.
-            if project
-                .check_state_path(&project.activity_file(record.pid, record.seq))
-                .is_ok()
-            {
-                let _ = fs::remove_file(project.activity_file(record.pid, record.seq));
-            }
-            false
-        } else {
-            true
-        }
-    });
-    // A linked `.atc/` makes the whole recursive tmp sweep an
-    // out-of-bounds delete; skip it entirely.
-    if project.check_state_path(&project.atc_dir).is_ok() {
-        sweep_tmp_orphans(&project.atc_dir, now, TMP_ORPHAN_MS);
-    }
-    records
-}
-
-/// Removes `*.tmp` orphans left under `.atc/` by processes killed
-/// between `atomic_write`'s temp write and rename. Recursive because
-/// every `.atc` subdirectory uses the same atomic-write pattern.
-/// `max_age_ms` bounds how old a temp file must be before removal so
-/// an in-flight write is never swept.
-pub(crate) fn sweep_tmp_orphans(dir: &Path, now: u64, max_age_ms: u64) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        // `file_type` does not follow links: a symlinked directory is
-        // never recursed into and a symlinked `*.tmp` is never
-        // deleted through — both could point outside `.atc/`.
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if file_type.is_symlink() {
-            continue;
-        }
-        if file_type.is_dir() {
-            sweep_tmp_orphans(&path, now, max_age_ms);
-            continue;
-        }
-        if path.extension().and_then(|e| e.to_str()) != Some("tmp") {
-            continue;
-        }
-        let stale = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .is_some_and(|d| {
-                now.saturating_sub(u64::try_from(d.as_millis()).unwrap_or(u64::MAX)) > max_age_ms
-            });
-        if stale {
-            let _ = fs::remove_file(&path);
-        }
-    }
 }
 
 /// Shared state between the writer and its heartbeat thread.
@@ -322,6 +282,7 @@ impl ActivityWriter {
             route: OP_ROUTE.with(|cell| cell.borrow().clone()),
             notice: None,
             error: None,
+            submission_id: OP_SUBMISSION_ID.with(|cell| cell.borrow().clone()),
             updated_at_ms: now,
         };
         let path = project.activity_file(pid, seq);
@@ -437,6 +398,11 @@ impl ActivityWriter {
             guard.activity.updated_at_ms = now_ms();
             write_activity(&self.path, &guard.activity);
         }
+        // Per-op metadata must not leak into the next operation on
+        // this thread (e.g. a TUI worker's following submit would
+        // otherwise inherit a stale submission id).
+        OP_ROUTE.with(|cell| *cell.borrow_mut() = None);
+        OP_SUBMISSION_ID.with(|cell| *cell.borrow_mut() = None);
         if let Some(handle) = self.heartbeat.take() {
             let _ = handle.join();
         }
@@ -448,28 +414,5 @@ impl Drop for ActivityWriter {
         self.shutdown();
     }
 }
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// `finish` joins the heartbeat thread; it must observe `stop`
-    /// within a sleep slice, not wait out a full HEARTBEAT period.
-    #[test]
-    fn finish_does_not_wait_out_heartbeat() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let atc_dir = dir.path().join(".atc");
-        fs::create_dir_all(&atc_dir).expect("mkdir .atc");
-        let project = WorkspaceRoot {
-            root: dir.path().to_path_buf(),
-            atc_dir,
-        };
-        let started = std::time::Instant::now();
-        ActivityWriter::begin(&project, "test", Some("a")).finish();
-        assert!(
-            started.elapsed() < Duration::from_millis(300),
-            "finish blocked {:?} on the heartbeat join",
-            started.elapsed()
-        );
-    }
-}
+mod tests;

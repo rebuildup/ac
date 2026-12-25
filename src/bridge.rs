@@ -62,16 +62,47 @@ pub struct Bridge {
 /// or the reason the mint failed.
 pub type MintAnswer = std::result::Result<String, String>;
 
+/// One Turnstile mint job registered through `request_turnstile` or
+/// the `/auth/turnstile/request` relay. `answer` stays readable after
+/// delivery until the job TTL sweeps it, so a relay client whose
+/// response was lost can re-fetch the same answer instead of seeing
+/// a spurious 404.
+pub struct TurnstileJob {
+    /// Sitekey the extension must mint against.
+    pub sitekey: String,
+    /// Delivered answer, once the extension responds.
+    pub answer: Option<MintAnswer>,
+    /// Registration time, unix ms — drives the job TTL sweep.
+    pub created_at_ms: u64,
+}
+
+/// Imported-session slot. `latest_epoch` counts every `/auth/import`
+/// delivery; `pending` holds the newest unconsumed `(epoch, session)`.
+/// A login attempt only accepts imports with `epoch > since`, so a
+/// session delivered for an earlier (timed-out or superseded) attempt
+/// can never be replayed into a new one.
+#[derive(Default)]
+pub struct ImportSlot {
+    /// Monotonic import counter — never reused.
+    pub latest_epoch: u64,
+    /// Newest unconsumed import.
+    pub pending: Option<(u64, String)>,
+}
+
 /// Mutable bridge state shared with connection threads.
 pub struct Shared {
     /// Workspace this bridge serves; `/state` projects its `.atc/`.
     pub project: WorkspaceRoot,
-    /// Pending Turnstile mint requests: id → sitekey.
-    pub pending_turnstile: Mutex<HashMap<String, String>>,
-    /// Minted tokens (or mint errors) keyed by request id.
-    pub results: Mutex<HashMap<String, MintAnswer>>,
-    /// Session imported by the extension.
-    pub imported: Mutex<Option<String>>,
+    /// Turnstile mint jobs keyed by request id. One map under one
+    /// lock so answer registration and pending checks are a single
+    /// synchronous boundary — no await/poll race can observe a job
+    /// that is neither pending nor answered.
+    pub turnstile_jobs: Mutex<HashMap<String, TurnstileJob>>,
+    /// Session imported by the extension, epoch-scoped per attempt.
+    pub imported: Mutex<ImportSlot>,
+    /// Random per-`Bridge::start` instance id, surfaced on `/health`
+    /// so peers can detect an owner change across restarts.
+    pub instance: String,
 }
 
 impl Bridge {
@@ -137,9 +168,9 @@ impl Bridge {
         save_bridge(project, &info)?;
         let state = Arc::new(Shared {
             project: project.clone(),
-            pending_turnstile: Mutex::new(HashMap::new()),
-            results: Mutex::new(HashMap::new()),
-            imported: Mutex::new(None),
+            turnstile_jobs: Mutex::new(HashMap::new()),
+            imported: Mutex::new(ImportSlot::default()),
+            instance: random_token()?,
         });
         let shutdown = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&shutdown);
@@ -162,72 +193,74 @@ impl Bridge {
         &self.info
     }
 
-    /// Waits up to `timeout` for an imported session cookie.
+    /// Current import epoch — pass as `since` to [`Self::wait_import`]
+    /// so only sessions delivered *during this attempt* are accepted.
+    #[must_use]
+    pub fn import_epoch(&self) -> u64 {
+        self.state
+            .imported
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .latest_epoch
+    }
+
+    /// Waits up to `timeout` for an imported session cookie delivered
+    /// after epoch `since`. Consumes the pending import on delivery;
+    /// imports at or before `since` are stale for this attempt and
+    /// never returned.
     ///
     /// # Errors
     ///
     /// Timeout.
-    pub fn wait_import(&self, timeout: Duration) -> Result<String> {
-        wait_for(&self.state.imported, timeout, "browser session")
+    pub fn wait_import(&self, timeout: Duration, since: u64) -> Result<String> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            {
+                let mut guard = self
+                    .state
+                    .imported
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // Take only when fresh *for this attempt*; a pending
+                // import at or before `since` may still be fresh for
+                // an earlier concurrent waiter, so it is left in
+                // place (the next import overwrites it anyway).
+                let fresh = matches!(&guard.pending, Some((epoch, _)) if *epoch > since);
+                if fresh {
+                    if let Some((_, session)) = guard.pending.take() {
+                        return Ok(session);
+                    }
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(AppError::env(
+                    "timed out waiting for browser session; run `atc login` again",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
     }
 
     /// Registers a Turnstile mint request for `sitekey`; returns its id.
     ///
     /// # Errors
     ///
-    /// Token generation failure.
+    /// Token generation failure or the job map being full.
     pub fn request_turnstile(&self, sitekey: &str) -> Result<String> {
-        let id = random_token()?;
-        self.state
-            .pending_turnstile
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id.clone(), sitekey.to_owned());
-        Ok(id)
+        http::register_turnstile(&self.state, sitekey)
     }
 
-    /// Takes the extension's answer for `id`, if any. Removes both the
-    /// pending request and the stored result; non-blocking.
+    /// Reads the extension's answer for `id`, if any. Peek semantics:
+    /// the answer stays until the job TTL sweeps it, so a caller that
+    /// loses the result can re-read it; non-blocking.
     pub fn take_turnstile(&self, id: &str) -> Option<MintAnswer> {
-        let result = self
-            .state
-            .results
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(id);
-        if result.is_some() {
-            self.state
-                .pending_turnstile
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(id);
-        }
-        result
+        http::turnstile_answer(&self.state, id)
     }
 }
 
 impl Drop for Bridge {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Relaxed);
-    }
-}
-
-fn wait_for(cell: &Mutex<Option<String>>, timeout: Duration, what: &str) -> Result<String> {
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        if let Some(value) = cell
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-        {
-            return Ok(value);
-        }
-        if std::time::Instant::now() >= deadline {
-            return Err(AppError::env(format!(
-                "timed out waiting for {what}; run `atc login` again"
-            )));
-        }
-        std::thread::sleep(Duration::from_millis(200));
     }
 }
 

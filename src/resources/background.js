@@ -21,7 +21,11 @@ const PAIRING_TTL_MS = 15 * 60 * 1000;
 const POLL_WAIT_MS = 20000;
 const POLL_ERROR_BACKOFF_MS = 5000;
 const KEEPALIVE_ALARM = 'atc-service-keepalive';
-const activePolls = new Set();
+// port -> pairing token of the running loop. Keyed by generation,
+// not just port: when a fresh `atc` run rotates the service token,
+// the new pairing's loop must start immediately instead of waiting
+// for the stale loop to notice and exit.
+const activePolls = new Map();
 
 const BADGE = {
     synced: { text: 'AC', color: '#2da44e' },
@@ -228,10 +232,13 @@ async function readServicePairings() {
 }
 
 async function storeServicePairing(port, token) {
-    const pairings = await readServicePairings();
-    if (pairings.some((p) => p.port === port && p.token === token)) {
-        return;
-    }
+    // One pairing per port: a fresh `atc` run rotates the service
+    // token, and the newest pairing is the only valid generation —
+    // keeping the stale one would let an old stateLoop/pollLoop
+    // resurrect a dead credential.
+    const pairings = (await readServicePairings()).filter(
+        (p) => p.port !== port
+    );
     pairings.push({ port, token });
     try {
         await chrome.storage.local.set({ [SERVICE_PAIRINGS_KEY]: pairings });
@@ -240,9 +247,11 @@ async function storeServicePairing(port, token) {
     }
 }
 
-async function removeServicePairing(port) {
+async function removeServicePairing(port, token) {
     const pairings = await readServicePairings();
-    const kept = pairings.filter((p) => p.port !== port);
+    const kept = pairings.filter(
+        (p) => !(p.port === port && (token === undefined || p.token === token))
+    );
     if (kept.length === pairings.length) {
         return;
     }
@@ -254,10 +263,10 @@ async function removeServicePairing(port) {
 }
 
 async function pollLoop(pairing) {
-    if (activePolls.has(pairing.port)) {
+    if (activePolls.get(pairing.port) === pairing.token) {
         return;
     }
-    activePolls.add(pairing.port);
+    activePolls.set(pairing.port, pairing.token);
     try {
         for (;;) {
             const current = await readServicePairings();
@@ -275,8 +284,10 @@ async function pollLoop(pairing) {
                 } else if (response.status === 401) {
                     // Bridge rotated its service token; this pairing is
                     // stale and can never succeed — drop it so a fresh
-                    // `atc submit` re-pairs.
-                    await removeServicePairing(pairing.port);
+                    // `atc submit` re-pairs. Only this generation's
+                    // credential is removed; a newer pairing for the
+                    // same port survives.
+                    await removeServicePairing(pairing.port, pairing.token);
                     return;
                 } else if (response.status !== 204) {
                     await sleep(POLL_ERROR_BACKOFF_MS);
@@ -292,7 +303,9 @@ async function pollLoop(pairing) {
             }
         }
     } finally {
-        activePolls.delete(pairing.port);
+        if (activePolls.get(pairing.port) === pairing.token) {
+            activePolls.delete(pairing.port);
+        }
     }
 }
 
@@ -317,8 +330,18 @@ function startServicePolling() {
 const STATE_POLL_MS = 3000;
 const STATE_CACHE_KEY = 'atc.state.cache';
 const STATE_ERROR_BACKOFF_MS = 5000;
-const activeStatePolls = new Set();
-// port -> { projectId, fetchedAt, reachable, state }
+// Bound on a single `/state` fetch — loopback should answer in ms,
+// so a hung bridge thread must not stall the poll loop forever.
+const STATE_FETCH_TIMEOUT_MS = 4000;
+// Cached snapshots older than this are dropped at load: a bridge
+// that has been gone for days must not resurrect as "last known".
+const STATE_CACHE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+// port -> pairing token of the running state loop (see activePolls).
+const activeStatePolls = new Map();
+// port -> { projectId, fetchedAt, dataAt, reachable, state }
+//   fetchedAt: last poll *attempt* (success or failure)
+//   dataAt:    last successful projection — the only timestamp
+//              consumers may treat as "state as of"
 const stateCache = new Map();
 
 async function readStateCache() {
@@ -329,17 +352,36 @@ async function readStateCache() {
             return {};
         }
         const out = {};
+        const now = Date.now();
         for (const [port, entry] of Object.entries(entries)) {
             if (
-                entry &&
-                typeof entry.projectId === 'string' &&
-                Number.isFinite(entry.fetchedAt) &&
-                typeof entry.reachable === 'boolean' &&
-                entry.state &&
-                typeof entry.state === 'object'
+                !entry ||
+                typeof entry.projectId !== 'string' ||
+                !Number.isFinite(entry.fetchedAt) ||
+                now - entry.fetchedAt > STATE_CACHE_MAX_AGE_MS ||
+                typeof entry.reachable !== 'boolean'
             ) {
-                out[port] = entry;
+                continue;
             }
+            // A cached projection must belong to the project it is
+            // filed under — a port recycled by a different workspace
+            // must not inherit the old project's snapshot.
+            const stateProject =
+                entry.state && entry.state.project
+                    ? entry.state.project.id
+                    : null;
+            if (stateProject !== null && stateProject !== entry.projectId) {
+                continue;
+            }
+            // Legacy entries predate `dataAt`: reachable snapshots
+            // were fetched at fetchedAt; unreachable ones have no
+            // trustworthy data time.
+            const dataAt = Number.isFinite(entry.dataAt)
+                ? entry.dataAt
+                : entry.reachable
+                  ? entry.fetchedAt
+                  : null;
+            out[port] = { ...entry, dataAt };
         }
         return out;
     } catch (error) {
@@ -351,11 +393,23 @@ async function readStateCache() {
 async function writeStateCache(port, entry) {
     try {
         const all = await readStateCache();
-        all[port] = entry;
+        if (entry) {
+            all[port] = entry;
+        } else {
+            delete all[port];
+        }
         await chrome.storage.local.set({ [STATE_CACHE_KEY]: all });
     } catch (error) {
         console.warn('[atc-state] cannot write cache', error);
     }
+}
+
+// Evicts a port's snapshot everywhere — called when its pairing is
+// gone so `atc-state-query` never serves a project nothing can
+// reach anymore.
+async function dropStateCache(port) {
+    stateCache.delete(port);
+    await writeStateCache(port, null);
 }
 
 async function loadStateCache() {
@@ -363,12 +417,23 @@ async function loadStateCache() {
     for (const [port, entry] of Object.entries(entries)) {
         stateCache.set(Number(port), entry);
     }
+    // Snapshots whose pairing no longer exists are unreachable
+    // forever — prune them instead of serving ghosts after a
+    // service-worker restart.
+    const pairings = await readServicePairings();
+    const paired = new Set(pairings.map((p) => p.port));
+    for (const port of [...stateCache.keys()]) {
+        if (!paired.has(port)) {
+            await dropStateCache(port);
+        }
+    }
 }
 
-function snapshotFor(reachable, state, projectId) {
+function snapshotFor(reachable, state, projectId, dataAt) {
     return {
         projectId,
         fetchedAt: Date.now(),
+        dataAt: dataAt ?? null,
         reachable,
         state: state || null,
     };
@@ -388,10 +453,10 @@ async function persistState(port, entry, force, lastPersistAt) {
 }
 
 async function stateLoop(pairing) {
-    if (activeStatePolls.has(pairing.port)) {
+    if (activeStatePolls.get(pairing.port) === pairing.token) {
         return;
     }
-    activeStatePolls.add(pairing.port);
+    activeStatePolls.set(pairing.port, pairing.token);
     let lastPersistAt = 0;
     try {
         for (;;) {
@@ -401,6 +466,13 @@ async function stateLoop(pairing) {
                     (p) => p.port === pairing.port && p.token === pairing.token
                 )
             ) {
+                // Pairing rotated or was removed. If a *newer*
+                // generation for this port exists, its own loop owns
+                // the snapshot now — leave it alone; only evict when
+                // nothing can reach the bridge anymore.
+                if (!current.some((p) => p.port === pairing.port)) {
+                    await dropStateCache(pairing.port);
+                }
                 return;
             }
             const previous = stateCache.get(pairing.port);
@@ -412,6 +484,7 @@ async function stateLoop(pairing) {
                         headers: {
                             Authorization: `Bearer ${pairing.token}`,
                         },
+                        signal: AbortSignal.timeout(STATE_FETCH_TIMEOUT_MS),
                     }
                 );
                 if (response.status === 200) {
@@ -419,7 +492,12 @@ async function stateLoop(pairing) {
                     const projectId =
                         state && state.project ? state.project.id : null;
                     if (typeof projectId === 'string') {
-                        const entry = snapshotFor(true, state, projectId);
+                        const entry = snapshotFor(
+                            true,
+                            state,
+                            projectId,
+                            Date.now()
+                        );
                         stateCache.set(pairing.port, entry);
                         lastPersistAt = await persistState(
                             pairing.port,
@@ -428,8 +506,8 @@ async function stateLoop(pairing) {
                             lastPersistAt
                         );
                     } else if (previous) {
-                        // Malformed projection: keep last-known, mark
-                        // unreachable rather than trusting garbage.
+                        // Malformed projection: keep last-known data
+                        // and its dataAt, mark unreachable.
                         const entry = {
                             ...previous,
                             reachable: false,
@@ -445,8 +523,15 @@ async function stateLoop(pairing) {
                     }
                 } else if (response.status === 401) {
                     // Bridge rotated its service token; same handling
-                    // as the Turnstile poll — drop the stale pairing.
-                    await removeServicePairing(pairing.port);
+                    // as the Turnstile poll — drop only this
+                    // generation's pairing and snapshot.
+                    await removeServicePairing(pairing.port, pairing.token);
+                    const stillPaired = (await readServicePairings()).some(
+                        (p) => p.port === pairing.port
+                    );
+                    if (!stillPaired) {
+                        await dropStateCache(pairing.port);
+                    }
                     return;
                 } else {
                     wait = STATE_ERROR_BACKOFF_MS;
@@ -466,8 +551,9 @@ async function stateLoop(pairing) {
                     }
                 }
             } catch {
-                // Bridge down between commands: keep last-known and
-                // retry — the snapshot stays marked unreachable.
+                // Bridge down between commands or fetch timed out:
+                // keep last-known data (and its dataAt) marked
+                // unreachable, and retry.
                 wait = STATE_ERROR_BACKOFF_MS;
                 if (previous && previous.reachable) {
                     const entry = {
@@ -487,23 +573,28 @@ async function stateLoop(pairing) {
             await sleep(wait);
         }
     } finally {
-        activeStatePolls.delete(pairing.port);
+        if (activeStatePolls.get(pairing.port) === pairing.token) {
+            activeStatePolls.delete(pairing.port);
+        }
     }
 }
 
 // `atc-state-query` → latest snapshots, deduplicated by projectId
 // (several pairings can front the same project; freshest wins).
-// Never includes tokens, ports, or paths — only what /state itself
+// Optional `projectId` scopes the answer to one project. Never
+// includes tokens, ports, or paths — only what /state itself
 // already exposes plus reachability metadata.
-function stateQuery(sendResponse) {
+function stateQuery(sendResponse, projectId) {
     const byProject = new Map();
     for (const entry of stateCache.values()) {
         if (!entry.projectId) continue;
+        if (projectId && entry.projectId !== projectId) continue;
         const prev = byProject.get(entry.projectId);
         if (!prev || entry.fetchedAt > prev.fetchedAt) {
             byProject.set(entry.projectId, {
                 projectId: entry.projectId,
                 fetchedAt: entry.fetchedAt,
+                dataAt: entry.dataAt ?? null,
                 reachable: entry.reachable,
                 state: entry.state,
             });
@@ -1108,7 +1199,9 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         return false;
     }
     if (message.type === 'atc-state-query') {
-        stateQuery(sendResponse);
+        const projectId =
+            typeof message.projectId === 'string' ? message.projectId : null;
+        stateQuery(sendResponse, projectId);
         return false;
     }
     return false;
