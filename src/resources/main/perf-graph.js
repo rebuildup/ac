@@ -1205,11 +1205,20 @@
                     `https://atcoder.jp/users/${username}/history/json${fetchParam}`
                 );
                 const json = await jsonResponse.json();
+                // OFF or a newer boot while the fetches were in
+                // flight: bail before the next fetch or any shared
+                // state (htmlPerfMap / rawJsonData) is touched.
+                if (stale()) return;
 
                 const textResponse = await fetchWithRetry(
                     `https://atcoder.jp/users/${username}/history${fetchParam}`
                 );
                 const text = await textResponse.text();
+                // Same guard before the first mutation below; a stale
+                // response must never overwrite the live generation's
+                // data or trigger its render (including the
+                // missing-history branch).
+                if (stale()) return;
 
                 const historyEl = parser.parseFromString(text, 'text/html').getElementById('history');
                 if (!historyEl) {
@@ -1261,7 +1270,10 @@
 
             const onLoad = () => {
                 setTimeout(() => {
-                    myCustomInit();
+                    // The listener is removed on teardown but an
+                    // already-scheduled callback can still fire;
+                    // never render for a stale generation.
+                    if (!stale()) myCustomInit();
                 }, 100);
             };
             window.addEventListener('load', onLoad);

@@ -159,6 +159,8 @@ const PROBE_CHECKS = {
     'perfgraphRace.stagesStable': (v) => v === true,
     'perfgraphRace.singleRender': (v) => v === true,
     'perfgraphRace.moduleBack': (v) => v === true,
+    'perfgraphRace.liveDataRendered': (v) => v === true,
+    'perfgraphRace.delayedLoadGuarded': (v) => v === true,
     'estimator.estimatorEnabled': (v) => v === true,
     'estimator.uiMatchesEngine': (v) => v === true,
     'estimator.ratingAnchor': (v) => v === true,
@@ -500,16 +502,25 @@ async function openAndReload(url) {
 }
 
 // 4b. perf-graph OFF->ON race: hold the module's history fetches in
-//     the MAIN world, cycle the module off and on while they are in
-//     flight, then release them. A stale generation must not render,
-//     register timers/listeners, or leave extra stages behind.
+//     the MAIN world, cycle the module through three generations,
+//     then release responses in NEW->OLD order carrying DIFFERENT
+//     data. A stale generation must not render, register
+//     timers/listeners, overwrite the live generation's
+//     htmlPerfMap/rawJsonData, or run the missing-history /
+//     delayed-onLoad continuations.
 {
     const { target, client } = await openAndReload(
         'https://atcoder.jp/users/tourist?graph=rating'
     );
     const ctxId = await isolatedContext(client);
     const out = { url: target.url, contextFound: ctxId !== null };
-    for (const name of ['stagesStable', 'singleRender', 'moduleBack']) {
+    for (const name of [
+        'stagesStable',
+        'singleRender',
+        'moduleBack',
+        'liveDataRendered',
+        'delayedLoadGuarded',
+    ]) {
         expectProbe('perfgraphRace', name);
     }
     if (ctxId !== null) {
@@ -527,32 +538,77 @@ async function openAndReload(url) {
             const defId = await mainContext(client);
             out.contexts = { isolated: ctxId2 !== null, main: defId !== null };
             if (ctxId2 !== null && defId !== null) {
-                // Hold history fetches and count createjs.Stage
-                // constructions from this point on.
+                // Hold history fetches (resolver entries, not thunks),
+                // count createjs.Stage constructions, and seed a
+                // synthetic rating_history whose ContestName only the
+                // fake JSON/HTML payloads below can match. perfText
+                // inside stageStatus then reveals which generation's
+                // data actually rendered.
                 const armed = await evaluate(
                     client,
                     `(() => {
-                        // The module fetches history/json then
-                        // history sequentially, so at most one fetch
-                        // per boot is in flight; the hold flag gates
-                        // whether new fetches are captured.
-                        window.__atcRace = { held: [], stages: 0, counting: false, hold: true };
-                        const origFetch = window.fetch.bind(window);
+                        window.rating_history = [{
+                            ContestName: 'FAKE_B', NewRating: 2000,
+                            OldRating: 1900, EndTime: 1700000000, Place: 1,
+                        }];
+                        window.__atcRace = {
+                            held: [], stages: 0, counting: true,
+                            hold: true, origFetch: window.fetch.bind(window),
+                            payloads: {
+                                bJson: { j: [{ ContestName: 'FAKE_B', IsRated: true, NewRating: 2000, OldRating: 1900, EndTime: 1700000000, Place: 1 }] },
+                                bHtml: { t: '<html><body><div id="history"><table><tbody><tr><td>x</td><td><a>FAKE_B</a></td><td>x</td><td>x</td><td>222</td></tr></tbody></table></div></body></html>' },
+                                aJson: { j: [{ ContestName: 'FAKE_A', IsRated: true, NewRating: 1500, OldRating: 1400, EndTime: 1600000000, Place: 5 }] },
+                                missHtml: { t: '<html><body><div>no history table</div></body></html>' },
+                            },
+                        };
+                        const origFetch = window.__atcRace.origFetch;
                         window.fetch = (url, opts) => {
                             const u = String(url);
                             if (window.__atcRace.hold && u.includes('/users/') && u.includes('/history')) {
                                 return new Promise((resolve, reject) => {
-                                    window.__atcRace.held.push(() =>
-                                        origFetch(url, opts).then(resolve, reject)
-                                    );
+                                    window.__atcRace.held.push({
+                                        url: u,
+                                        resolve: (v) => resolve(v),
+                                        release: () => origFetch(url, opts).then(resolve, reject),
+                                    });
                                 });
                             }
                             return origFetch(url, opts);
                         };
+                        window.__atcRace.respond = (i, kind) => {
+                            const p = window.__atcRace.payloads[kind];
+                            const h = window.__atcRace.held[i];
+                            h.done = true;
+                            h.resolve({
+                                ok: true, status: 200,
+                                json: async () => p.j,
+                                text: async () => p.t,
+                            });
+                        };
+                        window.__atcRace.statusText = () => {
+                            const out = [];
+                            const walk = (node) => {
+                                if (!node) return;
+                                if (typeof node.text === 'string' && node.text) out.push(node.text);
+                                const ch = node.children || [];
+                                for (const c of ch) walk(c);
+                            };
+                            walk(window.__atcPerfStageStatus);
+                            return out.join('|');
+                        };
                         const OrigStage = window.createjs && window.createjs.Stage;
                         if (OrigStage) {
                             window.createjs.Stage = function (...args) {
-                                if (window.__atcRace.counting) {
+                                // Count only module-owned canvases: a
+                                // synthetic 'load' dispatch also
+                                // retriggers the OFFICIAL graph, whose
+                                // Stage constructions are not ours.
+                                const c = args[0];
+                                if (
+                                    c &&
+                                    (c.id === 'atcPerfGraphCanvas' ||
+                                        c.id === 'atcPerfStatusCanvas')
+                                ) {
                                     window.__atcRace.stages += 1;
                                 }
                                 return new OrigStage(...args);
@@ -570,52 +626,77 @@ async function openAndReload(url) {
                         `atcSettings.setModule('perf-graph', { enabled: ${enabled} })`,
                         ctxId2
                     );
-                // ON: boot starts, its first history fetch is held.
+                // g1 boots and its json fetch is held.
                 await setMod(true);
-                const heldSeen = await waitFor(
+                const h1 = await waitFor(
                     client,
                     `window.__atcRace && window.__atcRace.held.length >= 1`,
                     defId,
                     60000
                 );
-                out.firstBootHeld = heldSeen === true;
-                // OFF mid-flight, then ON again: the stale fetch and
-                // the new boot's fetch are both held (sequential
-                // fetches mean one in flight per boot).
+                out.boot1Held = h1 === true;
+                // OFF->ON g2: g2's json fetch is held too.
                 await setMod(false);
                 await sleep(1500);
                 await setMod(true);
-                const heldSeen2 = await waitFor(
+                const h2 = await waitFor(
                     client,
                     `window.__atcRace && window.__atcRace.held.length >= 2`,
                     defId,
                     60000
                 );
-                out.secondBootHeld = heldSeen2 === true;
-                // Release every held fetch and stop holding new ones;
-                // only the live generation may render (one
-                // myCustomInit = 2 stages).
-                await evaluate(
+                out.boot2Held = h2 === true;
+                // Resolve g2's json while g2 is still the live
+                // generation: it passes the post-json stale check and
+                // issues its text fetch, which stays held.
+                await evaluate(client, `window.__atcRace.respond(1, 'aJson')`, defId);
+                const h3 = await waitFor(
                     client,
-                    `(() => {
-                        window.__atcRace.counting = true;
-                        window.__atcRace.hold = false;
-                        const fns = window.__atcRace.held.splice(0);
-                        for (const fn of fns) fn();
-                        return fns.length;
-                    })()`,
-                    defId
+                    `window.__atcRace && window.__atcRace.held.length >= 3`,
+                    defId,
+                    30000
                 );
+                out.g2TextHeld = h3 === true;
+                // OFF->ON g3 (the generation that will render).
+                await setMod(false);
+                await sleep(1500);
+                await setMod(true);
+                const h4 = await waitFor(
+                    client,
+                    `window.__atcRace && window.__atcRace.held.length >= 4`,
+                    defId,
+                    60000
+                );
+                out.boot3Held = h4 === true;
+                // Release NEW generation first: g3 json (idx3) then
+                // g3 text (idx4) carrying dataset B (perf 222).
+                await evaluate(client, `window.__atcRace.respond(3, 'bJson')`, defId);
+                const h5 = await waitFor(
+                    client,
+                    `window.__atcRace && window.__atcRace.held.length >= 5`,
+                    defId,
+                    30000
+                );
+                out.g3TextHeld = h5 === true;
+                await evaluate(client, `window.__atcRace.respond(4, 'bHtml')`, defId);
+                // The render is proven by the status text itself:
+                // perfText shows 'perf: 222' for dataset B.
                 const drawn = await waitFor(
                     client,
-                    `!!(window.__atcPerfStageGraph && window.__atcPerfStageGraph.numChildren > 10)`,
+                    `window.__atcRace.statusText().includes('perf: 222')`,
                     defId,
                     90000
                 );
                 out.rendered = drawn === true;
-                // Let onLoad(+100ms)/watchTimer(300ms) windows pass, then
-                // confirm the stage count did not keep growing.
-                await sleep(3000);
+                // Now release the STALE generations, newest first:
+                // g2's in-flight text fetch resolves with a document
+                // MISSING #history (its myCustomInit branch must stay
+                // guarded), then g1's still-pending json resolves and
+                // must bail at the first post-await stale check.
+                await evaluate(client, `window.__atcRace.respond(2, 'missHtml')`, defId);
+                await sleep(1000);
+                await evaluate(client, `window.__atcRace.respond(0, 'aJson')`, defId);
+                await sleep(2000);
                 const stages = await evaluate(
                     client,
                     `window.__atcRace.stages`,
@@ -629,11 +710,63 @@ async function openAndReload(url) {
                     defId
                 ).catch((e) => `ERROR: ${e.message}`);
                 out.stages2 = stages2;
-                out.moduleBack = await evaluate(
+                // Which dataset rendered? perfText inside stageStatus
+                // shows 'perf: <Performance>' for the last history
+                // entry; B must be 222, A would be 111 or empty.
+                out.stageStatusText = await evaluate(
                     client,
-                    `!!(window.__atcPerfStageGraph && document.getElementById('onoffButton'))`,
+                    `window.__atcRace.statusText()`,
                     defId
                 ).catch((e) => `ERROR: ${e.message}`);
+                out.liveDataRendered =
+                    typeof out.stageStatusText === 'string' &&
+                    out.stageStatusText.includes('perf: 222') &&
+                    !out.stageStatusText.includes('111');
+                // Delayed onLoad callback: dispatch 'load' (schedules
+                // the +100ms myCustomInit), then cycle the module
+                // OFF->ON synchronously through onConfig so the
+                // pending callback belongs to a stale generation.
+                // hold stays true, so the new boot's fetches remain
+                // held and cannot render during the check window.
+                await evaluate(
+                    client,
+                    `(() => {
+                        window.dispatchEvent(new Event('load'));
+                        const m = window.__atcMainModules['perf-graph'];
+                        m.onConfig({ enabled: false });
+                        m.onConfig({ enabled: true });
+                        return 'cycled';
+                    })()`,
+                    defId
+                );
+                await sleep(400);
+                const stagesAfterLoad = await evaluate(
+                    client,
+                    `window.__atcRace.stages`,
+                    defId
+                ).catch((e) => `ERROR: ${e.message}`);
+                out.stagesAfterLoad = stagesAfterLoad;
+                out.delayedLoadGuarded = stagesAfterLoad === 2;
+                // Release the re-booted generation's held fetches
+                // through to the real network; the module must come
+                // back with stage + button.
+                await evaluate(
+                    client,
+                    `(() => {
+                        window.__atcRace.hold = false;
+                        const hs = window.__atcRace.held.splice(0);
+                        for (const h of hs) if (!h.done) h.release();
+                        return hs.length;
+                    })()`,
+                    defId
+                );
+                const back = await waitFor(
+                    client,
+                    `!!(window.__atcPerfStageGraph && document.getElementById('onoffButton'))`,
+                    defId,
+                    90000
+                );
+                out.moduleBack = back === true;
             }
         } catch (error) {
             out.error = error.message;
@@ -655,6 +788,12 @@ async function openAndReload(url) {
         out.stages === out.stages2 && typeof out.stages === 'number'
     );
     judge('perfgraphRace', 'moduleBack', out.moduleBack === true);
+    judge('perfgraphRace', 'liveDataRendered', out.liveDataRendered === true);
+    judge(
+        'perfgraphRace',
+        'delayedLoadGuarded',
+        out.delayedLoadGuarded === true
+    );
     console.log('--- perfgraphRace ---');
     console.log(JSON.stringify(out, null, 2));
     client.ws.close();
