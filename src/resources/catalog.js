@@ -66,6 +66,9 @@ globalThis.atcCatalog = [
             '自分の提出の判定が確定したときページ上に通知を表示します',
         group: 'contest',
         defaultEnabled: true,
+        // Only contest pages can host the submissions/me status
+        // feed the module polls; nothing to do elsewhere.
+        urlPrefixes: ['/contests/'],
     },
     {
         id: 'difficulty-display',
@@ -83,6 +86,10 @@ globalThis.atcCatalog = [
             '順位表・ユーザーページ・問題ページに推定パフォーマンス/レートを表示します（非公式予測）。full は拡張順位表・バーチャル対応、minimal は順位表のみ',
         group: 'analysis',
         defaultEnabled: true,
+        // Scoped to contest + user pages only: the estimator must
+        // never appear on the contests index, login, settings, or
+        // other unrelated atcoder.jp pages (audit #858).
+        urlPrefixes: ['/contests/', '/users/'],
         modes: [
             { id: 'full', label: 'フル（拡張順位表・バーチャル含む）' },
             { id: 'minimal', label: 'ミニマル（順位表のみ）' },

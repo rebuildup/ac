@@ -108,6 +108,26 @@ test('catalog ids and behavior files correspond 1:1', () => {
     assert.deepEqual(diskIds, catalogIds);
 });
 
+test('every module declares an explicit page scope', () => {
+    // Audit #858: an empty urlPrefixes means "every atcoder.jp page"
+    // and produced over-broad injection (ac-predictor estimator on the
+    // contests index/login, result-notifier everywhere). Every module
+    // must name the path prefixes it may run under.
+    const ctx = makeContext();
+    for (const entry of ctx.atcCatalog) {
+        assert.ok(
+            Array.isArray(entry.urlPrefixes) && entry.urlPrefixes.length > 0,
+            `${entry.id} must declare non-empty urlPrefixes`
+        );
+        for (const prefix of entry.urlPrefixes) {
+            assert.ok(
+                typeof prefix === 'string' && prefix.startsWith('/'),
+                `${entry.id} urlPrefix must be a path prefix, got ${prefix}`
+            );
+        }
+    }
+});
+
 test('manifest content_scripts covers isolated modules only', () => {
     const manifest = JSON.parse(load('manifest.json'));
     const scriptList = manifest.content_scripts[0].js;
