@@ -330,6 +330,21 @@ fn ensure_prefers_remote_when_bridge_alive() {
 }
 
 #[test]
+fn a_closed_loopback_port_does_not_wait_for_the_http_deadline() {
+    let socket = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = socket.local_addr().unwrap().port();
+    drop(socket);
+
+    let start = std::time::Instant::now();
+    assert!(!super::bridge_alive(port));
+    assert!(
+        start.elapsed() < std::time::Duration::from_millis(1250),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
 fn ensure_stale_bridge_json_falls_back_to_owned() {
     let (_dir, project) = temp_project();
     // bridge.json points at a port nothing listens on.
