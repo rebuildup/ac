@@ -19,6 +19,7 @@ mod project;
 mod selection;
 pub(crate) mod update;
 
+pub(crate) use declaration::exact_version;
 pub(crate) use project::{ContestEnv, initialize};
 
 const BUNDLED_LIST_URL: &str =
@@ -160,6 +161,88 @@ impl Cache {
                     .is_some_and(|age| age < REFRESH_AFTER_SECS)
         })
     }
+}
+
+pub(crate) struct DoctorExpectation {
+    pub official: String,
+    pub collection: String,
+    pub confirmed: bool,
+    pub source: String,
+}
+
+pub(crate) fn doctor_expectation(root: &WorkspaceRoot) -> Result<DoctorExpectation> {
+    let settings = project::Settings::read(root)?;
+    let cache = Cache::read(root)?;
+    let (known, _) = cache.selected();
+    let confirmed = cache.fresh(now()?).is_some();
+    let source = cache.verified.as_ref().map_or_else(
+        || format!("bundled snapshot, {}", known.sources.definition_url),
+        |verified| {
+            format!(
+                "{} (checked at Unix {})",
+                known.sources.definition_url, verified.checked_at
+            )
+        },
+    );
+    let collection = settings.toolchain.unwrap_or_else(|| {
+        if settings.bundled {
+            bundled().version
+        } else {
+            known.version.clone()
+        }
+    });
+    Ok(DoctorExpectation {
+        official: known.version,
+        collection,
+        confirmed,
+        source,
+    })
+}
+
+/// The configuration's expected manifest and lock for diagnostics only.
+pub(crate) fn expected_cargo_files(
+    root: &WorkspaceRoot,
+    package_name: &str,
+) -> Result<(toml_edit::DocumentMut, Option<toml_edit::DocumentMut>)> {
+    let settings = project::Settings::read(root)?;
+    let snapshot = if settings.bundled {
+        bundled()
+    } else {
+        Cache::read(root)?.selected().0
+    };
+    snapshot.validate()?;
+    let original = declaration::document(&snapshot.manifest, "construction manifest")?;
+    let dependencies = settings.dependencies(&original["dependencies"])?;
+    let custom = dependencies
+        .as_table_like()
+        .is_some_and(|table| !table.is_empty())
+        && dependencies.to_string() != original["dependencies"].to_string();
+    if custom {
+        let mut desired = toml_edit::DocumentMut::new();
+        desired["dependencies"] = dependencies;
+        return Ok((desired, None));
+    }
+    let ContestEnv(files) = ContestEnv::resolve(&snapshot, &settings, package_name, |_| {
+        Err(invalid("diagnostics do not resolve a new lockfile"))
+    })?;
+    let lock = declaration::document(&files.lockfile, "expected contest lockfile")?;
+    Ok((files.manifest, Some(lock)))
+}
+
+pub(crate) fn lock_matches_selection(
+    manifest: &toml_edit::DocumentMut,
+    desired: &toml_edit::DocumentMut,
+    actual_lock: &str,
+) -> Result<()> {
+    let package = declaration::table(manifest, "package")?;
+    let field = |name| {
+        package
+            .get(name)
+            .and_then(toml_edit::Item::as_str)
+            .ok_or_else(|| invalid(format!("missing package {name}")))
+    };
+    let direct = declaration::dependency_versions(declaration::table(desired, "dependencies")?)?;
+    lock::validate(actual_lock, (field("name")?, field("version")?), &direct)
 }
 
 /// Selects the environment for a new contest. All upstream work runs before

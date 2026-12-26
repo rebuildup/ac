@@ -144,6 +144,8 @@ CLI と TUI のコンテスト全体・単問 join、Watch-Join は同じ雛形�
 
 新規コンテストは公式 Rust 環境で生成されます。ワークスペースの `.atc/rust.toml` で版や edition、依存の利用を設定できます。[設定と取得手順](docs/rust-environment.md#ワークスペース設定)
 
+コンテスト内で `atc doctor` を実行すると、要求される Rust/Cargo と現在の環境で選ばれた版を確認できます。
+
 ### Cargo だけで実行する
 
 `abc350/` に移動し、入力を渡して標準出力を確認します。親の `.atc/` や `atc` コマンドは不要です。

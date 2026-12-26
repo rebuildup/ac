@@ -250,3 +250,23 @@ fn refresh_failure_retains_good_cache_and_distinguishes_first_offline_use() {
         good.verified.unwrap().checked_at
     );
 }
+
+#[test]
+fn doctor_reads_custom_dependency_expectations_without_resolving_a_lock() {
+    let workspace = tempfile::tempdir().unwrap();
+    let root = WorkspaceRoot {
+        root: workspace.path().to_owned(),
+        atc_dir: workspace.path().join(".atc"),
+    };
+    std::fs::create_dir(&root.atc_dir).unwrap();
+    std::fs::write(
+        root.atc_dir.join("rust.toml"),
+        "snapshot = \"bundled\"\ndependencies = [\"proconio\"]\n",
+    )
+    .unwrap();
+
+    let (manifest, lock) = expected_cargo_files(&root, "abc081").unwrap();
+    assert!(manifest["dependencies"].get("proconio").is_some());
+    assert!(manifest["dependencies"].get("itertools").is_none());
+    assert!(lock.is_none());
+}

@@ -62,6 +62,10 @@ fn check_settings_file(path: &Path) -> Result<()> {
 }
 
 impl Settings {
+    pub(super) fn dependencies(&self, official: &Item) -> Result<Item> {
+        self.selection.manifest(official, &self.overrides)
+    }
+
     pub(super) fn read(root: &WorkspaceRoot) -> Result<Self> {
         let path = root.atc_dir.join(SETTINGS);
         crate::workspace::boundary::reject_linked_components(&root.root, &path)?;
@@ -150,9 +154,7 @@ impl ContestEnv {
         contest["package"]["version"] = value("0.1.0");
         contest["package"]["edition"] = value(edition);
         contest["workspace"] = Item::Table(Table::new());
-        let dependencies = settings
-            .selection
-            .manifest(&manifest["dependencies"], &settings.overrides)?;
+        let dependencies = settings.dependencies(&manifest["dependencies"])?;
         let direct = declaration::dependency_versions(
             dependencies
                 .as_table_like()

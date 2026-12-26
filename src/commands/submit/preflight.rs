@@ -92,6 +92,7 @@ impl SubmitPlan {
 
 pub(super) fn read_source(problem: &ProblemRef) -> Result<String> {
     problem.verify_files().map_err(not_sent)?;
+    crate::commands::doctor::check_rust_override(&problem.package).map_err(not_sent)?;
     if read_problem(&problem.cases_dir()).map_err(not_sent)? != *problem {
         return Err(not_sent(AppError::usage(
             "local problem metadata changed; select the problem again",

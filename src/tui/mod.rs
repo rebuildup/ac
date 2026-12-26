@@ -298,6 +298,7 @@ mod tests {
             ok: false,
             warn: true,
             detail: "missing".to_owned(),
+            data: None,
         };
         let row = doctor_row(&check);
         assert_eq!(row.status, "warn");
@@ -307,6 +308,7 @@ mod tests {
             ok: true,
             warn: false,
             detail: String::new(),
+            data: None,
         };
         assert_eq!(doctor_row(&ok).status, "ok");
     }
