@@ -80,6 +80,7 @@ dependencies = [
  "tempfile",
  "toml_edit",
  "ureq",
+ "url",
 ]
 
 [[package]]
