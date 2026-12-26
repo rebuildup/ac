@@ -250,6 +250,7 @@ mod tests {
             ProblemResults {
                 test: Some(TestResultFile {
                     all_pass: true,
+                    provenance: None,
                     updated_at_ms: 0,
                     cases: vec![CaseResult {
                         case: 1,

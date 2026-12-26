@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::{Bridge, bridge_alive};
+use super::{Bridge, bridge_alive, loopback_probe_agent};
 use crate::error::{AppError, Result};
 use crate::state::{BridgeInfo, WorkspaceRoot, load_bridge};
 
@@ -120,7 +120,8 @@ fn remote_verified(project: &WorkspaceRoot, info: &BridgeInfo) -> bool {
     // `/health` is a liveness probe on the hot path of every command:
     // it gets a short timeout so a wedged responder cannot stall
     // CLI/TUI for the full relay timeout.
-    let result = ureq::get(&format!("http://127.0.0.1:{}/health", info.port))
+    let result = loopback_probe_agent()
+        .get(&format!("http://127.0.0.1:{}/health", info.port))
         .timeout(Duration::from_secs(3))
         .set("Authorization", &format!("Bearer {}", info.service_token))
         .call();

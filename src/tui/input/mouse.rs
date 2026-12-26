@@ -130,11 +130,7 @@ fn run_footer_action(state: &mut AppState, action: FooterAction) {
         FooterAction::Quit => state.quit = true,
         FooterAction::ToggleFollow => state.toggle_follow(),
         FooterAction::Test => spawn_selected(state, JobKind::Test),
-        FooterAction::Submit => {
-            if state.selected_entry().is_some() {
-                state.overlay = Overlay::SubmitConfirm;
-            }
-        }
+        FooterAction::Submit => super::open_submit(state),
         FooterAction::Get => spawn_selected(state, JobKind::Get),
         FooterAction::Open => open_selected(state),
     }
