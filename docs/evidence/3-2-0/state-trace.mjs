@@ -51,13 +51,17 @@ const ATC = process.argv[2]
     : null;
 const CDP = process.argv[3];
 const KEEP = process.argv.includes('--keep');
+// Negative-control flag: skip the projB `t` keystroke so the
+// required TUI-live check MUST fail (nonzero exit). Used to prove
+// the trace cannot pass on an empty DOM.
+const NO_TUI_KEY = process.argv.includes('--no-tui-key');
 const WORK_PARENT =
     process.argv[4] && !process.argv[4].startsWith('--')
         ? path.resolve(process.argv[4])
         : tmpdir();
 if (!ATC || !CDP) {
     console.error(
-        'usage: node state-trace.mjs <atc-bin> <cdp-port> [workdir] [--keep]'
+        'usage: node state-trace.mjs <atc-bin> <cdp-port> [workdir] [--keep] [--no-tui-key]'
     );
     process.exit(2);
 }
@@ -324,6 +328,34 @@ async function activate(targetId) {
     );
 }
 
+// Single /state fetch against a published bridge; null on any
+// failure so callers can wrap it in waitFor.
+async function fetchStateJson(info) {
+    try {
+        const r = await fetch(`http://127.0.0.1:${info.port}/state`, {
+            headers: { Authorization: `Bearer ${info.state_token}` },
+            signal: AbortSignal.timeout(5000),
+        });
+        return r.ok ? await r.json() : null;
+    } catch {
+        return null;
+    }
+}
+
+// True when the projection carries a live activity for
+// contest/task from the given job source.
+function hasLiveActivity(state, problem, source) {
+    return !!(
+        state &&
+        (state.activities || []).some(
+            (a) =>
+                a.problem === problem &&
+                a.live === true &&
+                (source === undefined || a.source === source)
+        )
+    );
+}
+
 // Merges a synthetic submit record into a REAL `atc test` result
 // file. `atc submit` requires AtCoder, so judge verdicts cannot be
 // produced offline — the test/sample half of the record stays 100%
@@ -367,7 +399,7 @@ async function main() {
     // per-case timeout, so stay under it).
     contestPackage(projA, 'abc350', 'a', 'abc350_a', 40000, false);
     contestPackage(projA, 'abc350', 'b', 'abc350_b', 4000, true);
-    contestPackage(projB, 'abc350', 'a', 'abc350_a', 25000, false);
+    contestPackage(projB, 'abc350', 'a', 'abc350_a', 28000, false);
 
     // Fixture session handles (NOT real credentials).
     writeJson(path.join(projA, '.atc', 'credentials', 'session.json'), {
@@ -383,16 +415,24 @@ async function main() {
 
     // --- bridges first ---------------------------------------------
     // The TUI processes own the bridges. projB gets a real `t`
-    // keystroke (sent ~20s in) → its only problem (abc350_a) runs a
-    // real TUI-sourced test job.
+    // keystroke delayed to ~50s so its TUI-sourced test job is live
+    // exactly while the ambiguity section runs (TUI per-case timeout
+    // is 30s; the job also spends time building the fixture package).
     //
     // Ordering contract: CLI `atc test` also runs `ensure_state` —
     // the FULL bridge ensure — so it joins the bridge election. It
     // must only start AFTER the TUI bridge is published and the
     // pages have paired; otherwise a short-lived CLI can win the
-    // election, die with the bridge, and 401-drop the pairing.
+    // election, die with the bridge, and 401-drop the pairing. All
+    // browser/extension preparation likewise completes BEFORE the
+    // jobs start, so their ~40s live windows are spent on assertions
+    // instead of setup.
     launchTui(projA);
-    launchTui(projB, 't', 20000);
+    if (NO_TUI_KEY) {
+        launchTui(projB);
+    } else {
+        launchTui(projB, 't', 50000);
+    }
     const infoA = await waitFor(() => {
         try {
             return bridgeInfo(projA);
@@ -414,19 +454,12 @@ async function main() {
     // bridge.json is published before the listener is guaranteed
     // ready — retry the first /state fetch instead of racing it.
     const stateA = await waitFor(async () => {
-        try {
-            const r = await fetch(`http://127.0.0.1:${infoA.port}/state`, {
-                headers: { Authorization: `Bearer ${infoA.state_token}` },
-                signal: AbortSignal.timeout(5000),
-            });
-            return r.ok ? await r.json() : null;
-        } catch {
-            return null;
-        }
+        const s = await fetchStateJson(infoA);
+        return s && s.project && s.project.account ? s : null;
     }, 20000, 500);
     check(
         '/state serves TUI-owned bridge projection',
-        !!(stateA && stateA.project && stateA.project.account),
+        !!stateA,
         `account=${stateA?.project?.account}`
     );
 
@@ -460,37 +493,13 @@ async function main() {
     await activate(p1.target.id);
     await sleep(16000); // pair + first /state poll + run-status refresh
 
-    // --- real CLI runs (post-pairing; they adopt the TUI bridge) ---
-    // `abc350_b` finishes quickly (real WA result + finished
-    // activity for the p3 negative); `abc350_a` stays live through
-    // the browser phase (~45s incl. build).
-    const testB = runCliTest(path.join(projA, 'abc350'), 'abc350_b');
-    const testBExit = new Promise((res) => testB.on('exit', (c) => res(c)));
-    const testA1 = runCliTest(path.join(projA, 'abc350'), 'abc350_a', [
-        '--timeout',
-        '60',
-    ]);
-    const testA1Exit = new Promise((res) =>
-        testA1.on('exit', (c) => res(c))
-    );
-    await sleep(12000); // job start + first live activities
-
-    // 1. Multi-project ambiguity: both bridges claim abc350/abc350_a
-    //    (projA CLI live job + projB TUI job/result) → NOTHING.
-    const chipsAmb = await chipTexts(p1.page);
-    check(
-        'multi-project ambiguity suppresses the chip',
-        chipsAmb.length === 0,
-        `${chipsAmb.length} chip(s) while 2 projects claim the problem`
-    );
-
-    // 2. Popup while both bridges live: explicit project selection,
-    //    account labels, and a LIVE `.prob.live`/`.jobs` row. The
-    //    live assert selects projA — its CLI `atc test` job has a
-    //    ~45s window, much wider than projB's ~30s TUI job.
-    let popup = null;
+    // --- extension + popup preparation (BEFORE any CLI job) --------
+    // Extension discovery can take tens of seconds while the SW
+    // wakes; doing it here keeps the live-job windows below intact.
     const extId = await discoverExtensionId();
     check('extension id discovered', !!extId, extId || 'no atc SW target');
+    let popup = null;
+    let optionsPage = null;
     const pickProject = async (frag) =>
         popup.page.eval(`(() => {
             const s = document.getElementById('project-select');
@@ -500,6 +509,24 @@ async function main() {
             s.dispatchEvent(new Event('change'));
             return o.value;
         })()`);
+    // Unscoped project list as the SW serves it — used both for the
+    // account-label check and to prove both live claims exist in SW
+    // state before the page-side ambiguity assertion.
+    const queryProjects = `(() => {
+        const live = (p, src) => (p.state && p.state.activities || []).some(a =>
+            a.problem === 'abc350/abc350_a' && a.live === true &&
+            (src === undefined || a.source === src));
+        return chrome.runtime.sendMessage({ type: 'atc-state-query' }).then(r =>
+            (r && r.projects || []).map(p => ({
+                account: p.state && p.state.project && p.state.project.account,
+                reachable: p.reachable,
+                liveA: live(p), tuiA: live(p, 'tui'), cliA: live(p, 'cli'),
+            })));
+    })()`;
+    const queryLiveClaims = async () =>
+        popup
+            ? popup.page.eval(queryProjects)
+            : Promise.resolve([]);
     if (extId) {
         popup = await openExtensionPage(extId, 'pages/popup.html');
         pages.push(popup);
@@ -520,19 +547,6 @@ async function main() {
             return { opts, conn };
         })()`);
         console.log('  popup:', JSON.stringify(popupInfo).slice(0, 300));
-        // Diagnostic: the unscoped project list the SW actually
-        // serves — pairing/fetch problems show up here directly.
-        const diag = await popup.page.eval(`(async () => {
-            const r = await chrome.runtime.sendMessage({ type: 'atc-state-query' });
-            return (r && r.projects || []).map(p => ({
-                id: p.projectId && p.projectId.slice(0, 8),
-                reachable: p.reachable,
-                account: p.state && p.state.project && p.state.project.account,
-                acts: (p.state && p.state.activities || []).map(a => a.problem + ':' + a.live),
-                results: (p.state && p.state.results || []).map(r => r.problem),
-            }));
-        })()`);
-        console.log('  state-query:', JSON.stringify(diag).slice(0, 1200));
         check(
             'popup lists both paired projects with accounts',
             Array.isArray(popupInfo.opts) &&
@@ -541,6 +555,89 @@ async function main() {
                 popupInfo.opts.some((o) => o.t.includes('fixture_user_b')),
             JSON.stringify(popupInfo.opts.map((o) => o.t))
         );
+        optionsPage = await openExtensionPage(extId, 'pages/options.html');
+        pages.push(optionsPage);
+    }
+
+    // --- real CLI runs (post-pairing + post-prep; they adopt the
+    //     TUI-owned bridge via verify, never rotate its token) -------
+    // `abc350_b` finishes quickly (real WA result + finished
+    // activity for the p3 negative); `abc350_a` stays live through
+    // the browser phase (~40s cases + build).
+    const testB = runCliTest(path.join(projA, 'abc350'), 'abc350_b');
+    const testBExit = new Promise((res) => testB.on('exit', (c) => res(c)));
+    const testA1 = runCliTest(path.join(projA, 'abc350'), 'abc350_a', [
+        '--timeout',
+        '60',
+    ]);
+    const testA1Exit = new Promise((res) =>
+        testA1.on('exit', (c) => res(c))
+    );
+    await sleep(10000); // job start + first live activities
+
+    // 1. Required live state BEFORE judging the DOM: projB must show
+    //    a real TUI-sourced live activity and projA a real
+    //    CLI-sourced one on abc350/abc350_a. Without both claims, an
+    //    empty chip area proves nothing.
+    const stateB = await waitFor(async () => {
+        const s = await fetchStateJson(infoB);
+        return hasLiveActivity(s, 'abc350/abc350_a', 'tui') ? s : null;
+    }, 90000, 1000);
+    check(
+        'projB /state shows a live TUI-sourced job on abc350_a',
+        !!stateB,
+        `live=${JSON.stringify((stateB?.activities || []).filter(a => a.problem === 'abc350/abc350_a').map(a => ({live: a.live, source: a.source})))}`
+    );
+    const stateA2 = await waitFor(async () => {
+        const s = await fetchStateJson(infoA);
+        return hasLiveActivity(s, 'abc350/abc350_a', 'cli') ? s : null;
+    }, 90000, 1000);
+    check(
+        'projA /state shows a live CLI-sourced job on abc350_a',
+        !!stateA2,
+        `live=${JSON.stringify((stateA2?.activities || []).filter(a => a.problem === 'abc350/abc350_a').map(a => ({live: a.live, source: a.source})))}`
+    );
+
+    // SW-side confirmation through the popup's unscoped query: both
+    // reachable projects claim abc350_a right now — one via the real
+    // TUI job, one via the real CLI job.
+    const claims = await queryLiveClaims();
+    console.log('  live claims:', JSON.stringify(claims).slice(0, 400));
+    check(
+        'SW state holds live abc350_a claims from both projects',
+        claims.length >= 2 &&
+            claims.some((p) => p.reachable && p.tuiA) &&
+            claims.some((p) => p.reachable && p.cliA),
+        JSON.stringify(claims)
+    );
+
+    // 2. Multi-project ambiguity: force p1 through a fresh poll
+    //    cycle AFTER the claims are confirmed live in SW state, then
+    //    judge. Zero chips can now only mean suppression — and the
+    //    claims are re-checked afterwards so a job ending mid-check
+    //    cannot masquerade as ambiguity either.
+    await p1.page.send('Page.reload');
+    await sleep(6000); // re-pair + immediate poll + render
+    const chipsAmb = await chipTexts(p1.page);
+    const claimsAfter = await queryLiveClaims();
+    check(
+        'multi-project ambiguity suppresses the chip',
+        chipsAmb.length === 0,
+        `${chipsAmb.length} chip(s) while 2 projects claim the problem`
+    );
+    check(
+        'both live claims still present at the ambiguity assert',
+        claimsAfter.length >= 2 &&
+            claimsAfter.some((p) => p.reachable && p.tuiA) &&
+            claimsAfter.some((p) => p.reachable && p.cliA),
+        JSON.stringify(claimsAfter)
+    );
+
+    // 3. Popup live rows: pick projA — its CLI `atc test` job has a
+    //    ~40s window — and require `.prob.live` with `.jobs`; then
+    //    pick projB (the project the disconnect check kills) and
+    //    confirm it reports connected.
+    if (extId) {
         // Pick projA first: its live CLI job must render
         // `.prob.live` with a `.jobs` list BEFORE any disconnect —
         // the post-kill check asserts the same nodes VANISH.
@@ -570,9 +667,46 @@ async function main() {
                 connB
             );
         }
+        // Same-row before/after on the SAME project: while projB is
+        // selected and its real TUI job is live, capture its live
+        // row; then kill projB's bridge and require that same row to
+        // vanish on the popup's own refresh interval.
+        const liveBefore = await waitFor(async () => {
+            const d = await popup.page.eval(`(() => ({
+                probLive: document.querySelectorAll('#runstate-body .prob.live').length,
+                jobs: document.querySelectorAll('#runstate-body .jobs li').length,
+            }))()`);
+            return d.probLive >= 1 && d.jobs >= 1 ? d : null;
+        }, 30000, 1000);
+        check(
+            'popup shows projB live job row before disconnect',
+            !!liveBefore,
+            JSON.stringify(liveBefore)
+        );
+        killTui(tuis[1], 'SIGTERM');
+        await activate(popup.target.id); // popup interval needs visibility
+        await sleep(7000); // popup 4s interval + SW unreachable mark
+        const connAfter = await popup.page.eval(
+            `document.getElementById('runstate-conn')?.textContent || ''`
+        );
+        check(
+            'popup refreshes live while open (bridge loss → 最終既知)',
+            typeof connAfter === 'string' && connAfter.includes('最終既知'),
+            connAfter
+        );
+        const deadDom = await popup.page.eval(`(() => ({
+            probLive: document.querySelectorAll('#runstate-body .prob.live').length,
+            jobs: document.querySelectorAll('#runstate-body .jobs').length,
+        }))()`);
+        check(
+            'popup live job rows vanish after bridge loss',
+            deadDom.probLive === 0 && deadDom.jobs === 0,
+            JSON.stringify(deadDom)
+        );
     }
 
-    // 3. `abc350_b` real result must exist before the p3 checks;
+
+    // 4. `abc350_b` real result must exist before the p3 checks;
     //    merge the synthetic submit fixture (atc submit needs
     //    AtCoder — offline impossible, judge records stay fixtures).
     const testBCode = await Promise.race([
@@ -591,10 +725,9 @@ async function main() {
     }
 
     // 4. Strict ON→OFF→ON on p3 — a UNIQUE-match page, so the OFF
-    //    assertion cannot be masked by ambiguity suppression.
-    if (extId) {
-        const optionsPage = await openExtensionPage(extId, 'pages/options.html');
-        pages.push(optionsPage);
+    //    assertion cannot be masked by ambiguity suppression. The
+    //    options page was already opened during prep.
+    if (extId && optionsPage) {
         const setEnabled = (on) =>
             optionsPage.page.eval(`(async (on) => {
                 const cur = await chrome.storage.local.get('atc.settings');
@@ -672,40 +805,19 @@ async function main() {
         '60',
     ]);
 
-    // 6. Resolve ambiguity AND prove popup live refresh: kill projB's
-    //    TUI → bridge dies → the still-open popup (projB selected)
-    //    must flip to 最終既知 on its own interval AND lose
-    //    `.prob.live`/`.jobs`.
-    killTui(tuis[1], 'SIGTERM');
-    if (popup) {
-        await activate(popup.target.id); // popup interval needs visibility
-        await sleep(7000); // popup 4s interval + SW unreachable mark
-        const connAfter = await popup.page.eval(
-            `document.getElementById('runstate-conn')?.textContent || ''`
-        );
-        check(
-            'popup refreshes live while open (bridge loss → 最終既知)',
-            typeof connAfter === 'string' && connAfter.includes('最終既知'),
-            connAfter
-        );
-        const deadDom = await popup.page.eval(`(() => ({
-            probLive: document.querySelectorAll('#runstate-body .prob.live').length,
-            jobs: document.querySelectorAll('#runstate-body .jobs').length,
-        }))()`);
-        check(
-            'popup live job rows vanish after bridge loss',
-            deadDom.probLive === 0 && deadDom.jobs === 0,
-            JSON.stringify(deadDom)
-        );
-    }
-    // Now give p1 visibility back and let its poll render the chip —
-    // projA's second real test is live AND its first result recorded.
+    // 6. Ambiguity is already resolved (projB's bridge was killed in
+    //    section 3). Give p1 visibility back and let its poll render
+    //    the chip — projA's second real test is live AND its first
+    //    result recorded.
     await activate(p1.target.id);
     await sleep(10000); // visibilitychange poll + SW cache settle
+    // Wait specifically for the live claim: the recorded result
+    // renders a chip immediately, long before test2's activity
+    // reaches the page — any-chip matching would judge too early.
     const chipsLive = await waitFor(async () => {
         const n = await chipTexts(p1.page);
-        return n.length === 1 ? n : null;
-    }, 75000, 2000);
+        return n.length === 1 && n[0].includes('実行中') ? n : null;
+    }, 70000, 2000);
     console.log('  live chips:', chipsLive);
     check(
         'chip appears once ambiguity resolves',

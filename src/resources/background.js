@@ -277,6 +277,27 @@ async function deliver(cookie, pairing) {
     }
 }
 
+// AtCoder issues `REVEL_SESSION` to anonymous visitors too, so a
+// present cookie proves nothing: only a session that still
+// authenticates against `/settings` may complete a login attempt.
+// Delivering the anonymous value would consume the trial and make
+// `atc login` fail its own credential verification.
+async function sessionCookieAuthenticated() {
+    try {
+        const response = await fetch('https://atcoder.jp/settings', {
+            credentials: 'include',
+            redirect: 'follow',
+        });
+        if (!response.ok) {
+            return false;
+        }
+        // Anonymous sessions are redirected to the login page.
+        return new URL(response.url).pathname !== '/login';
+    } catch {
+        return false;
+    }
+}
+
 async function attemptDelivery() {
     const pairings = await readLoginPairings();
     if (pairings.length === 0) {
@@ -296,6 +317,12 @@ async function attemptDelivery() {
         return;
     }
     if (!cookie) {
+        return;
+    }
+    if (!(await sessionCookieAuthenticated())) {
+        console.info(
+            '[atc-login] REVEL_SESSION present but not authenticated; waiting for sign-in'
+        );
         return;
     }
     for (const pairing of pairings) {
@@ -1608,23 +1635,38 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         const senderUrl =
             (_sender && (_sender.url || (_sender.tab && _sender.tab.url))) ||
             '';
-        if (senderUrl.startsWith('chrome-extension://')) {
-            // Extension pages (popup/options) are the explicit
-            // all-projects selection surface.
-            const projectId =
-                typeof message.projectId === 'string' ? message.projectId : null;
-            stateQuery(sendResponse, projectId);
-        } else {
-            const scope = senderScope(senderUrl);
-            if (!scope) {
-                // Non-contest AtCoder pages (or non-AtCoder senders)
-                // get an empty scope — never the full projection.
-                sendResponse({ ok: true, scope: null, entries: [] });
-            } else {
-                scopedStateQuery(sendResponse, scope);
+        // This message may be the event that woke a cold worker:
+        // stateCache is empty until loadStateCache() resolves, so
+        // answering synchronously would drop the persisted
+        // last-known snapshot entirely. Wait for the restore — the
+        // channel stays open via the `true` return.
+        const answer = () => {
+            try {
+                if (senderUrl.startsWith('chrome-extension://')) {
+                    // Extension pages (popup/options) are the explicit
+                    // all-projects selection surface.
+                    const projectId =
+                        typeof message.projectId === 'string'
+                            ? message.projectId
+                            : null;
+                    stateQuery(sendResponse, projectId);
+                } else {
+                    const scope = senderScope(senderUrl);
+                    if (!scope) {
+                        // Non-contest AtCoder pages (or non-AtCoder
+                        // senders) get an empty scope — never the full
+                        // projection.
+                        sendResponse({ ok: true, scope: null, entries: [] });
+                    } else {
+                        scopedStateQuery(sendResponse, scope);
+                    }
+                }
+            } catch {
+                sendResponse({ ok: false });
             }
-        }
-        return false;
+        };
+        stateCacheReady.then(answer, answer);
+        return true;
     }
     return false;
 });
@@ -1650,4 +1692,8 @@ if (chrome.alarms) {
 }
 chrome.runtime.onStartup?.addListener?.(startServicePolling);
 chrome.runtime.onInstalled?.addListener?.(startServicePolling);
-loadStateCache().then(startServicePolling);
+// Restoring the persisted snapshot is async; `atc-state-query`
+// awaits this before reading stateCache so a message that woke the
+// worker cannot observe the pre-restore empty map.
+const stateCacheReady = loadStateCache();
+stateCacheReady.then(startServicePolling);

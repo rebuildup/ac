@@ -167,8 +167,13 @@ test('live jobs and completed results render as separate parts', () => {
 });
 
 test('signature is stable across no-op polls but changes on real state', () => {
+    // Pin the activity instance: `activity()` stamps fresh
+    // started_at_ms/updated_at_ms per call, and the signature covers
+    // updated_at_ms — reusing one object keeps the comparison to the
+    // field actually under test.
+    const baseAct = activity('abc350/abc350_a');
     const live = {
-        entries: [entry({ activities: [activity('abc350/abc350_a')] })],
+        entries: [entry({ activities: [baseAct] })],
     };
     const s1 = rs.snapshotSignature(rs.collectMatches(live));
     // A fresh dataAt (every successful poll advances it) must not
@@ -177,20 +182,19 @@ test('signature is stable across no-op polls but changes on real state', () => {
         entries: [
             entry({
                 dataAt: Date.now() + 60_000,
-                activities: [activity('abc350/abc350_a')],
+                activities: [baseAct],
             }),
         ],
     };
     const s2 = rs.snapshotSignature(rs.collectMatches(live2));
     assert.equal(s1, s2);
-    // Progress advancing IS a real change.
+    // Progress advancing IS a real change — same pinned activity,
+    // only `progress` differs.
     const live3 = {
         entries: [
             entry({
                 activities: [
-                    activity('abc350/abc350_a', {
-                        progress: { done: 2, total: 3 },
-                    }),
+                    { ...baseAct, progress: { done: 2, total: 3 } },
                 ],
             }),
         ],

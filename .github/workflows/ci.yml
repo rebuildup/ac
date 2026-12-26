@@ -6,6 +6,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      candidate:
+        description: "Also build downloadable candidate binaries as artifacts (no tag, no release)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -70,3 +75,94 @@ jobs:
             integration) exec scripts/validate-matrix.sh ;;
             *) exec "scripts/validate-$LANE.sh" ;;
           esac
+
+  # Candidate binaries for real-machine trials before the §11
+  # promotion: same targets and archive layout as release.yml, but
+  # uploaded as workflow artifacts only — no tag, no GitHub Release.
+  # Dispatch with `-f candidate=true`; artifacts carry the resolved
+  # commit SHA in their name.
+  candidate:
+    name: candidate ${{ matrix.target }}
+    needs: route
+    if: github.event_name == 'workflow_dispatch' && inputs.candidate
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            kind: tar.gz
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            kind: tar.gz
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            kind: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            kind: zip
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: resolve candidate identity
+        id: id
+        shell: bash
+        run: |
+          sha="$(git rev-parse HEAD)"
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+          echo "candidate ${sha}"
+      - name: install Rust toolchain
+        shell: bash
+        run: |
+          channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$channel"
+          rustup target add "${{ matrix.target }}"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ${{ matrix.target }}
+      - name: build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: smoke
+        shell: bash
+        run: |
+          if [ "${{ matrix.kind }}" = "zip" ]; then
+            ./target/${{ matrix.target }}/release/atc.exe --version
+          else
+            ./target/${{ matrix.target }}/release/atc --version
+          fi
+      - name: package (unix)
+        if: matrix.kind == 'tar.gz'
+        shell: bash
+        run: |
+          mkdir -p stage
+          cp "target/${{ matrix.target }}/release/atc" stage/atc
+          chmod +x stage/atc
+          cp src/resources/THIRD_PARTY_LICENSES.txt stage/
+          tar -czf "atc-${{ steps.id.outputs.sha }}-${{ matrix.target }}.tar.gz" \
+            -C stage atc THIRD_PARTY_LICENSES.txt
+      - name: package (windows)
+        if: matrix.kind == 'zip'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force stage | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/atc.exe" stage/atc.exe
+          Copy-Item src/resources/THIRD_PARTY_LICENSES.txt stage/
+          Compress-Archive -Path stage/atc.exe, stage/THIRD_PARTY_LICENSES.txt `
+            -DestinationPath "atc-${{ steps.id.outputs.sha }}-${{ matrix.target }}.zip"
+      - name: checksums
+        shell: bash
+        run: |
+          if [ "${{ matrix.kind }}" = "zip" ]; then
+            sha256sum "atc-${{ steps.id.outputs.sha }}-${{ matrix.target }}.zip" > sums.txt
+          else
+            sha256sum "atc-${{ steps.id.outputs.sha }}-${{ matrix.target }}.tar.gz" > sums.txt
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: atc-candidate-${{ steps.id.outputs.sha }}-${{ matrix.target }}
+          path: |
+            atc-${{ steps.id.outputs.sha }}-${{ matrix.target }}.${{ matrix.kind }}
+            sums.txt
+          if-no-files-found: error
+          retention-days: 14

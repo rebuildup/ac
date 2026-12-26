@@ -542,3 +542,30 @@ test('message-body fields cannot widen a content script scope', async () => {
     assert.equal(res.entries.length, 1);
     assert.ok(!JSON.stringify(res).includes('otherc'));
 });
+
+test('cold worker: atc-state-query waits for the persisted cache restore', async () => {
+    // A message that wakes a stopped worker must not observe the
+    // pre-restore empty stateCache: the persisted last-known
+    // snapshot (marked unreachable until the first /state poll)
+    // has to be answered, not dropped.
+    const persisted = {
+        [String(PAIRING.port)]: {
+            projectId: '0123456789abcdef',
+            fetchedAt: Date.now(),
+            dataAt: Date.now(),
+            reachable: true,
+            state: projectState(),
+        },
+    };
+    const h = makeHarness(stateFetch(200, PROJECT_STATE), {
+        'atc.state.cache': persisted,
+        'atc.state.pairings': [PAIRING],
+    });
+    // No flush: the query is dispatched while loadStateCache() is
+    // still in flight — exactly the wake-up race.
+    const res = await h.send({ type: 'atc-state-query' });
+    assert.equal(res.ok, true);
+    assert.equal(res.projects.length, 1);
+    assert.equal(res.projects[0].projectId, '0123456789abcdef');
+    assert.equal(res.projects[0].reachable, false);
+});

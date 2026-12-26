@@ -39,8 +39,11 @@ freeze SHA `d1f89cf`) + 実 Chrome (headless=new, CDP
 - `retest.mjs` — タスク一覧マーカー + popup の再検証
 - `state-trace.mjs` — 最終監査 item 4 + CodeRabbit 7 件対応の
   machine-judged live 証跡。`node state-trace.mjs <atc-bin>
-  <cdp-port> [workdir] [--keep]`(macOS 付属の `expect` で TUI に
-  実 pty を与える。Python 等の追加 runtime は不要)。
+  <cdp-port> [workdir] [--keep] [--no-tui-key]`(macOS 付属の
+  `expect` で TUI に実 pty を与える。Python 等の追加 runtime は
+  不要)。ブラウザは別途 `--headless=new --remote-debugging-port=
+  <cdp-port> --load-extension=<export>` で起動する(headed は
+  不可 — 前面操作を伴うため)。
   **実 CLI `atc test` と実 TUI `t` キー入力**が状態遷移を駆動する:
   実バイナリの TUI プロセスが bridge を所有し(`/state` は実
   projection コード経由)、実 `atc test` プロセスが CLI 由来の
@@ -72,7 +75,19 @@ freeze SHA `d1f89cf`) + 実 Chrome (headless=new, CDP
   authority であることが前提)。
   実行後 workdir は自動削除される(`--keep` で保持)。
   実測: 23/23 PASS(2026-12-27, debug binary + Chrome for
-  Testing headed)。
+  Testing)。
+- `install-trace.mjs` — 通常導入経路の end-to-end 証跡。
+  `node install-trace.mjs <atc-bin> <chrome-binary>
+  [workdir] [--keep]`。実 `atc init` → `atc extension` export →
+  headless Chrome へ load unpacked → 実 `atc login` が印字する
+  pairing URL を実ページで開き pairing → 実 `atc test` で
+  running→result を検証する。scenario A は TUI 常駐 bridge、
+  scenario B は `atc login` 自身が bridge を所有する CLI-only
+  経路。`atc login` の browser auto-open は PATH shadow の
+  `open` stub で無効化(既定ブラウザを触らない)。拡張更新は
+  `atc extension` 再実行 + 同一 profile でのブラウザ再起動で
+  検証する(`chrome.runtime.reload()` は --load-extension 拡張を
+  Chrome for Testing 上で完全 unload するため代替不可)。
 
 ## 契約テストの red/green
 
@@ -87,7 +102,8 @@ freeze SHA `d1f89cf`) + 実 Chrome (headless=new, CDP
   run-status のポーリングは `Target.activateTarget` で visible 化
   してから確認 (非表示タブで更新しない設計どおりの挙動)。
   非表示タブでは chip が出ないこと自体が契約の一部。
-  state-trace は headed Chrome for Testing を使用。
+  state-trace/install-trace は headless Chrome for Testing を使用
+  (`--headless=new` + `/json/activate` で visible 化)。
 - `/state` のトークンスコープは curl で実測:
   `state_token` → `/state` 200、`/auth/session/begin` → 401、
   service_token なし → 401。

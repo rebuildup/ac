@@ -18,8 +18,10 @@ const SRC = readFileSync(
     'utf8'
 );
 
-function makeHarness(fetchImpl) {
+function makeHarness(fetchImpl, opts = {}) {
     const calls = { executeScript: [], fetch: [], tabsCreate: [] };
+    const sessionData = opts.sessionData || {};
+    const cookiesGet = opts.cookiesGet || (async () => null);
     let listener = null;
     const tabUrls = new Map();
     // documentId -> live pathname the injected func observes. Lets a
@@ -53,7 +55,7 @@ function makeHarness(fetchImpl) {
         chrome: {
             cookies: {
                 getAll: async () => [],
-                get: async () => null,
+                get: cookiesGet,
                 onChanged: { addListener() {} },
             },
             tabs: {
@@ -72,7 +74,20 @@ function makeHarness(fetchImpl) {
                 setBadgeBackgroundColor: async () => {},
             },
             storage: {
-                session: { get: async () => ({}), set: async () => {}, remove: async () => {} },
+                session: {
+                    get: async (keys) => {
+                        const wanted = Array.isArray(keys) ? keys : [keys];
+                        const out = {};
+                        for (const k of wanted) {
+                            if (k !== undefined && k in sessionData) {
+                                out[k] = sessionData[k];
+                            }
+                        }
+                        return out;
+                    },
+                    set: async () => {},
+                    remove: async () => {},
+                },
                 local: { get: async () => ({}), set: async () => {} },
                 onChanged: { addListener() {} },
             },
@@ -410,4 +425,100 @@ test('atc-open-tabs rejects non-AtCoder and sub-frame senders', async () => {
         assert.equal(res.ok, false);
     }
     assert.equal(h.calls.tabsCreate.length, 0);
+});
+
+// --- login session delivery gate ------------------------------------
+//
+// AtCoder issues REVEL_SESSION to anonymous visitors, so a present
+// cookie is not proof of sign-in. attemptDelivery must verify the
+// session against /settings before POSTing it to /auth/import —
+// otherwise the anonymous value consumes the login trial and
+// `atc login` exits on its own credential check.
+
+const LOGIN_PAIRING = {
+    port: 41000,
+    token: 'b'.repeat(48),
+    trial: 'trial-1',
+    expiresAt: Date.now() + 60000,
+    tabId: null,
+};
+
+function loginHarness(settingsResponse) {
+    const imports = [];
+    const fetchImpl = async (url, init) => {
+        const u = String(url);
+        if (u === 'https://atcoder.jp/settings') {
+            return settingsResponse;
+        }
+        if (u === 'http://127.0.0.1:41000/auth/import') {
+            imports.push(init && init.body ? JSON.parse(init.body) : null);
+            return { ok: true, status: 200 };
+        }
+        return { ok: false, status: 404 };
+    };
+    const h = makeHarness(fetchImpl, {
+        sessionData: { 'atc.login.pairings': [LOGIN_PAIRING] },
+        cookiesGet: async () => ({ value: 'anonymous-or-real-session' }),
+    });
+    return { h, imports };
+}
+
+async function flushDelivery() {
+    // attemptDelivery is fire-and-forget from the message handler:
+    // storage read -> cookie read -> /settings check -> import POST.
+    for (let i = 0; i < 10; i++) {
+        await new Promise((r) => setImmediate(r));
+    }
+}
+
+test('anonymous REVEL_SESSION is not delivered to the bridge', async () => {
+    const { h, imports } = loginHarness({
+        ok: true,
+        status: 200,
+        url: 'https://atcoder.jp/login?continue=https%3A%2F%2Fatcoder.jp%2Fsettings',
+    });
+    await h.send({ type: 'atc-login-attempt' }, ATC_SENDER);
+    await flushDelivery();
+    assert.equal(imports.length, 0);
+    // The /settings probe itself is the only AtCoder fetch.
+    assert.ok(
+        h.calls.fetch.some(([u]) => String(u) === 'https://atcoder.jp/settings')
+    );
+});
+
+test('authenticated REVEL_SESSION is delivered to the bridge', async () => {
+    const { h, imports } = loginHarness({
+        ok: true,
+        status: 200,
+        url: 'https://atcoder.jp/settings',
+    });
+    await h.send({ type: 'atc-login-attempt' }, ATC_SENDER);
+    await flushDelivery();
+    assert.equal(imports.length, 1);
+    assert.equal(imports[0].session, 'anonymous-or-real-session');
+    assert.equal(imports[0].trial, 'trial-1');
+});
+
+test('unreachable /settings check does not deliver the cookie', async () => {
+    const imports = [];
+    const h = makeHarness(
+        async (url, init) => {
+            const u = String(url);
+            if (u === 'https://atcoder.jp/settings') {
+                throw new Error('network down');
+            }
+            if (u === 'http://127.0.0.1:41000/auth/import') {
+                imports.push(init && init.body ? JSON.parse(init.body) : null);
+                return { ok: true, status: 200 };
+            }
+            return { ok: false, status: 404 };
+        },
+        {
+            sessionData: { 'atc.login.pairings': [LOGIN_PAIRING] },
+            cookiesGet: async () => ({ value: 'session' }),
+        }
+    );
+    await h.send({ type: 'atc-login-attempt' }, ATC_SENDER);
+    await flushDelivery();
+    assert.equal(imports.length, 0);
 });
