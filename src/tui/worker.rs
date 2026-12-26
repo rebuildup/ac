@@ -7,11 +7,13 @@
 //! the shared `.atc/` files — no duplicated business logic, no
 //! channels for job state. Completion toasts arrive via `UiMsg`.
 
+use std::sync::Arc;
 use std::sync::mpsc::Sender;
 use std::thread;
 use std::time::Duration;
 
 use crate::commands;
+use crate::commands::submit::SubmitPlan;
 use crate::state::WorkspaceRoot;
 use crate::tui::state::ToastKind;
 
@@ -27,6 +29,13 @@ pub enum UiMsg {
     },
     /// Submission stopped or needs an official-page check.
     SubmitFailed(crate::error::AppError),
+    /// Result of checking the official form before TUI confirmation.
+    SubmitPrepared {
+        /// Opening action tied to this result.
+        request: u64,
+        /// Verified plan or recovery instructions.
+        outcome: crate::error::Result<Arc<SubmitPlan>>,
+    },
     /// `atc doctor` rows for the diagnostics modal.
     DoctorDone(Vec<commands::doctor::Check>),
 }
@@ -41,13 +50,17 @@ pub enum Job {
         /// Problem selector.
         problem: Option<String>,
     },
-    /// `atc submit <problem>` (language from config when `None`).
-    Submit {
-        /// Problem selector.
-        problem: String,
-        /// Language override.
-        language: Option<String>,
+    /// Fetch submit details before the POST path.
+    PrepareSubmit {
+        /// Pinned problem selection.
+        problem: Box<crate::workspace::ProblemRef>,
+        /// Requested official Rust option.
+        language: String,
+        /// Opening action tied to this result.
+        request: u64,
     },
+    /// Execute the exact TUI-confirmed submission.
+    Submit(Arc<SubmitPlan>),
     /// `atc join <target>`.
     Join {
         /// Contest id or problem reference.
@@ -91,7 +104,8 @@ impl Job {
             Self::Test { problem } => {
                 format!("test {}", problem.as_deref().unwrap_or("all"))
             }
-            Self::Submit { problem, .. } => format!("submit {problem}"),
+            Self::PrepareSubmit { problem, .. } => format!("check {}", problem.key()),
+            Self::Submit(plan) => format!("submit {}", plan.problem.key()),
             Self::Join { target } => format!("join {target}"),
             Self::Get { problem } => {
                 format!("get {}", problem.as_deref().unwrap_or("all"))
@@ -112,7 +126,8 @@ impl Job {
     pub fn silent(&self) -> bool {
         matches!(
             self,
-            Self::FetchContests
+            Self::PrepareSubmit { .. }
+                | Self::FetchContests
                 | Self::FetchDiffs
                 | Self::FetchHistory { .. }
                 | Self::FetchSubmissions { .. }
@@ -144,7 +159,7 @@ pub fn spawn(project: WorkspaceRoot, job: Job, tx: Sender<UiMsg>) {
                         text: format!("{label} finished"),
                     },
                 ),
-                Ok(Err(err)) if matches!(job, Job::Submit { .. }) => {
+                Ok(Err(err)) if matches!(job, Job::Submit(_)) => {
                     send(&tx, UiMsg::SubmitFailed(err));
                 }
                 Ok(Err(err)) => send(
@@ -209,12 +224,29 @@ fn run_job(project: &WorkspaceRoot, job: &Job, tx: &Sender<UiMsg>) -> crate::err
                 &|note| forward_note(tx, note),
             )?;
         }
-        Job::Submit { problem, language } => {
+        Job::PrepareSubmit {
+            problem,
+            language,
+            request,
+        } => {
+            let outcome =
+                commands::submit::prepare_confirmation(project, &scope, problem, language)
+                    .map(Arc::new);
+            send(
+                tx,
+                UiMsg::SubmitPrepared {
+                    request: *request,
+                    outcome,
+                },
+            );
+        }
+        Job::Submit(plan) => {
             commands::submit::submit_solution(
                 project,
                 &scope,
-                Some(problem),
-                language.as_deref(),
+                Some(&plan.problem.key()),
+                Some(&plan.requested_language),
+                Some(plan),
                 noop,
                 &|note| forward_note(tx, note),
             )?;

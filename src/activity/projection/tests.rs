@@ -25,6 +25,7 @@ fn sample_results() -> ProblemResults {
     ProblemResults {
         problem: "abc350/abc350_a".to_owned(),
         test: Some(TestResultFile {
+            provenance: None,
             all_pass: true,
             cases: vec![CaseResult {
                 case: 1,
@@ -79,7 +80,7 @@ fn projection_whitelists_and_redacts() {
         },
     );
     let results = sample_results();
-    crate::activity::results::record_test(&project, &[]).ok();
+    crate::activity::results::record_test(&project, &[], &[]).ok();
     // Write the results file directly to control content.
     let path = result_path(&project, "abc350", "abc350_a");
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -275,7 +276,7 @@ fn oversized_results_file_is_counted_as_truncated() {
     bytes[..1].copy_from_slice(b"{");
     std::fs::write(&path, bytes).unwrap();
     // A normal sibling problem still projects.
-    crate::activity::results::record_test(&project, &[]).ok();
+    crate::activity::results::record_test(&project, &[], &[]).ok();
 
     let state = project_state(&project);
     assert_eq!(state["truncated"]["problems"], 1);

@@ -131,20 +131,20 @@ pub(crate) fn run_tests(
     // extension while this command runs; never fatal.
     crate::bridge::ensure_state(root);
     let writer = crate::activity::ActivityWriter::begin(root, "test", problem_key.as_deref());
-    let result = run_tests_inner(root, scope, problem, case, timeout, &|text| {
-        writer.phase(text);
-        phase(text);
-    });
-    match &result {
-        Ok(report) => {
-            if let Err(err) = crate::activity::record_test(root, &report.cases) {
-                // Route through `note`, never stderr: TUI workers
-                // share this core and a raw `eprintln!` would corrupt
-                // the alternate-screen display (design §8.6).
-                note(&format!("warning: could not record test results: {err}"));
-            }
-        }
-        Err(err) => writer.set_error(&err.to_string()),
+    let result = run_tests_inner(
+        root,
+        scope,
+        problem,
+        case,
+        timeout,
+        &|text| {
+            writer.phase(text);
+            phase(text);
+        },
+        note,
+    );
+    if let Err(err) = &result {
+        writer.set_error(&err.to_string());
     }
     writer.finish();
     result
@@ -158,6 +158,7 @@ fn run_tests_inner(
     case: Option<usize>,
     timeout: Duration,
     phase: &(dyn Fn(&str) + Sync),
+    note: &(dyn Fn(&str) + Sync),
 ) -> Result<TestReport> {
     let (targets, mut skipped) = select_targets(scope, problem, phase)?;
     if targets.is_empty() {
@@ -169,14 +170,25 @@ fn run_tests_inner(
     }
     let config = crate::config::load_config(root);
     let scaled = timeout.mul_f64(config.timeout_scale.clamp(0.1, 100.0));
-    let (cases, exec_skipped) = execute(
+    let attempts: Vec<_> = targets
+        .iter()
+        .map(|problem| crate::activity::results::TestAttempt::begin(problem, case))
+        .collect();
+    let execution = execute(
         targets,
         case,
         scaled,
         config.test_parallelism,
         crate::config::cargo_profile(&config.build_profile),
         phase,
-    )?;
+    );
+    let reports = execution
+        .as_ref()
+        .map_or(&[][..], |(cases, _)| cases.as_slice());
+    if let Err(err) = crate::activity::record_test(root, reports, &attempts) {
+        note(&format!("warning: could not record test results: {err}"));
+    }
+    let (cases, exec_skipped) = execution?;
     skipped.extend(exec_skipped);
     if cases.is_empty() {
         return Err(AppError::usage(match case {
