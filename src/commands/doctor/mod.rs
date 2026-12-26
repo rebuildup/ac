@@ -415,12 +415,18 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn output_bounded_returns_without_waiting_for_descendants() {
+        let started = Instant::now();
         let result = output_bounded(
-            Command::new("sh").args(["-c", "echo ready; sleep 3 &"]),
-            Duration::from_millis(250),
+            Command::new("sh").args(["-c", "echo ready; sleep 15 &"]),
+            PROBE_TIMEOUT,
         )
-        .unwrap();
-        assert_eq!(result.unwrap().stdout, b"ready\n");
+        .expect("spawn shell")
+        .expect("shell must finish within the probe deadline");
+        assert_eq!(result.stdout, b"ready\n");
+        assert!(
+            started.elapsed() < PROBE_TIMEOUT,
+            "waited for the descendant"
+        );
     }
 
     #[cfg(unix)]
