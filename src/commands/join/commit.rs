@@ -375,7 +375,7 @@ fn existing_contests(contest_dir: &std::path::Path) -> std::collections::BTreeSe
 /// Directory the contest package lives in. Collection roots get
 /// `<root>/<contest>`; a standalone contest root is its own package
 /// (the join must name the same contest).
-fn contest_dir_for(root: &WorkspaceRoot, contest: &str) -> std::path::PathBuf {
+pub(super) fn contest_dir_for(root: &WorkspaceRoot, contest: &str) -> std::path::PathBuf {
     if crate::workspace::is_contest_package(&root.root) {
         return root.root.clone();
     }

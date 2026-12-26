@@ -67,18 +67,37 @@ pub fn run(target: &str, json: bool) -> Result<()> {
         })
         .collect();
     emit(json, &json!({ "problems": results }), || {
+        let cwd = std::env::current_dir().ok();
         for j in &joined {
-            println!(
-                "joined {} ({} {}) → {}/src/{}.rs",
-                j.task,
-                j.contest,
-                ui.link(&j.url, &j.url),
-                j.contest,
-                j.label
-            );
+            let url = ui.link(&j.url, &j.url);
+            if j.scaffold {
+                let source = commit::contest_dir_for(&root, &j.contest)
+                    .join("src")
+                    .join(format!("{}.rs", j.label));
+                let path = cwd
+                    .as_ref()
+                    .and_then(|dir| source.strip_prefix(dir).ok())
+                    .unwrap_or(&source);
+                println!("joined {} ({url}) → edit {}", j.task, path.display());
+            } else {
+                println!("joined {} ({url}) → statement only", j.task);
+            }
         }
         println!("{} problem(s) ready", joined.len());
-        println!("{}", ui.dim("next: cd <contest> && atc test <label>"));
+        if let Some(j) = joined.iter().find(|j| j.scaffold) {
+            let selector = format!("{}/{}", j.contest, j.task);
+            let in_scope = crate::workspace::scope::scope_here(&root)
+                .and_then(|scope| crate::workspace::scope::select_problem(&scope, Some(&selector)))
+                .is_ok();
+            if in_scope {
+                println!("after editing, run: atc test {selector}");
+            } else {
+                println!(
+                    "after editing, run from {}:\n  atc test {selector}",
+                    root.root.display()
+                );
+            }
+        }
     });
     Ok(())
 }
