@@ -264,10 +264,10 @@ fn handle_overlay_key(state: &mut AppState, project: &WorkspaceRoot, key: KeyEve
         Overlay::SubmitFeedback { browser_url, .. } => match key.code {
             KeyCode::Esc => state.overlay = Overlay::None,
             KeyCode::Char('o') => {
-                if let Some(url) = browser_url {
-                    if let Err(err) = crate::browser::open_url(&url) {
-                        state.push_toast(ToastKind::Error, err.to_string());
-                    }
+                if let Some(url) = browser_url
+                    && let Err(err) = crate::browser::open_url(&url)
+                {
+                    state.push_toast(ToastKind::Error, err.to_string());
                 }
             }
             _ => {}

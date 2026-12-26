@@ -3,9 +3,9 @@
 # v0.5.x line (`cargo install atcoder-cli` keeps working); the shipped
 # binary is `atc` since the 3.0.0 rename.
 name = "atcoder-cli"
-version = "3.2.0"
+version = "3.3.0"
 edition = "2024"
-rust-version = "1.85.0"
+rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/rebuildup/atc"
 description = "CLI for an AtCoder-dedicated integrated competitive programming environment"

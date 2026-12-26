@@ -129,28 +129,29 @@ fn case_header(
 /// Structured I/O card for an execution snapshot.
 fn push_io_card(lines: &mut Vec<Line<'static>>, c: &CaseResult, tl_ms: Option<u64>, theme: &Theme) {
     // Exec-time bar against TL for the actual run.
-    if let Some(tl) = tl_ms {
-        if c.elapsed_ms > 0 && tl > 0 {
-            #[allow(clippy::cast_precision_loss)]
-            let ratio = (c.elapsed_ms as f64 / tl as f64).min(1.0);
-            let width = 10usize;
-            #[allow(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                clippy::cast_precision_loss
-            )]
-            let fill = (ratio * width as f64).round() as usize;
-            let bar = format!(
-                "{}{}",
-                "█".repeat(fill.min(width)),
-                "░".repeat(width.saturating_sub(fill.min(width)))
-            );
-            lines.push(Line::from(vec![
-                Span::styled("    ", theme.muted()),
-                Span::styled(bar, theme.accent()),
-                Span::styled(format!(" {}/{}ms", c.elapsed_ms, tl), theme.muted()),
-            ]));
-        }
+    if let Some(tl) = tl_ms
+        && c.elapsed_ms > 0
+        && tl > 0
+    {
+        #[allow(clippy::cast_precision_loss)]
+        let ratio = (c.elapsed_ms as f64 / tl as f64).min(1.0);
+        let width = 10usize;
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            clippy::cast_precision_loss
+        )]
+        let fill = (ratio * width as f64).round() as usize;
+        let bar = format!(
+            "{}{}",
+            "█".repeat(fill.min(width)),
+            "░".repeat(width.saturating_sub(fill.min(width)))
+        );
+        lines.push(Line::from(vec![
+            Span::styled("    ", theme.muted()),
+            Span::styled(bar, theme.accent()),
+            Span::styled(format!(" {}/{}ms", c.elapsed_ms, tl), theme.muted()),
+        ]));
     }
     if let Some(input) = c.input.as_deref() {
         io_block(lines, "input", &preview(input), theme);

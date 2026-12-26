@@ -189,10 +189,10 @@ fn statement_containers(document: &scraper::Html) -> Vec<LocalizedStatement> {
     }
     // Fallback: single-language pages carry the statement directly in
     // `#task-statement` (`.part` blocks with `h3` + `section`).
-    if let Ok(task_selector) = Selector::parse("#task-statement") {
-        if let Some(container) = document.select(&task_selector).next() {
-            statements.push(parse_localized(&container, "und".to_owned()));
-        }
+    if let Ok(task_selector) = Selector::parse("#task-statement")
+        && let Some(container) = document.select(&task_selector).next()
+    {
+        statements.push(parse_localized(&container, "und".to_owned()));
     }
     statements
 }

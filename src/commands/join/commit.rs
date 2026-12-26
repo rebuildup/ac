@@ -243,14 +243,14 @@ fn validate_items<'a>(
         // ambiguous; never adopt or rename it by guess. Re-joining
         // the same entry is the idempotent path.
         let claim_key = format!("{contest}/{}", item.task);
-        if let Some(existing) = claims.get(&claim_key) {
-            if existing.cases_dir() != case_dir {
-                return Err(AppError::usage(format!(
-                    "problem entry `{}` already claims {claim_key}; refusing to also claim it from `{}`",
-                    existing.cases_dir().display(),
-                    item.label
-                )));
-            }
+        if let Some(existing) = claims.get(&claim_key)
+            && existing.cases_dir() != case_dir
+        {
+            return Err(AppError::usage(format!(
+                "problem entry `{}` already claims {claim_key}; refusing to also claim it from `{}`",
+                existing.cases_dir().display(),
+                item.label
+            )));
         }
         let mut recognized = false;
         if crate::workspace::is_problem_dir(&case_dir) {

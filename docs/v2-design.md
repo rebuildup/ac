@@ -373,8 +373,9 @@ contest project のファイル群から再構成できる)。
   出力先が既定の場合、準備成功以降の `atc test` と準備は collection の
   `.atc/cache/dependency-target/` を共有する。明示的な Cargo 出力先を
   優先し、Cargo の artifact freshness をテスト結果に記録する。
-  同じ bin 名・プロファイルの atc 実行は、ビルドから全ケースの終了まで
-  排他する。各コンテストの Cargo 操作は独立したまま維持する。
+  同じ collection 内で bin 名・プロファイルが一致する atc 実行は、
+  ビルドから全ケースの終了まで排他する。各コンテストの Cargo 操作は
+  独立したまま維持する。
 - contest package は単一コンテストの容器である。既に他コンテスト
   の問題を保持する package への join、同一 `(contest, task)` を
   別 label ディレクトリが既に claim している状態での join は、
@@ -657,7 +658,7 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
   設定変更は serialize された `atcMainConfigure` func 経由で
   `window.__atcMainConfig` / `__atcMainModules[id].onConfig`
   に届き、MAIN 側モジュールは `onConfig({enabled, mode})` で
-  boot/teardown を駆動する(Turnstile mint と同じ注入経路)。
+  boot/teardown を駆動する。
   MAIN world では chrome.* API と atcSettings が使えないため、
   永続化が必要な表示設定はページ origin の localStorage に
   閉じる(`perf-graph` の showPerformance)。
@@ -715,8 +716,8 @@ release-3.2.0 での契約変更:
   root 解決・読み書きの対象とし、旧 `.ac/` の解決・併用・fallback・
   自動移行・alias は存在しない。code namespace は `ATC_DIR_NAME` /
   `atc_dir` / `atc-*`、browser bridge/extension は `atc.*` storage
-  key・`atc-*` runtime message・`#atc-login`/`#atc-service`/
-  `#atc-turnstile` fragment・`atc-*` DOM id/alarm/log/thread を使う。
+  key・`atc-*` runtime message・`#atc-login`/`#atc-service`
+  fragment・`atc-*` DOM id/alarm/log/thread を使う。
   crates.io package `atcoder-cli` は旧製品名ではないため継続する。
   単一 `[[bin]]` の改名は one-binary 不変条件(単一 crate・単一
   バイナリ)を維持する。CLI 呼出・workspace state・拡張 protocol を
