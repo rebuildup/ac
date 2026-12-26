@@ -1,8 +1,10 @@
 # release-3-2-0 実ブラウザ検証証跡
 
 #857/#860 受入条件の実画面証拠。非認証バイナリ (`cargo build` debug,
-release-3-2-0 HEAD) + 実 Chrome (headless=new, CDP
+freeze SHA `d1f89cf`) + 実 Chrome (headless=new, CDP
 `Extensions.loadUnpacked`) + 実 AtCoder 公開ページで取得。
+スクリーンショットは `d1f89cf` の組込みリソースで再取得済み
+（ペアリング永続化・SW 再起動後の即時 `接続中` も同時に確認）。
 
 ## 環境
 
@@ -38,6 +40,7 @@ release-3-2-0 HEAD) + 実 Chrome (headless=new, CDP
 - ブラウザは headless のため `visibilityState` が hidden になり、
   run-status のポーリングは `Target.activateTarget` で visible 化
   してから確認 (非表示タブで更新しない設計どおりの挙動)。
+  非表示タブでは chip が出ないこと自体が契約の一部。
 - `/state` のトークンスコープは curl で実測:
   `state_token` → `/state` 200、`/auth/session/begin` → 401、
   service_token なし → 401。
