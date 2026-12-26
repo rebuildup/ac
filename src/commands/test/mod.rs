@@ -1,35 +1,39 @@
 //! `atc test`: build each selected solution and run its sample cases.
 
+pub(crate) mod build;
 pub(crate) mod cases;
 pub(crate) mod diff;
 pub(crate) mod engine;
+pub(crate) mod prepare;
+pub(crate) mod report;
 mod run;
 
 use std::fs;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use serde_json::json;
-
-use crate::commands::emit;
 use crate::error::{AppError, Result};
 use crate::state::WorkspaceRoot;
 use crate::ui::Ui;
 use crate::workspace::ProblemRef;
 use crate::workspace::scope::{require_root, scope_here, select_problems};
 
-use engine::{CaseReport, Verdict, execute};
+use engine::{CaseReport, Progress, TestTiming, execute};
 
 /// Aggregated result of [`run_tests`].
 #[derive(Debug)]
 pub(crate) struct TestReport {
     /// `true` when every case passed.
     pub all_pass: bool,
+    /// Timeout after applying the workspace multiplier.
+    pub timeout: Duration,
     /// Per-case results in job order.
     pub cases: Vec<CaseReport>,
     /// Joined problems skipped before any case ran (untestable
     /// scaffold, case-collection failure); empty for single-target
     /// runs, which error instead.
     pub skipped: Vec<SkippedTarget>,
+    /// Wall-clock build, execution and total times.
+    pub timing: TestTiming,
 }
 
 /// `(targets, skipped)` pair returned by [`select_targets`].
@@ -44,12 +48,24 @@ pub(crate) struct SkippedTarget {
     pub reason: String,
 }
 
+pub(crate) struct TestEvents<'a> {
+    pub phase: &'a (dyn Fn(&str) + Sync),
+    pub note: &'a dyn Fn(&str),
+    pub finished_target: &'a dyn Fn(&[CaseReport]),
+}
+
 /// Runs `atc test [problem] [--case N] [--timeout SECS]`.
 ///
 /// # Errors
 ///
 /// Build failures, missing files, I/O failures, or failing cases.
-pub fn run(problem: Option<&str>, case: Option<usize>, timeout: u64, json: bool) -> Result<()> {
+pub fn run(
+    problem: Option<&str>,
+    case: Option<usize>,
+    timeout: u64,
+    verbose: bool,
+    json: bool,
+) -> Result<()> {
     let ui = Ui::detect(json);
     let root = require_root()?;
     let scope = scope_here(&root)?;
@@ -60,42 +76,35 @@ pub fn run(problem: Option<&str>, case: Option<usize>, timeout: u64, json: bool)
         problem,
         case,
         Duration::from_secs(timeout),
-        &|phase| spinner.set_phase(phase),
-        &|note| eprintln!("{note}"),
+        &TestEvents {
+            phase: &|phase| spinner.set_phase(phase),
+            note: &|note| spinner.println(note),
+            finished_target: &|cases| {
+                if !json {
+                    report::print_rows(ui, cases, &spinner);
+                }
+            },
+        },
     )?;
     spinner.finish();
 
-    let value = json!({
-        "pass": report.all_pass,
-        "skipped": report.skipped.iter().map(|s| json!({
-            "contest": s.problem.contest(),
-            "task": s.problem.task(),
-            "label": s.problem.label,
-            "reason": s.reason,
-        })).collect::<Vec<_>>(),
-        "cases": report.cases.iter().map(|c| json!({
-            "contest": c.problem.contest(),
-            "task": c.problem.task(),
-            "label": c.problem.label,
-            "case": c.case,
-            "status": c.status,
-            "verdict": c.verdict.label(),
-            "pass": c.pass,
-            "elapsed_ms": c.elapsed_ms,
-            "exit_code": c.exit_code,
-            "cmd": c.cmd,
-        })).collect::<Vec<_>>(),
-    });
-    emit(json, &value, || {
-        print_results(ui, &report);
-        if report.all_pass {
-            println!("{}", ui.ok("all cases passed"));
-        }
-    });
+    report::render(ui, &report, verbose || case.is_some(), report.timeout, json);
     if !report.all_pass {
         return Err(AppError::usage("some cases failed"));
     }
     Ok(())
+}
+
+/// Read-only case inspection using the same target and case ordering as tests.
+pub fn list(problem: Option<&str>, case: Option<usize>, json: bool) -> Result<()> {
+    let root = require_root()?;
+    let scope = scope_here(&root)?;
+    let problems = select_problems(&scope, problem)?;
+    let (sets, skipped) = cases::collect_all_cases(&problems, case, problems.len() > 1, &|_| {})?;
+    if sets.is_empty() {
+        return Err(AppError::usage(untestable_summary(&skipped)));
+    }
+    report::list(&sets, &skipped, case, json)
 }
 
 /// Core test logic shared by the CLI and the TUI worker: resolves the
@@ -118,9 +127,9 @@ pub(crate) fn run_tests(
     problem: Option<&str>,
     case: Option<usize>,
     timeout: Duration,
-    phase: &(dyn Fn(&str) + Sync),
-    note: &(dyn Fn(&str) + Sync),
+    events: &TestEvents<'_>,
 ) -> Result<TestReport> {
+    let started = Instant::now();
     // Resolve the selector once for the activity record: single
     // target only, keyed by the collision-free `contest/task`.
     let problem_key = match select_problems(scope, problem) {
@@ -137,11 +146,15 @@ pub(crate) fn run_tests(
         problem,
         case,
         timeout,
-        &|text| {
-            writer.phase(text);
-            phase(text);
+        started,
+        &TestEvents {
+            phase: &|text| {
+                writer.phase(text);
+                (events.phase)(text);
+            },
+            note: events.note,
+            finished_target: events.finished_target,
         },
-        note,
     );
     if let Err(err) = &result {
         writer.set_error(&err.to_string());
@@ -157,10 +170,10 @@ fn run_tests_inner(
     problem: Option<&str>,
     case: Option<usize>,
     timeout: Duration,
-    phase: &(dyn Fn(&str) + Sync),
-    note: &(dyn Fn(&str) + Sync),
+    started: Instant,
+    events: &TestEvents<'_>,
 ) -> Result<TestReport> {
-    let (targets, mut skipped) = select_targets(scope, problem, phase)?;
+    let (targets, mut skipped) = select_targets(scope, problem, events.phase)?;
     if targets.is_empty() {
         return Err(AppError::usage(if select_problems(scope, None).is_err() {
             "no joined problems; run `atc join <contest-or-task>` first".to_owned()
@@ -170,25 +183,42 @@ fn run_tests_inner(
     }
     let config = crate::config::load_config(root);
     let scaled = timeout.mul_f64(config.timeout_scale.clamp(0.1, 100.0));
-    let attempts: Vec<_> = targets
-        .iter()
-        .map(|problem| crate::activity::results::TestAttempt::begin(problem, case))
-        .collect();
-    let execution = execute(
+    // Only the target about to build is tracked. Slow unrelated targets
+    // cannot hold up the first verdict or overwrite a completed attempt.
+    let active = std::cell::RefCell::new(None);
+    let record = |cases: &[CaseReport], attempt| {
+        if let Err(err) = crate::activity::record_test(root, cases, &[attempt]) {
+            (events.note)(&format!("warning: could not record test results: {err}"));
+        }
+    };
+    let result = execute(
         targets,
         case,
         scaled,
         config.test_parallelism,
         crate::config::cargo_profile(&config.build_profile),
-        phase,
+        &Progress {
+            started,
+            phase: events.phase,
+            started_target: &|problem| {
+                active.replace(Some(crate::activity::results::TestAttempt::begin(
+                    problem, case,
+                )));
+            },
+            finished_target: &|cases| {
+                (events.finished_target)(cases);
+                if let Some(attempt) = active.take() {
+                    record(cases, attempt);
+                }
+            },
+        },
     );
-    let reports = execution
-        .as_ref()
-        .map_or(&[][..], |(cases, _)| cases.as_slice());
-    if let Err(err) = crate::activity::record_test(root, reports, &attempts) {
-        note(&format!("warning: could not record test results: {err}"));
+    // A single-target build error and any case I/O error exit before
+    // finished_target. Record that attempt so an old PASS cannot survive.
+    if let Some(attempt) = active.take() {
+        record(&[], attempt);
     }
-    let (cases, exec_skipped) = execution?;
+    let (cases, exec_skipped, timing) = result?;
     skipped.extend(exec_skipped);
     if cases.is_empty() {
         return Err(AppError::usage(match case {
@@ -199,8 +229,10 @@ fn run_tests_inner(
     let all_pass = cases.iter().all(|c| c.pass);
     Ok(TestReport {
         all_pass,
+        timeout: scaled,
         cases,
         skipped,
+        timing,
     })
 }
 
@@ -280,64 +312,4 @@ fn untestable_summary(skipped: &[SkippedTarget]) -> String {
         .collect::<Vec<_>>()
         .join("; ");
     format!("no joined problem is testable ({detail})")
-}
-
-fn print_results(ui: Ui, report: &TestReport) {
-    for c in &report.cases {
-        let mark = match c.verdict {
-            Verdict::Pass => ui.ok(c.verdict.label()),
-            Verdict::Wa | Verdict::Re | Verdict::Tle | Verdict::Ce => ui.err(c.verdict.label()),
-        };
-        let exit_note = match c.verdict {
-            Verdict::Re => format!(" (exit {})", c.exit_code.unwrap_or(-1)),
-            _ => String::new(),
-        };
-        println!(
-            "{} {} case {}{}  {}ms",
-            mark,
-            c.problem.display(),
-            c.case,
-            exit_note,
-            c.elapsed_ms
-        );
-    }
-    if let Some(first) = report.cases.iter().find(|c| !c.pass) {
-        print_failure(ui, first);
-    }
-    if !report.skipped.is_empty() {
-        println!("{}", ui.dim("skipped:"));
-        for s in &report.skipped {
-            println!("  {} — {}", s.problem.display(), s.reason);
-        }
-    }
-}
-
-/// Prints the run command, expected/actual diff, and stderr for the
-/// first failing case.
-fn print_failure(ui: Ui, c: &CaseReport) {
-    println!(
-        "{}",
-        ui.paint("--- first failure ---", crate::ui::Style::Bold)
-    );
-    println!("{}", ui.dim(&format!("cmd: {}", c.cmd)));
-    if !c.stderr.trim().is_empty() {
-        println!("{}", ui.dim("stderr:"));
-        for line in c.stderr.lines().take(20) {
-            println!("  {line}");
-        }
-    }
-    println!("{}", ui.dim("diff (expected vs actual):"));
-    print_diff(ui, &c.expected, &c.actual);
-}
-
-/// Prints the shared [`engine::diff`] for the first failing case.
-fn print_diff(ui: Ui, expected: &str, actual: &str) {
-    for line in engine::diff(expected, actual) {
-        let styled = match line.marker {
-            '-' => ui.err(&format!("-{}", line.text)),
-            '+' => ui.ok(&format!("+{}", line.text)),
-            _ => ui.dim(&format!(" {}", line.text)),
-        };
-        println!("  {styled}");
-    }
 }

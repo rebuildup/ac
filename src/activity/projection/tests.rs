@@ -35,6 +35,8 @@ fn sample_results() -> ProblemResults {
                 exit_code: Some(0),
                 status: "ok".to_owned(),
                 cmd: "cargo run --release".to_owned(),
+                input_file: "sample_1.in".to_owned(),
+                input: Some("private stdin sentinel".to_owned()),
                 expected: "1\n".to_owned(),
                 actual: "1\n".to_owned(),
                 stderr: String::new(),
@@ -112,6 +114,9 @@ fn projection_whitelists_and_redacts() {
     assert_eq!(p["problem"], "abc350/abc350_a");
     // Stdout / commands must never leave the process.
     let case = &p["test"]["cases"][0];
+    assert!(case.get("input_file").is_none());
+    assert!(case.get("input").is_none());
+    assert!(!state.to_string().contains("private stdin sentinel"));
     assert!(case.get("actual").is_none());
     assert!(case.get("expected").is_none());
     assert!(case.get("cmd").is_none());

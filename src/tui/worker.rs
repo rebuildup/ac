@@ -38,6 +38,8 @@ pub enum UiMsg {
     },
     /// `atc doctor` rows for the diagnostics modal.
     DoctorDone(Vec<commands::doctor::Check>),
+    /// A test or prepare job released its slot in the save scheduler.
+    CargoDone,
 }
 
 /// A unit of work the UI thread hands to a worker.
@@ -49,6 +51,15 @@ pub enum Job {
     Test {
         /// Problem selector.
         problem: Option<String>,
+    },
+    /// Explicit preparation or a silent save-triggered prebuild.
+    Prepare {
+        /// Problem selector, if scoped to a joined contest or solution.
+        problem: Option<String>,
+        /// Prepare dependencies without running a solution build.
+        dependencies_only: bool,
+        /// Background prebuilds do not interrupt the editor workflow.
+        quiet: bool,
     },
     /// Fetch submit details before the POST path.
     PrepareSubmit {
@@ -104,6 +115,13 @@ impl Job {
             Self::Test { problem } => {
                 format!("test {}", problem.as_deref().unwrap_or("all"))
             }
+            Self::Prepare {
+                dependencies_only: true,
+                ..
+            } => "prepare dependencies".to_owned(),
+            Self::Prepare { problem, .. } => {
+                format!("prepare {}", problem.as_deref().unwrap_or("solution"))
+            }
             Self::PrepareSubmit { problem, .. } => format!("check {}", problem.key()),
             Self::Submit(plan) => format!("submit {}", plan.problem.key()),
             Self::Join { target } => format!("join {target}"),
@@ -127,12 +145,17 @@ impl Job {
         matches!(
             self,
             Self::PrepareSubmit { .. }
+                | Self::Prepare { quiet: true, .. }
                 | Self::FetchContests
                 | Self::FetchDiffs
                 | Self::FetchHistory { .. }
                 | Self::FetchSubmissions { .. }
                 | Self::ResolveHandle
         )
+    }
+
+    pub(crate) fn builds(&self) -> bool {
+        matches!(self, Self::Test { .. } | Self::Prepare { .. })
     }
 }
 
@@ -149,9 +172,13 @@ pub fn spawn(project: WorkspaceRoot, job: Job, tx: Sender<UiMsg>) {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 run_job(&project, &job, &tx)
             }));
+            if job.builds() {
+                send(&tx, UiMsg::CargoDone);
+            }
             match outcome {
                 // Silent jobs (cache fetches) report nothing at all.
                 _ if silent => {}
+                Ok(Ok(())) if job.builds() => {}
                 Ok(Ok(())) => send(
                     &tx,
                     UiMsg::Toast {
@@ -202,6 +229,66 @@ fn forward_note(tx: &Sender<UiMsg>, note: &str) {
     }
 }
 
+fn run_test(
+    scope: &crate::workspace::Scope,
+    problem: Option<&str>,
+    tx: &Sender<UiMsg>,
+) -> crate::error::Result<()> {
+    let report = commands::test::run_tests(
+        &scope.root,
+        scope,
+        problem,
+        None,
+        Duration::from_secs(30),
+        &commands::test::TestEvents {
+            phase: &|_| {},
+            note: &|note| forward_note(tx, note),
+            finished_target: &|_| {},
+        },
+    )?;
+    let (kind, outcome) = if report.all_pass {
+        (ToastKind::Success, "all cases passed")
+    } else {
+        (ToastKind::Error, "some cases failed")
+    };
+    send(
+        tx,
+        UiMsg::Toast {
+            kind,
+            text: format!("{outcome} · {}", report.timing),
+        },
+    );
+    Ok(())
+}
+
+fn run_login(project: &WorkspaceRoot, tx: &Sender<UiMsg>) -> crate::error::Result<()> {
+    let noop = &|_: &str| {};
+    let account = commands::login::login_flow(
+        project,
+        false,
+        &|_url, _port, _dir| {
+            send(
+                tx,
+                UiMsg::Toast {
+                    kind: ToastKind::Info,
+                    text: "Sign in in the browser window".to_owned(),
+                },
+            );
+        },
+        noop,
+    )?;
+    if let Some(handle) = account {
+        send(
+            tx,
+            UiMsg::Toast {
+                kind: ToastKind::Success,
+                text: format!("logged in as {handle}"),
+            },
+        );
+    }
+    Ok(())
+}
+
 /// Executes one job through the shared command core. Jobs always
 /// resolve against the whole workspace (collection scope): the
 /// dashboard shows every joined problem regardless of the directory
@@ -213,16 +300,23 @@ fn run_job(project: &WorkspaceRoot, job: &Job, tx: &Sender<UiMsg>) -> crate::err
         kind: crate::workspace::ScopeKind::Collection,
     };
     match job {
-        Job::Test { problem } => {
-            commands::test::run_tests(
-                project,
-                &scope,
-                problem.as_deref(),
-                None,
-                Duration::from_secs(30),
-                noop,
-                &|note| forward_note(tx, note),
-            )?;
+        Job::Test { problem } => run_test(&scope, problem.as_deref(), tx)?,
+        Job::Prepare {
+            problem,
+            dependencies_only,
+            quiet,
+        } => {
+            let result =
+                commands::test::prepare::prepare(&scope, problem.as_deref(), *dependencies_only)?;
+            if !quiet {
+                send(
+                    tx,
+                    UiMsg::Toast {
+                        kind: ToastKind::Success,
+                        text: result.to_string(),
+                    },
+                );
+            }
         }
         Job::PrepareSubmit {
             problem,
@@ -257,30 +351,7 @@ fn run_job(project: &WorkspaceRoot, job: &Job, tx: &Sender<UiMsg>) -> crate::err
         Job::Get { problem } => {
             commands::get::refresh_targets(project, &scope, problem.as_deref(), noop)?;
         }
-        Job::Login => {
-            let account = commands::login::login_flow(
-                project,
-                &|url, _port, _dir| {
-                    send(
-                        tx,
-                        UiMsg::Toast {
-                            kind: ToastKind::Info,
-                            text: format!("private login pairing URL (do not share): {url}"),
-                        },
-                    );
-                },
-                noop,
-            )?;
-            if let Some(handle) = account {
-                send(
-                    tx,
-                    UiMsg::Toast {
-                        kind: ToastKind::Success,
-                        text: format!("logged in as {handle}"),
-                    },
-                );
-            }
-        }
+        Job::Login => run_login(project, tx)?,
         Job::Logout => {
             commands::logout::logout_session(project)?;
         }

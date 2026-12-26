@@ -50,6 +50,7 @@ pub(crate) fn collect_cases(
     problem: &ProblemRef,
     only: Option<usize>,
 ) -> Result<Vec<(PathBuf, PathBuf)>> {
+    problem.verify_files()?;
     let dir = problem.cases_dir();
     if !dir.is_dir() {
         return Err(AppError::usage(format!(

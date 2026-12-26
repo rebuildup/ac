@@ -45,6 +45,11 @@ pub(crate) struct CaseResult {
     /// Reproduction command.
     #[serde(default)]
     pub cmd: String,
+    /// Case filename and the text supplied to stdin for this run.
+    #[serde(default)]
+    pub input_file: String,
+    #[serde(default)]
+    pub input: Option<String>,
     /// Expected output.
     #[serde(default)]
     pub expected: String,
@@ -157,6 +162,8 @@ pub(crate) fn record_test(
                 exit_code: case.exit_code,
                 status: case.status.to_owned(),
                 cmd: case.cmd.clone(),
+                input_file: case.input_file.clone(),
+                input: case.input.clone(),
                 expected: case.expected.clone(),
                 actual: case.actual.clone(),
                 stderr: case.stderr.clone(),

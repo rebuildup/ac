@@ -16,10 +16,6 @@ use crate::error::{AppError, Result, io};
 use crate::parse::problem::ProblemStatement;
 use crate::state::atomic_write;
 
-/// Rust template written to `src/<label>.rs` on join (never
-/// overwrites an existing file).
-pub(crate) const SOLUTION_TEMPLATE: &str = "use std::io::{self, Read};\n\nfn main() {\n    let mut input = String::new();\n    io::stdin().read_to_string(&mut input).unwrap();\n    // TODO: read the problem input and solve it.\n}\n";
-
 /// What [`materialize_problem`] wrote.
 #[derive(Debug, Default)]
 pub struct Materialized {
@@ -30,7 +26,7 @@ pub struct Materialized {
 }
 
 /// Writes `cases/<label>/` and `src/<label>.rs` for one problem:
-/// `cases/` samples, `problem.json`, and (unless `scaffold` is false)
+/// `cases/` samples, `problem.json`, and (when a template is supplied)
 /// the solution template. Existing files are kept (reported in
 /// [`Materialized::kept`]); use [`refresh_problem`] via `atc get` to
 /// overwrite statement-derived files.
@@ -42,7 +38,7 @@ pub fn materialize_problem(
     contest: &ContestProject,
     statement: &ProblemStatement,
     label: &str,
-    scaffold: bool,
+    template: Option<&str>,
 ) -> Result<Materialized> {
     let case_dir = contest.dir.join("cases").join(label);
     // Never write through a linked `cases/` or case directory —
@@ -90,7 +86,7 @@ pub fn materialize_problem(
         &mut out,
     )?;
 
-    if scaffold {
+    if let Some(template) = template {
         let src_dir = contest.dir.join("src");
         // Same write boundary for the solution source: a linked
         // `src/` must not receive the scaffold.
@@ -99,7 +95,7 @@ pub fn materialize_problem(
         write_or_keep(
             &contest.dir,
             &src_dir.join(format!("{label}.rs")),
-            SOLUTION_TEMPLATE.as_bytes(),
+            template.as_bytes(),
             &mut out,
         )?;
     }
@@ -280,13 +276,14 @@ mod refresh_tests {
     fn materialize_writes_problem_entries_without_overwriting() {
         let (_dir, contest) = temp_contest();
         let statement = statement_with_samples(2);
-        let out = materialize_problem(&contest, &statement, "a", true).expect("materialize");
+        let template = Some(crate::workspace::template::DEFAULT);
+        let out = materialize_problem(&contest, &statement, "a", template).expect("materialize");
         assert!(contest.dir.join("src/a.rs").is_file());
         assert!(contest.dir.join("cases/a/sample_1.in").is_file());
         assert!(contest.dir.join("cases/a/problem.json").is_file());
         assert_ne!(out.written.len(), 0);
         // Second join keeps everything.
-        let out2 = materialize_problem(&contest, &statement, "a", true).expect("re-join");
+        let out2 = materialize_problem(&contest, &statement, "a", template).expect("re-join");
         assert_eq!(out2.written.len(), 0);
         assert_ne!(out2.kept.len(), 0);
     }
@@ -296,7 +293,7 @@ mod refresh_tests {
         let (_dir, contest) = temp_contest();
         let mut statement = statement_with_samples(1);
         statement.task = "abc351_ex".to_owned();
-        materialize_problem(&contest, &statement, "ex", false).expect("materialize");
+        materialize_problem(&contest, &statement, "ex", None).expect("materialize");
         assert!(!contest.dir.join("src/ex.rs").exists());
         assert!(contest.dir.join("cases/ex/problem.json").is_file());
     }

@@ -392,3 +392,4 @@ fn standalone_root_rejects_foreign_contest_join() {
 }
 
 mod preflight;
+mod template;

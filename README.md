@@ -90,13 +90,27 @@ nvim abc350/src/a.rs
 ```sh
 atc test abc350_a
 atc test abc350_a --case 1
+atc test abc350_a --verbose
+atc test abc350_a --list
 ```
+
+失敗した各ケースには入力・期待出力・実際の出力と再実行コマンドが表示されます。
+`--case 1` は成功時も `dbg!` などの標準エラーを表示し、`--verbose` は全ケースを詳しく表示します。
+`--list` はビルドや実行をせず入出力例を確認します。表示が省略された場合は、表示されたコマンドに従って `--json` で全文を取得できます。
+テスト結果にはビルド・ケース実行・全体の経過時間が付きます。並列ケースの実行時間は実際にかかった時間を表示します。
+
+競技前に `atc test abc350_a --prepare` を実行すると、その問題をテストと同じ Cargo プロファイルでビルドします。
+`atc test abc350_a --prepare --dependencies-only` はそのコンテストの依存を取得します。
+参加前に依存のコンパイルも済ませる場合は、対象の toolchain・依存・ロックファイルを持つ Cargo パッケージを `.atc/prepare/` に置き、空の `atc-prepare` バイナリターゲットを用意します。
+ワークスペースのルートで `atc test --prepare --dependencies-only` を実行します。
+準備と競技で同じ絶対パスの `CARGO_TARGET_DIR` を使うと、同じ toolchain・ビルド設定の依存成果を再利用できます。
 
 コンテスト全体を準備するには `atc join abc350` を使います。次のコンテストも同じ場所で `atc join abc351` と実行できます。
 
 ```text
 atcoder/
 ├── .atc/                  設定、セッション、実行結果
+│   └── template.rs        新しい解答の雛形
 ├── abc350/
 │   ├── Cargo.toml
 │   ├── src/
@@ -113,6 +127,18 @@ atcoder/
 ```
 
 `abc350/cases/a/` に移動すると、引数なしの `atc test` でその問題を実行できます。作業ディレクトリに複数の A 問題がある場合は、`abc350_a` のように問題を指定してください。
+
+### 解答の雛形を編集する
+
+既存のワークスペースでは、ルートで `atc init` を再実行すると、雛形ファイルがない場合だけ既定の内容が配置されます。雛形は Git で共有できます。
+
+```sh
+nvim .atc/template.rs
+atc join abc350
+nvim abc350/src/a.rs
+```
+
+CLI と TUI のコンテスト全体・単問 join、Watch-Join は同じ雛形を使います。編集内容は新しく作る解答に適用されます。既存解答は空ファイルでも保全されます。
 
 ### Cargo だけで実行する
 
@@ -146,11 +172,15 @@ Get-Content -Raw cases/a/sample_1.in | cargo run --quiet --bin a
 | `,` / `?` | 設定 / ヘルプ |
 | `q` / `Ctrl+C` | 終了 |
 
+パレットの **prepare selected solution** と **prepare dependencies** は CLI と同じ準備操作です。
+信頼したワークスペースで **allow automatic builds and tests this session** を選ぶと、エディタで保存した選択問題を先行ビルドします。
+`auto_test_on_save` が有効なら、保存後にサンプルテストまで実行します。同じ保存をまとめ、待機中の自動処理より手動テストを優先します。
+
 ## ログインと提出
 
 1. 作業ディレクトリで `atc extension` を実行し、ブラウザ拡張を `.atc/browser-extension/` に書き出します。
 2. 初回は Chrome の `chrome://extensions` でデベロッパーモードを有効にし、「パッケージ化されていない拡張機能を読み込む」から表示されたディレクトリを選びます。atc を更新したら `atc extension` を再実行し、同じ拡張機能の「再読み込み」を押します。
-3. `atc login` を実行し、端末に表示されたペアリング URL を開いて AtCoder へのログインを完了します。端末で接続結果を確認してください。
+3. `atc login` を実行し、開いたブラウザーで AtCoder にログインします。ブラウザーが開かない場合は `atc login --show-pairing-url` を実行し、表示された URL を自分のブラウザーで開いてください。
 
 拡張機能には AtCoder ページを直接補助するモジュールが含まれ、chrome://extensions の「詳細」→「拡張機能のオプション」から機能ごとに ON/OFF を切り替えられます。モジュールはログインや bridge の起動なしで動作するため、ページ補助だけを使う場合は拡張機能の読み込みだけで初期設定は完了します。atc を更新したら `atc extension` を再実行して同梱ファイルを更新し、拡張機能を再読み込みしてください。
 

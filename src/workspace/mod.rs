@@ -22,6 +22,7 @@ pub mod materialize;
 pub mod order;
 mod problem;
 pub mod scope;
+pub(crate) mod template;
 
 pub use boundary::is_legacy_layout;
 pub(crate) use order::compare_case_inputs;
@@ -45,8 +46,7 @@ const MAX_LABEL_LEN: usize = 32;
 pub struct InitOutcome {
     /// Atc root that was initialized.
     pub root: PathBuf,
-    /// `true` when files were created; `false` when already present
-    /// and left untouched.
+    /// Whether the workspace itself was newly initialized.
     pub created: bool,
 }
 
@@ -417,36 +417,33 @@ pub fn normalize_label(raw: &str) -> Result<String> {
 /// Existing ancestor workspace, or I/O failures.
 pub fn init_project(dir: &Path) -> Result<InitOutcome> {
     let root = dir.to_path_buf();
-    if root.join(crate::state::ATC_DIR_NAME).exists() {
-        return Ok(InitOutcome {
-            root,
-            created: false,
-        });
-    }
-    for ancestor in root.ancestors().skip(1) {
-        if ancestor.join(crate::state::ATC_DIR_NAME).is_dir() {
-            return Err(AppError::usage(format!(
-                "{} is inside an existing atc workspace at {}; run `atc init` at the collection root instead",
-                root.display(),
-                ancestor.display()
-            )));
-        }
-    }
-    fs::create_dir_all(&root).map_err(|e| io(&root, e))?;
     let atc_dir = root.join(crate::state::ATC_DIR_NAME);
-    // `.atc` (or an ancestor component below `root`) must not be a
-    // link — `atc init` would otherwise write runtime state outside
-    // the directory the user pointed at.
-    let gitignore = atc_dir.join(".gitignore");
-    boundary::reject_symlinked_components(&root, &gitignore)?;
-    fs::create_dir_all(&atc_dir).map_err(|e| io(&atc_dir, e))?;
+    boundary::reject_symlinked_components(&root, &atc_dir)?;
+    let project = WorkspaceRoot {
+        root: root.clone(),
+        atc_dir,
+    };
+    let created = !project.atc_dir.is_dir();
+    if created {
+        for ancestor in root.ancestors().skip(1) {
+            if ancestor.join(crate::state::ATC_DIR_NAME).is_dir() {
+                return Err(AppError::usage(format!(
+                    "{} is inside an existing atc workspace at {}; run `atc init` at the collection root instead",
+                    root.display(),
+                    ancestor.display()
+                )));
+            }
+        }
+        fs::create_dir_all(&project.atc_dir).map_err(|e| io(&project.atc_dir, e))?;
+    }
+    let gitignore = project.atc_dir.join(".gitignore");
+    project.check_state_path(&gitignore)?;
+    let _lock = crate::state::lock_state(&project)?;
     if !gitignore.exists() {
         fs::write(&gitignore, ATC_GITIGNORE).map_err(|e| io(&gitignore, e))?;
     }
-    Ok(InitOutcome {
-        root,
-        created: true,
-    })
+    template::initialize(&project)?;
+    Ok(InitOutcome { root, created })
 }
 
 #[cfg(test)]

@@ -100,12 +100,13 @@ help を表示する。
 | --- | --- | --- |
 | `atc init [dir]` | collection/contest の atc 状態初期化 | `.atc/`(config/credentials/activities/results/cache/locks)のみ生成。`Cargo.toml`・`src/`・`cases/` は作らない。祖先に `.atc/` があれば拒否。次は `atc join` と案内 |
 | `atc doctor` | 環境診断 | 実行中バイナリのフルパスと PATH 上の解決結果、同名 `atc*` 実行ファイルの競合(PATHEXT sibling を含む)、ブラウザ検出、`.atc/` 書込可否、拡張状態を一覧 |
-| `atc login` | AtCoder ログイン | ペアリング URL を必ず表示。ブラウザを開けた場合も同 URL を表示。未検出時は URL のみ提示し待機。完了時はアカウント名を表示 |
+| `atc login [--show-pairing-url]` | AtCoder ログイン | ブラウザーを開いて操作を待つ。手動ペアリング URL は明示オプション時のみ表示し、活動記録には保存しない。完了時はアカウント名を表示 |
 | `atc extension` | 拡張 export | 同梱 MV3 拡張を `.atc/browser-extension/` へ書き出しパスを表示。login・ネットワーク不要。`atc login` と同一の export 処理。`--json` は `{path, files}` |
 | `atc logout` | 資格情報破棄 | 削除した credential の種別のみ表示 |
 | `atc join <target>` | 問題準備 | target はコンテスト ID(`abc350`)・問題参照(`abc350_a`)・task URL・問題 URL。collection cwd で実行し `<root>/<contest>/` の独立パッケージを生成/更新(§5)。コンテスト指定で配下全問題を一括準備。終了済みコンテストは `/register` POST を投げず practice として扱う(§5)。次は `atc test` と案内 |
 | `atc get [problem]` | 再取得 | `cases/` サンプルと `problem.json` 制約の更新。`src/<label>.rs`・ユーザーケースは保持。差分があれば変更ファイル一覧 |
-| `atc test [problem] [--case N] [--timeout SEC]` | ローカルテスト | 各ケースの pass/fail と最初の失敗 diff、実行コマンドを表示。contest project を cwd に `cargo build --bin <label>`。既定 timeout 30 秒 |
+| `atc test [problem] [--case N] [--timeout SEC] [--verbose\|--list]` | ローカルテスト | ファイル名つきの判定一覧と全失敗の入力・期待出力・stdout・stderr・再実行コマンド。単独ケースまたは `--verbose` は成功分も表示し、`--list` は実行・結果更新なしで入出力を表示。contest project 内で `cargo build --bin <label>`。既定 timeout 30 秒 |
+| `atc test [problem] --prepare [--dependencies-only]` | 競技前のビルド準備 | 選択した 1 問題をテストと同じ Cargo 設定でビルド。依存のみの準備は `.atc/prepare/` の `atc-prepare` ターゲットをビルドするか、指定コンテスト内で `cargo fetch` を実行 |
 | `atc submit [problem] [--language PATTERN]` | 提出と結果確認 | `src/<label>.rs` を提出 → Turnstile が必要なら未送信で停止し公式フォームを案内 → 判定結果(AC/WA/…と実行時間)と結果ページ URL を表示。`--language` 省略時は `.atc/config.json` の `language`、既定 `rust` |
 
 - `atc submit` の提出 ID 特定契約(#768): baseline 取得 → POST →
@@ -303,6 +304,7 @@ contest project のファイル群から再構成できる)。
 ```text
 .atc/
   config.json         # 設定(チーム共有のため gitignore しない)
+  template.rs         # 新規解答の Rust 雛形(チーム共有のため gitignore しない)
   bridge.json         # loopback bridge の port/service token(0600)
   credentials/
     session.json      # REVEL_SESSION 等(0600)
@@ -320,7 +322,7 @@ contest project のファイル群から再構成できる)。
   ネイティブツールから常に利用できる。
 - `.atc/.gitignore` は `credentials/` `bridge.json` `activities/`
   `results/` `cache/` `workspace.lock` `submit/` を除外する。
-  `config.json` は除外しない。
+  `config.json` と `template.rs` は Git で共有できる。
 - `activities/<pid>-<seq>.json`・`results/<contest>/<task>.json`・
   submit ロックは `(contest, task)` の複合 identity でキー付けし、
   同名 label を持つ別コンテストと衝突しない(ファイル名は公式
@@ -340,6 +342,8 @@ contest project のファイル群から再構成できる)。
 - `atc init [dir]` は collection(または standalone contest)直下に
   `.atc/` を生成する。`Cargo.toml`・`src/`・`cases/` は生成しない。
   祖先に `.atc/` がある場合は既存 workspace 内とみなし拒否する。
+  既定の `.atc/template.rs` は欠落時だけ配置するため、既存 workspace
+  のルートでも `atc init` を再実行して追加できる。
 - `atc join <target>` は contest package を `<root>/<contest>/` に
   生成/更新する。全問題 join は tasks 表の公式識別子で label を
   決め、問題ごとに `src/<label>.rs`(解答雛形)と
@@ -349,6 +353,14 @@ contest project のファイル群から再構成できる)。
   ものに限り、表に無い task ID は推測で文面を取りに行かず明示的に
   失敗する。既存の `src/<label>.rs`・ユーザーケース・マニフェスト
   内容は上書きしない。
+- CLI の全問題・単問 join と TUI の join・Watch-Join は同一経路で、
+  書き込み前に workspace の `.atc/template.rs` を一度読み込む。
+  新規解答にその UTF-8 の内容をそのまま複製する。欠落時は組込みの
+  既定値を使い、読み取り不能・不正 UTF-8・非通常ファイル・リンクは
+  コンテストの書き込み前にエラーにする。
+  `nvim .atc/template.rs` → `atc join abc350` → `nvim abc350/src/a.rs`
+  の順で新しい解答に反映できる。空ファイルを含む既存解答を保持し、
+  生成後は contest 単体で Cargo を実行できる(§5.2)。
 - contest package は単一コンテストの容器である。既に他コンテスト
   の問題を保持する package への join、同一 `(contest, task)` を
   別 label ディレクトリが既に claim している状態での join は、
@@ -739,8 +751,13 @@ release-3.2.0 での契約変更:
   contest project / 問題ディレクトリの mtime、選択問題の
   `cases/` を再読し、`nvim` 保存・別プロセスの CLI/TUI 実行・
   judge 進行をキー入力なしで反映する。
-- `auto_follow`(既定 on)で最新 save/activity の問題に追従、
-  `auto_test_on_save` で保存を debounce(400ms)して自動 test。
+- `auto_follow`(既定 on)で最新 save/activity の問題に追従する。
+  パレットで今の TUI セッションの自動ビルドを許可すると、選択問題の
+  保存を 400 ms まとめて先行ビルドする。`auto_test_on_save` が有効なら
+  自動テストを実行する。セッション開始時は毎回未許可とする。
+- 複数問題のテストでは問題単位で判定を表示・保存してから次の問題を
+  ビルドする。ビルド・実行・全体の経過時間を表示し、JSON には
+  ケースごとの入力読込・起動・終了待ち・出力回収時間も含める。
 - 複数ジョブ(例: `submit a` 判定待ち + `test b` 実行中)を問題
   行・Active Jobs strip に並列表示する。
 

@@ -39,16 +39,31 @@ fn main() {
     let result = match command {
         Command::Init { dir } => commands::init::run(dir, json),
         Command::Doctor => commands::doctor::run(json),
-        Command::Login => commands::login::run(json),
+        Command::Login { show_pairing_url } => commands::login::run(show_pairing_url, json),
         Command::Extension => commands::extension::run(json),
         Command::Logout => commands::logout::run(json),
         Command::Join { target } => commands::join::run(&target, json),
         Command::Get { problem } => commands::get::run(problem.as_deref(), json),
         Command::Test {
             problem,
+            prepare: true,
+            dependencies_only,
+            ..
+        } => commands::test::prepare::run(problem.as_deref(), dependencies_only, json),
+        Command::Test {
+            problem,
             case,
             timeout,
-        } => commands::test::run(problem.as_deref(), case, timeout, json),
+            verbose,
+            list,
+            ..
+        } => {
+            if list {
+                commands::test::list(problem.as_deref(), case, json)
+            } else {
+                commands::test::run(problem.as_deref(), case, timeout, verbose, json)
+            }
+        }
         Command::Submit { problem, language } => {
             commands::submit::run(problem.as_deref(), language.as_deref(), json)
         }

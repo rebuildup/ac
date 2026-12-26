@@ -25,19 +25,24 @@ const PAIRING_TTL_SECS: u64 = 0;
 /// # Errors
 ///
 /// Missing project, bridge/browser failures, rejected session.
-pub fn run(json: bool) -> Result<()> {
+pub fn run(show_pairing_url: bool, json: bool) -> Result<()> {
+    if show_pairing_url && json {
+        return Err(AppError::usage(
+            "--show-pairing-url requires interactive text output",
+        ));
+    }
     let ui = Ui::detect(json);
     let project = crate::workspace::require_root()?;
     let spinner = ui.spinner("starting login");
     let account = login_flow(
         &project,
+        show_pairing_url,
         &|url, port, extension_dir| {
             if !json {
                 println!("bridge: 127.0.0.1:{port}");
-                println!(
-                    "private pairing URL (open in your browser only; do not share):\n{}",
-                    ui.link(url, url)
-                );
+                if let Some(notice) = pairing_notice(show_pairing_url, url, ui) {
+                    println!("{notice}");
+                }
                 println!("extension files: {}", extension_dir.display());
                 println!(
                     "if the atc extension is not loaded yet: chrome://extensions → Developer mode → Load unpacked → select the directory above"
@@ -68,6 +73,15 @@ pub fn run(json: bool) -> Result<()> {
     Ok(())
 }
 
+fn pairing_notice(show: bool, url: &str, ui: Ui) -> Option<String> {
+    show.then(|| {
+        format!(
+            "private pairing URL (open in your browser only; do not share):\n{}",
+            ui.link(url, url)
+        )
+    })
+}
+
 /// Core login flow shared by the CLI and the TUI worker.
 ///
 /// `on_pairing` fires once the bridge is up with the pairing URL and
@@ -79,11 +93,12 @@ pub fn run(json: bool) -> Result<()> {
 /// Bridge/browser failures, rejected session.
 pub(crate) fn login_flow(
     project: &WorkspaceRoot,
+    allow_manual: bool,
     on_pairing: &(dyn Fn(&str, u16, &PathBuf) + Sync),
     phase: &(dyn Fn(&str) + Sync),
 ) -> Result<Option<String>> {
     let writer = crate::activity::ActivityWriter::begin(project, "login", None);
-    let result = login_flow_inner(project, on_pairing, &|text| {
+    let result = login_flow_inner(project, allow_manual, on_pairing, &|text| {
         if let Some(rest) = text.strip_prefix("note: ") {
             writer.notice(rest);
         } else {
@@ -101,6 +116,7 @@ pub(crate) fn login_flow(
 /// Untracked login body; see [`login_flow`].
 fn login_flow_inner(
     project: &WorkspaceRoot,
+    allow_manual: bool,
     on_pairing: &(dyn Fn(&str, u16, &PathBuf) + Sync),
     phase: &(dyn Fn(&str) + Sync),
 ) -> Result<Option<String>> {
@@ -131,9 +147,12 @@ fn login_flow_inner(
 
     on_pairing(&url, port, &extension_dir);
     if let Err(err) = browser::open_url(&url) {
-        phase(&format!(
-            "note: could not open a browser automatically ({err}); open the pairing URL manually"
-        ));
+        if !allow_manual {
+            return Err(AppError::env(format!(
+                "could not open the browser ({err}); run `atc login --show-pairing-url` for manual pairing"
+            )));
+        }
+        phase("note: open the displayed private pairing URL in your browser");
     }
 
     phase("waiting for sign-in in the browser");
@@ -166,4 +185,16 @@ fn login_flow_inner(
         );
     }
     Ok(account)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn private_pairing_url_requires_an_explicit_request() {
+        let url = "https://atcoder.jp/login#private-pairing-fixture";
+        let ui = crate::ui::Ui::forced(false, false);
+        assert!(super::pairing_notice(false, url, ui).is_none());
+        let shown = super::pairing_notice(true, url, ui).unwrap();
+        assert!(shown.contains(url) && shown.contains("do not share"));
+    }
 }

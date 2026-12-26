@@ -28,7 +28,11 @@ pub enum Command {
     /// browser, project state.
     Doctor,
     /// Log in to `AtCoder` via the browser bridge extension.
-    Login,
+    Login {
+        /// Display a private pairing URL for manual browser recovery.
+        #[arg(long)]
+        show_pairing_url: bool,
+    },
     /// Export the bundled browser extension (no login required).
     Extension,
     /// Discard the stored `AtCoder` session.
@@ -44,13 +48,25 @@ pub enum Command {
         /// Problem to refresh (default: all joined problems).
         problem: Option<String>,
     },
-    /// Build and run local test cases.
+    /// Build and run local test cases, or prepare a build.
     Test {
         /// Problem to test (default: all joined problems).
         problem: Option<String>,
-        /// Run only case N (1-based, in filename order).
+        /// Build one selected solution without running cases.
+        #[arg(long, conflicts_with_all = ["case", "timeout", "list", "verbose"])]
+        prepare: bool,
+        /// Prepare a workspace dependency template or fetch contest dependencies.
+        #[arg(long, requires = "prepare")]
+        dependencies_only: bool,
+        /// Select case N (1-based, in natural filename order).
         #[arg(long)]
         case: Option<usize>,
+        /// Show input, expected output, stdout and stderr for every run.
+        #[arg(long, conflicts_with = "list")]
+        verbose: bool,
+        /// List case input and expected output without building or running.
+        #[arg(long)]
+        list: bool,
         /// Per-case timeout in seconds.
         #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
         timeout: u64,
