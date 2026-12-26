@@ -15,7 +15,8 @@ use crate::workspace::compare_case_inputs;
 use super::SkippedTarget;
 
 /// All targets' case pairs: `(problem, (input, expected) cases)`.
-pub(super) type CollectedCases = Vec<(ProblemRef, Vec<(PathBuf, PathBuf)>)>;
+pub(crate) type CasePair = (PathBuf, PathBuf);
+pub(super) type CollectedCases = Vec<(ProblemRef, Vec<CasePair>)>;
 
 /// Collects case pairs for every target. With several targets a
 /// collection failure skips that problem (recorded in `skipped`);

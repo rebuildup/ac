@@ -19,7 +19,7 @@ const SRC = readFileSync(
 );
 
 test('retired submit pairing cannot start a challenge in either tab', async () => {
-    const { calls, send } = makeHarness(async () => {
+    const { calls, send, localWrites } = makeHarness(async () => {
         assert.fail('retired submit pairing must not fetch');
     });
     for (const [id, task] of [[1, 'abc350_a'], [2, 'abc350_b']]) {
@@ -28,11 +28,14 @@ test('retired submit pairing cannot start a challenge in either tab', async () =
             { tab: { id }, url: `https://atcoder.jp/contests/abc350/tasks/${task}` }
         );
     }
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(localWrites, []);
     assert.deepEqual(calls, { executeScript: [], fetch: [], tabsCreate: [] });
 });
 
 function makeHarness(fetchImpl, opts = {}) {
     const calls = { executeScript: [], fetch: [], tabsCreate: [] };
+    const localWrites = [];
     const sessionData = opts.sessionData || {};
     const cookiesGet = opts.cookiesGet || (async () => null);
     let listener = null;
@@ -101,7 +104,7 @@ function makeHarness(fetchImpl, opts = {}) {
                     set: async () => {},
                     remove: async () => {},
                 },
-                local: { get: async () => ({}), set: async () => {} },
+                local: { get: async () => ({}), set: async data => { localWrites.push(data); } },
                 onChanged: { addListener() {} },
             },
             runtime: {
@@ -163,7 +166,7 @@ function makeHarness(fetchImpl, opts = {}) {
             if (keepOpen !== true) resolve(undefined);
         });
     }
-    return { calls, tabUrls, pagePaths, send, listener };
+    return { calls, tabUrls, pagePaths, send, listener, localWrites };
 }
 
 const ATC_SENDER = {

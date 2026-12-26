@@ -16,8 +16,10 @@ fn new_contest_gets_standalone_locked_rust_files_and_keeps_handedited_files() {
         )
         .unwrap();
     };
-    join("abc351", "a");
     let contest = root.root.join("abc351");
+    fs::create_dir(&contest).unwrap();
+    assert!(pending_problem("abc351", "abc351_a", "a").needs_new_package(&root));
+    join("abc351", "a");
     let manifest = fs::read_to_string(contest.join("Cargo.toml")).unwrap();
     let lock = fs::read_to_string(contest.join("Cargo.lock")).unwrap();
     assert!(manifest.contains("edition = \"2024\""));

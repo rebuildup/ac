@@ -124,7 +124,8 @@ pub(super) struct Progress<'a> {
     pub started: Instant,
     pub phase: &'a (dyn Fn(&str) + Sync),
     pub note: &'a dyn Fn(&str),
-    pub started_target: &'a dyn Fn(&ProblemRef),
+    pub started_target: &'a dyn Fn(&ProblemRef, &[cases::CasePair]),
+    pub original_timeout: Duration,
     pub finished_target: &'a dyn Fn(&[CaseReport]),
 }
 
@@ -164,12 +165,12 @@ pub(super) fn execute(
     let first_verdict = OnceLock::new();
 
     for (problem, cases) in case_sets {
-        (progress.started_target)(&problem);
+        (progress.started_target)(&problem, &cases);
         phase(&format!("building {}", problem.display()));
         let build_started = Instant::now();
         let build = build_problem(root, &problem, profile);
         build_time += build_started.elapsed();
-        let result = match build {
+        let mut result = match build {
             Ok(BuiltBin {
                 executable,
                 lock: _lock,
@@ -209,6 +210,14 @@ pub(super) fn execute(
             }
             Err(err) => return Err(err),
         };
+        if progress.original_timeout != Duration::from_secs(30) {
+            for row in &mut result {
+                row.cmd.push_str(&format!(
+                    " --timeout {}",
+                    progress.original_timeout.as_secs()
+                ));
+            }
+        }
         (progress.finished_target)(&result);
         reports.extend(result);
     }

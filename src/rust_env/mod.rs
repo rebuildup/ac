@@ -338,9 +338,7 @@ fn refresh(
         .as_ref()
         .map_or(0, |entry| entry.checked_at)
         .max(cache.failure.as_ref().map_or(0, |entry| entry.attempted_at));
-    if last > started {
-        return Ok(cache);
-    }
+
     let finished = now()?;
     match result {
         Ok(snapshot) => {
@@ -358,7 +356,9 @@ fn refresh(
             });
         }
     }
-    cache.save(root)?;
+    if last <= started {
+        cache.save(root)?;
+    }
     Ok(cache)
 }
 

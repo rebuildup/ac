@@ -155,6 +155,9 @@ fn login_flow_inner(
         phase("note: open the displayed private pairing URL in your browser");
     }
 
+    if !allow_manual {
+        phase("note: if the browser did not open, cancel and run `atc login --show-pairing-url`");
+    }
     phase("waiting for sign-in in the browser");
     let session = match slot.owned() {
         Some(bridge) => bridge.wait_login(&trial, LOGIN_TIMEOUT)?,

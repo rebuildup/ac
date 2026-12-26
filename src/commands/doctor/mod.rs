@@ -285,11 +285,41 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// kills the child on expiry. `Ok(None)` means timed out; spawn
 /// errors propagate as `Err`.
 fn output_bounded(cmd: &mut Command, cap: Duration) -> std::io::Result<Option<Output>> {
-    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    use std::io::Read;
+    fn drain(
+        pipe: impl Read + Send + 'static,
+    ) -> std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let result = pipe
+                .take(1024 * 1024)
+                .read_to_end(&mut bytes)
+                .map(|_| bytes);
+            let _ = tx.send(result);
+        });
+        rx
+    }
     let deadline = Instant::now() + cap;
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let stdout = drain(child.stdout.take().expect("piped stdout"));
+    let stderr = drain(child.stderr.take().expect("piped stderr"));
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => return child.wait_with_output().map(Some),
+            Ok(Some(status)) => {
+                let remaining = || deadline.saturating_duration_since(Instant::now());
+                let Ok(stdout) = stdout.recv_timeout(remaining()) else {
+                    return Ok(None);
+                };
+                let Ok(stderr) = stderr.recv_timeout(remaining()) else {
+                    return Ok(None);
+                };
+                return Ok(Some(Output {
+                    status,
+                    stdout: stdout?,
+                    stderr: stderr?,
+                }));
+            }
             Ok(None) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(25));
             }
@@ -390,6 +420,17 @@ mod tests {
         )
         .expect("write settings");
         assert!(rustup_home_diagnosis(dir.path()).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_bounded_limits_inherited_pipes() {
+        let result = output_bounded(
+            Command::new("sh").args(["-c", "sleep 3 &"]),
+            Duration::from_millis(250),
+        )
+        .unwrap();
+        assert!(result.is_none());
     }
 
     #[cfg(unix)]

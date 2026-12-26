@@ -96,18 +96,30 @@ pub(super) fn checks(cwd: &Path) -> Vec<Check> {
     checks
 }
 
-/// A direct Rustup override is known before Cargo starts, with no probe.
+/// Resolve aliases without installing a toolchain.
 pub(super) fn check_explicit_override(dir: &Path, override_name: Option<&str>) -> Result<()> {
-    let Some(effective) = override_name
-        .and_then(|toolchain| toolchain.split('-').next())
-        .filter(|version| crate::rust_env::exact_version(version))
-    else {
+    let Some(name) = override_name else {
         return Ok(());
     };
-    if let Some(pin) = contest_pin(dir)?
-        && crate::rust_env::exact_version(&pin)
-        && effective != pin
-    {
+    let Some(pin) = contest_pin(dir)?.filter(|pin| crate::rust_env::exact_version(pin)) else {
+        return Ok(());
+    };
+    let version = name.split('-').next().unwrap_or_default();
+    let resolved;
+    let effective = if crate::rust_env::exact_version(version) {
+        version
+    } else {
+        resolved = probe(dir, "rustup", &["run", name, "rustc", "--version"]);
+        resolved
+            .as_deref()
+            .and_then(|text| release(text, "rustc"))
+            .ok_or_else(|| {
+                AppError::usage(
+                    "cannot verify RUSTUP_TOOLCHAIN; unset the override and run atc doctor",
+                )
+            })?
+    };
+    if effective != pin {
         return Err(AppError::usage(format!(
             "{} requires Rust {pin}, but RUSTUP_TOOLCHAIN selects {effective}; unset the override and run atc doctor",
             dir.display()

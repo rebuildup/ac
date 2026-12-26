@@ -42,6 +42,7 @@ pub enum Overlay {
     Doctor,
     /// Preview and confirm changes to one contest's generated Rust files.
     RustUpdate {
+        request: u64,
         contest: String,
         result: Option<Result<crate::rust_env::update::Report, String>>,
         scroll: u16,

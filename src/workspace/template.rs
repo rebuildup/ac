@@ -1,7 +1,7 @@
 //! The workspace's editable Rust solution template.
 
 use std::borrow::Cow;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{ErrorKind, Write};
 
 use crate::error::{AppError, Result, io};
@@ -12,8 +12,12 @@ pub(crate) const DEFAULT: &str = "use std::io::{self, Read};\n\nfn main() {\n   
 pub(super) fn initialize(root: &WorkspaceRoot) -> Result<()> {
     let path = root.atc_dir.join("template.rs");
     root.check_state_path(&path)?;
-    match OpenOptions::new().write(true).create_new(true).open(&path) {
-        Ok(mut file) => file.write_all(DEFAULT.as_bytes()).map_err(|e| io(&path, e)),
+    let mut staged = tempfile::NamedTempFile::new_in(&root.atc_dir).map_err(|e| io(&path, e))?;
+    staged
+        .write_all(DEFAULT.as_bytes())
+        .map_err(|e| io(&path, e))?;
+    match staged.persist_noclobber(&path).map_err(|e| e.error) {
+        Ok(_) => Ok(()),
         Err(e) if e.kind() == ErrorKind::AlreadyExists => check_regular_file(
             &path,
             &fs::symlink_metadata(&path).map_err(|e| io(&path, e))?,

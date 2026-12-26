@@ -55,7 +55,7 @@ impl PendingJoin {
     }
 
     pub(super) fn needs_new_package(&self, root: &WorkspaceRoot) -> bool {
-        path_is_missing(&contest_dir_for(root, self.contest()))
+        needs_scaffold(&contest_dir_for(root, self.contest()))
     }
 }
 
@@ -124,7 +124,7 @@ pub(super) fn commit_joins(
     // Phase 2 — write: package skeleton, problem dirs, then one
     // atomic manifest update registering every needed `[[bin]]`.
     if let Some(contest_env) = contest_env
-        && path_is_missing(&contest_dir)
+        && needs_scaffold(&contest_dir)
     {
         contest_env.create(&contest_dir)?;
     }
@@ -162,8 +162,13 @@ pub(super) fn commit_joins(
     Ok(results)
 }
 
-fn path_is_missing(path: &std::path::Path) -> bool {
-    fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+fn needs_scaffold(path: &std::path::Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            meta.is_dir() && fs::read_dir(path).is_ok_and(|mut items| items.next().is_none())
+        }
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 /// Phase-1 collision checks for [`commit_joins`]: label uniqueness

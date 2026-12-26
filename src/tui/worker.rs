@@ -39,6 +39,7 @@ pub enum UiMsg {
     /// `atc doctor` rows for the diagnostics modal.
     DoctorDone(Vec<commands::doctor::Check>),
     RustUpdateDone {
+        request: u64,
         contest: String,
         result: Result<crate::rust_env::update::Report, String>,
     },
@@ -96,6 +97,7 @@ pub enum Job {
     SyncRust,
     /// Inspect the generated Rust files, or apply an inspected plan.
     RustUpdate {
+        request: u64,
         contest: String,
         plan: Option<String>,
     },
@@ -284,7 +286,7 @@ fn run_login(project: &WorkspaceRoot, tx: &Sender<UiMsg>) -> crate::error::Resul
                 tx,
                 UiMsg::Toast {
                     kind: ToastKind::Info,
-                    text: "Sign in in the browser window".to_owned(),
+                    text: "Sign in in the browser. If it did not open, cancel and run atc login --show-pairing-url".to_owned(),
                 },
             );
         },
@@ -370,17 +372,20 @@ fn run_job(project: &WorkspaceRoot, job: &Job, tx: &Sender<UiMsg>) -> crate::err
             commands::get::refresh_targets(project, &scope, problem.as_deref(), noop)?;
         }
         Job::Login => run_login(project, tx)?,
-        Job::Logout => {
-            commands::logout::logout_session(project)?;
-        }
+        Job::Logout => commands::logout::logout_session(project)?,
         Job::Doctor => {
             let checks = commands::doctor::diagnose();
             send(tx, UiMsg::DoctorDone(checks));
         }
         Job::SyncRust => forward_note(tx, &crate::rust_env::sync_from_tui(project)?),
-        Job::RustUpdate { contest, plan } => send(
+        Job::RustUpdate {
+            request,
+            contest,
+            plan,
+        } => send(
             tx,
             UiMsg::RustUpdateDone {
+                request: *request,
                 contest: contest.clone(),
                 result: crate::rust_env::update::run_for_contest(project, contest, plan.as_deref())
                     .map_err(|error| error.to_string()),
