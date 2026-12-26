@@ -86,6 +86,7 @@ impl Drain {
 pub(super) fn run_case(exe: &Path, input: &Path, timeout: Duration) -> Result<CaseRun> {
     let started = Instant::now();
     let data = fs::read(input).map_err(|e| io(input, e))?;
+    let input = String::from_utf8_lossy(&data).into_owned();
     let mut child: Child = Command::new(exe)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -132,6 +133,7 @@ pub(super) fn run_case(exe: &Path, input: &Path, timeout: Duration) -> Result<Ca
     let stdout_bytes = stdout.as_ref().map_or_else(Vec::new, Drain::take);
     let stderr_bytes = stderr.as_ref().map_or_else(Vec::new, Drain::take);
     Ok(CaseRun {
+        input,
         timed_out,
         exit_code: exit_status.and_then(|status| status.code()),
         stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),

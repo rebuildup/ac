@@ -58,9 +58,15 @@ pub enum Command {
     Test {
         /// Problem to test (default: all joined problems).
         problem: Option<String>,
-        /// Run only case N (1-based, in filename order).
+        /// Select case N (1-based, in natural filename order).
         #[arg(long)]
         case: Option<usize>,
+        /// Show input, expected output, stdout and stderr for every run.
+        #[arg(long, conflicts_with = "list")]
+        verbose: bool,
+        /// List case input and expected output without building or running.
+        #[arg(long)]
+        list: bool,
         /// Per-case timeout in seconds.
         #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
         timeout: u64,
