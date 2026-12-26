@@ -36,7 +36,11 @@ features = ["derive"]
 
 依存の選択や指定を変えると、公式 lock を起点に Cargo が必要な差分を解決する。解決に必要なレジストリ情報が未取得ならネットワークと指定版の Cargo が必要になる。解決に失敗した場合はコンテストを生成しない。公式一覧の明示指定は `language-list` に保存できる。
 
-新規コンテストには `rust-toolchain.toml`、`Cargo.toml`、`Cargo.lock`、`.cargo/config.toml` が揃う。コンテストに移動して `cargo fetch --locked` でクレートを取得できる。コンテスト開始前は、collection のルートから `atc test --prepare --dependencies-only` で公式 lock のクレートを取得できる。Cargo の取得キャッシュが後続のコンテストでも使われる。選択済みの問題は `atc test <problem> --prepare` でテストと同じ設定で事前ビルドする。取得済みの環境なら `cargo build --locked --offline --bin a` でビルドできる。公式の全依存を選ぶ場合は、取得に加えて最初のビルドにも時間がかかる。取得前にオフラインで使う場合は `dependencies = "none"` を選び、指定版の Rust/Cargo を用意する。
+新規コンテストには `rust-toolchain.toml`、`Cargo.toml`、`Cargo.lock`、`.cargo/config.toml` が揃う。コンテストに移動して `cargo fetch --locked` でクレートを取得できる。取得済みなら `cargo build --locked --offline --bin a` で単体ビルドできる。
+
+競技前には collection のルートで `atc test --prepare --dependencies-only` を実行する。TUI の `prepare dependencies` も同じ collection の準備を行う。選択済みの依存、lock、toolchain、ビルドプロファイルで依存をコンパイルする。Cargo の出力先が既定なら `.atc/cache/dependency-target/` を使い、以降の `atc test` と `atc test <problem> --prepare` が同じ場所を参照する。明示した Cargo の出力先を使う場合は、準備とテストの両方から同じ場所が見える必要がある。準備用の一時パッケージ内にしか出力できない場合は取得だけ行い、その理由を表示する。
+
+Cargo は実効コンパイラ・設定・対象・依存の組み合わせごとに成果の再利用を判断する。`atc test --json` の `dependencies` は、問題ごとに Cargo が fresh と報告したビルド単位数、再コンパイルした数、準備との不一致を記録する。問題を指定した依存準備と、単体コンテストから実行する依存準備はクレートを取得する。取得前にオフラインで使う場合は `dependencies = "none"` を選び、指定版の Rust/Cargo を用意する。
 
 ## 同期と照合
 

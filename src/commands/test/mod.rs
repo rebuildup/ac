@@ -4,6 +4,7 @@ pub(crate) mod build;
 pub(crate) mod cases;
 pub(crate) mod diff;
 pub(crate) mod engine;
+mod preparation_cache;
 pub(crate) mod prepare;
 pub(crate) mod report;
 mod run;
@@ -17,7 +18,7 @@ use crate::ui::Ui;
 use crate::workspace::ProblemRef;
 use crate::workspace::scope::{require_root, scope_here, select_problems};
 
-use engine::{CaseReport, Progress, TestTiming, execute};
+use engine::{CaseReport, DependencyBuild, Execution, Progress, TestTiming, execute};
 
 /// Aggregated result of [`run_tests`].
 #[derive(Debug)]
@@ -34,6 +35,7 @@ pub(crate) struct TestReport {
     pub skipped: Vec<SkippedTarget>,
     /// Wall-clock build, execution and total times.
     pub timing: TestTiming,
+    pub dependencies: Vec<DependencyBuild>,
 }
 
 /// `(targets, skipped)` pair returned by [`select_targets`].
@@ -201,6 +203,7 @@ fn run_tests_inner(
         &Progress {
             started,
             phase: events.phase,
+            note: events.note,
             started_target: &|problem| {
                 active.replace(Some(crate::activity::results::TestAttempt::begin(
                     problem, case,
@@ -219,7 +222,12 @@ fn run_tests_inner(
     if let Some(attempt) = active.take() {
         record(&[], attempt);
     }
-    let (cases, exec_skipped, timing) = result?;
+    let Execution {
+        cases,
+        skipped: exec_skipped,
+        timing,
+        dependencies,
+    } = result?;
     skipped.extend(exec_skipped);
     if cases.is_empty() {
         return Err(AppError::usage(match case {
@@ -234,6 +242,7 @@ fn run_tests_inner(
         cases,
         skipped,
         timing,
+        dependencies,
     })
 }
 

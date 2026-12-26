@@ -101,9 +101,9 @@ atc test abc350_a --list
 
 競技前に `atc test abc350_a --prepare` を実行すると、その問題をテストと同じ Cargo プロファイルでビルドします。
 `atc test abc350_a --prepare --dependencies-only` はそのコンテストの依存を取得します。
-参加前に依存のコンパイルも済ませる場合は、対象の toolchain・依存・ロックファイルを持つ Cargo パッケージを `.atc/prepare/` に置き、空の `atc-prepare` バイナリターゲットを用意します。
-ワークスペースのルートで `atc test --prepare --dependencies-only` を実行します。
-同じワークスペースの準備と競技で同じ絶対パスの `CARGO_TARGET_DIR` を使うと、同じ toolchain・ビルド設定の依存成果を再利用できます。
+参加前に依存をコンパイルするには、collection のルートで `atc test --prepare --dependencies-only` を実行します。TUI ではパレットの `prepare dependencies` を選びます。
+atc が選択済み Rust 環境から一時パッケージを生成します。準備が成功すると、同じ collection で後から join したコンテストでも、Cargo が同じ設定の依存成果を再利用します。
+明示した Cargo の出力先はそのまま使います。準備時と異なる出力先・プロファイルや Cargo が再コンパイルした依存はテスト時に表示します。
 
 コンテスト全体を準備するには `atc join abc350` を使います。次のコンテストも同じ場所で `atc join abc351` と実行できます。
 

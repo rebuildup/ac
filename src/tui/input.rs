@@ -334,7 +334,7 @@ fn run_palette_action(state: &mut AppState, action: palette::Action) {
         palette::Action::PrepareDependencies => push(
             state,
             Job::Prepare {
-                problem: state.selected_entry().map(ProblemRef::key),
+                problem: None,
                 dependencies_only: true,
                 quiet: false,
             },
