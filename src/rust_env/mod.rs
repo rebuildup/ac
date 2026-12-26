@@ -197,6 +197,22 @@ pub(crate) fn doctor_expectation(root: &WorkspaceRoot) -> Result<DoctorExpectati
     })
 }
 
+/// The configuration's expected manifest and lock for diagnostics only.
+pub(crate) fn expected_cargo_files(
+    root: &WorkspaceRoot,
+    package_name: &str,
+) -> Result<(toml_edit::DocumentMut, toml_edit::DocumentMut)> {
+    let settings = project::Settings::read(root)?;
+    let snapshot = if settings.bundled {
+        bundled()
+    } else {
+        Cache::read(root)?.selected().0
+    };
+    snapshot.validate()?;
+    let files = ContestEnv { snapshot, settings }.files(package_name)?;
+    Ok((files.manifest, files.lock))
+}
+
 /// Selects the environment for a new contest. All upstream work runs before
 /// join takes the workspace lock and before any contest files are written.
 pub(crate) fn for_join(

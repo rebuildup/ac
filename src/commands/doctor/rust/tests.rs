@@ -99,3 +99,21 @@ fn compiler_probe_uses_same_contest_configured_executable_as_cargo_build() {
     assert!(invocations.lines().any(|line| line == "--version"));
     assert!(invocations.lines().any(|line| line == "--crate-name"));
 }
+
+#[test]
+fn explicit_rustup_override_must_match_the_contest_pin() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        temp.path().join("rust-toolchain.toml"),
+        "[toolchain]\nchannel = \"1.89.0\"\n",
+    )
+    .unwrap();
+    assert!(check_explicit_override(temp.path(), None).is_ok());
+    assert!(check_explicit_override(temp.path(), Some("1.89.0-x86_64-pc-windows-msvc")).is_ok());
+    let error = check_explicit_override(temp.path(), Some("1.100.0")).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("RUSTUP_TOOLCHAIN selects 1.100.0")
+    );
+}

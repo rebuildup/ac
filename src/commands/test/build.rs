@@ -32,6 +32,7 @@ pub(super) fn build_problem(problem: &ProblemRef, profile: &str) -> Result<PathB
             problem.source_path().display()
         )));
     }
+    crate::commands::doctor::check_rust_override(dir)?;
     let bin = resolve_bin(dir, &problem.label)?;
     build_bin(dir, profile, &bin)
 }

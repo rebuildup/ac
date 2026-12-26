@@ -14,6 +14,8 @@ use crate::error::{AppError, Result, io};
 use crate::workspace::scope::{ScopeKind, resolve_scope};
 use crate::workspace::{boundary, find_root};
 
+mod dependencies;
+
 use super::{Check, PROBE_TIMEOUT, output_bounded};
 
 pub(super) fn checks(cwd: &Path) -> Vec<Check> {
@@ -83,8 +85,35 @@ pub(super) fn checks(cwd: &Path) -> Vec<Check> {
         return checks;
     }
     let result = inspect_tools(directory, &pin);
+    let can_probe_cargo = result.failure.is_none() && result.cargo.as_deref() == Some(pin.as_str());
     checks.push(result.check(directory, contest, &pin, &expected.official));
+    if contest.is_some() {
+        match dependencies::checks(&root, directory, can_probe_cargo) {
+            Ok(rows) => checks.extend(rows),
+            Err(error) => checks.push(Check::warn("rust-dependencies", error.to_string())),
+        }
+    }
     checks
+}
+
+/// A direct Rustup override is known before Cargo starts, with no probe.
+pub(super) fn check_explicit_override(dir: &Path, override_name: Option<&str>) -> Result<()> {
+    let Some(effective) = override_name
+        .and_then(|toolchain| toolchain.split('-').next())
+        .filter(|version| crate::rust_env::exact_version(version))
+    else {
+        return Ok(());
+    };
+    if let Some(pin) = contest_pin(dir)?
+        && crate::rust_env::exact_version(&pin)
+        && effective != pin
+    {
+        return Err(AppError::usage(format!(
+            "{} requires Rust {pin}, but RUSTUP_TOOLCHAIN selects {effective}; unset the override and run atc doctor",
+            dir.display()
+        )));
+    }
+    Ok(())
 }
 
 fn contest_pin(dir: &Path) -> Result<Option<String>> {

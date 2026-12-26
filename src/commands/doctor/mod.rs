@@ -131,6 +131,11 @@ pub fn run(json: bool) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn check_rust_override(dir: &Path) -> Result<()> {
+    let override_name = std::env::var("RUSTUP_TOOLCHAIN").ok();
+    rust::check_explicit_override(dir, override_name.as_deref())
+}
+
 fn env_checks() -> Vec<Check> {
     let mut checks = vec![binary_check()];
     let cargo_ok = push_tool_check(&mut checks, "cargo", &["--version"]);

@@ -163,6 +163,7 @@ fn submit_solution_inner(
     // and the check runs before `Client` exists, so a violation can
     // never reach the network (design doc §5.6).
     problem.verify_files().map_err(not_sent)?;
+    crate::commands::doctor::check_rust_override(&problem.package).map_err(not_sent)?;
     let source_path = problem.source_path();
     if !source_path.is_file() {
         return Err(AppError::usage(format!(

@@ -101,15 +101,15 @@ pub(crate) struct ContestEnv {
     pub(super) settings: Settings,
 }
 
-struct PackageFiles {
-    manifest: DocumentMut,
-    lock: DocumentMut,
+pub(super) struct PackageFiles {
+    pub(super) manifest: DocumentMut,
+    pub(super) lock: DocumentMut,
     toolchain: String,
     cargo_config: String,
 }
 
 impl ContestEnv {
-    fn files(&self, name: &str) -> Result<PackageFiles> {
+    pub(super) fn files(&self, name: &str) -> Result<PackageFiles> {
         let manifest = declaration::document(&self.snapshot.manifest, "construction manifest")?;
         let package = declaration::table(&manifest, "package")?;
         let edition = self
