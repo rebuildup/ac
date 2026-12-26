@@ -16,6 +16,8 @@ mod declaration;
 mod lock;
 mod official;
 mod project;
+mod selection;
+pub(crate) mod update;
 
 pub(crate) use declaration::exact_version;
 pub(crate) use project::{ContestEnv, initialize};
@@ -31,7 +33,7 @@ const CACHE_PATH: &str = "cache/rust-environment.json";
 const CACHE_LIMIT: u64 = 5 * 1024 * 1024;
 const REFRESH_AFTER_SECS: u64 = 24 * 60 * 60;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Sources {
     list_url: String,
     definition_url: String,
@@ -40,7 +42,7 @@ struct Sources {
     lock_digest: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Snapshot {
     version: String,
     manifest: String,
@@ -201,7 +203,7 @@ pub(crate) fn doctor_expectation(root: &WorkspaceRoot) -> Result<DoctorExpectati
 pub(crate) fn expected_cargo_files(
     root: &WorkspaceRoot,
     package_name: &str,
-) -> Result<(toml_edit::DocumentMut, toml_edit::DocumentMut)> {
+) -> Result<(toml_edit::DocumentMut, Option<toml_edit::DocumentMut>)> {
     let settings = project::Settings::read(root)?;
     let snapshot = if settings.bundled {
         bundled()
@@ -209,8 +211,38 @@ pub(crate) fn expected_cargo_files(
         Cache::read(root)?.selected().0
     };
     snapshot.validate()?;
-    let files = ContestEnv { snapshot, settings }.files(package_name)?;
-    Ok((files.manifest, files.lock))
+    let original = declaration::document(&snapshot.manifest, "construction manifest")?;
+    let dependencies = settings.dependencies(&original["dependencies"])?;
+    let custom = dependencies
+        .as_table_like()
+        .is_some_and(|table| !table.is_empty())
+        && dependencies.to_string() != original["dependencies"].to_string();
+    if custom {
+        let mut desired = toml_edit::DocumentMut::new();
+        desired["dependencies"] = dependencies;
+        return Ok((desired, None));
+    }
+    let ContestEnv(files) = ContestEnv::resolve(&snapshot, &settings, package_name, |_| {
+        Err(invalid("diagnostics do not resolve a new lockfile"))
+    })?;
+    let lock = declaration::document(&files.lockfile, "expected contest lockfile")?;
+    Ok((files.manifest, Some(lock)))
+}
+
+pub(crate) fn lock_matches_selection(
+    manifest: &toml_edit::DocumentMut,
+    desired: &toml_edit::DocumentMut,
+    actual_lock: &str,
+) -> Result<()> {
+    let package = declaration::table(manifest, "package")?;
+    let field = |name| {
+        package
+            .get(name)
+            .and_then(toml_edit::Item::as_str)
+            .ok_or_else(|| invalid(format!("missing package {name}")))
+    };
+    let direct = declaration::dependency_versions(declaration::table(desired, "dependencies")?)?;
+    lock::validate(actual_lock, (field("name")?, field("version")?), &direct)
 }
 
 /// Selects the environment for a new contest. All upstream work runs before
@@ -253,7 +285,12 @@ pub(crate) fn for_join(
         snapshot
     };
     snapshot.validate()?;
-    Ok(ContestEnv { snapshot, settings })
+    ContestEnv::new(
+        root,
+        &snapshot,
+        &settings,
+        &crate::workspace::manifest::package_name(contest),
+    )
 }
 
 /// Selects a package for an explicit dependency preparation before join.
@@ -281,7 +318,10 @@ pub(crate) fn for_preparation(root: &WorkspaceRoot) -> Result<(ContestEnv, Strin
     snapshot.validate()?;
     let version = settings.toolchain.as_deref().unwrap_or(&snapshot.version);
     let description = format!("Rust {version} ({status})");
-    Ok((ContestEnv { snapshot, settings }, description))
+    Ok((
+        ContestEnv::new(root, &snapshot, &settings, "atc-preparation")?,
+        description,
+    ))
 }
 
 fn refresh(

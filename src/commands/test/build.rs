@@ -1,9 +1,12 @@
 //! Cargo owns artifact freshness, including dependency, profile and toolchain changes.
 
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::Duration;
 
-use crate::error::{AppError, Result};
+use crate::error::{AppError, Result, io};
+use crate::state::{FileLock, WorkspaceRoot, acquire_file_lock};
 use crate::workspace::ProblemRef;
 use crate::workspace::manifest::resolve_bin;
 
@@ -13,7 +16,11 @@ use crate::workspace::manifest::resolve_bin;
 /// working — and resolution is fail-closed: an unparseable manifest,
 /// a missing target, or duplicate path targets are errors, never a
 /// guess at the label.
-pub(super) fn build_problem(problem: &ProblemRef, profile: &str) -> Result<PathBuf> {
+pub(super) fn build_problem(
+    root: &WorkspaceRoot,
+    problem: &ProblemRef,
+    profile: &str,
+) -> Result<(PathBuf, FileLock)> {
     // Boundary check before `cargo` is spawned: no linked
     // package/manifest/source/case entry may feed the build or the
     // executed binary's inputs (design doc §5.6).
@@ -34,7 +41,33 @@ pub(super) fn build_problem(problem: &ProblemRef, profile: &str) -> Result<PathB
     }
     crate::commands::doctor::check_rust_override(dir)?;
     let bin = resolve_bin(dir, &problem.label)?;
-    build_bin(dir, profile, &bin)
+    build_bin(root, dir, profile, &bin)
+}
+
+/// Cargo releases its build lock before we run the artifact. With a
+/// shared target directory, two packages can publish the same binary
+/// name there. Hold this lock through the last case using the binary.
+fn lock_executable(root: &WorkspaceRoot, bin: &str, profile: &str) -> Result<FileLock> {
+    let dir = root.atc_dir().join("cache/test-build");
+    let key: String = bin
+        .chars()
+        .take(100)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let path = dir.join(format!("bin-{key}-{profile}.lock"));
+    root.check_state_path(&path)?;
+    fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
+    acquire_file_lock(
+        &path,
+        Duration::from_secs(300),
+        "another preparation or test still owns this Cargo executable",
+    )
 }
 
 /// Builds `--bin <bin>` inside `dir` (the contest package) and
@@ -44,7 +77,13 @@ pub(super) fn build_problem(problem: &ProblemRef, profile: &str) -> Result<PathB
 /// correctly — guessing `target/<profile>` would run a stale binary
 /// or fail outright. Child output never reaches the terminal; on
 /// failure compiler diagnostics include the original source spans.
-pub(crate) fn build_bin(dir: &Path, profile: &str, bin: &str) -> Result<PathBuf> {
+pub(super) fn build_bin(
+    root: &WorkspaceRoot,
+    dir: &Path,
+    profile: &str,
+    bin: &str,
+) -> Result<(PathBuf, FileLock)> {
+    let lock = lock_executable(root, bin, profile)?;
     let command = &mut Command::new("cargo");
     command
         .args(["build", "--profile", profile, "--bin", bin])
@@ -58,11 +97,12 @@ pub(crate) fn build_bin(dir: &Path, profile: &str, bin: &str) -> Result<PathBuf>
             "CE: cargo build failed for {bin}; cases were not run\n{diagnostic}"
         )));
     }
-    artifact_exe(&output.stdout, bin).ok_or_else(|| {
+    let exe = artifact_exe(&output.stdout, bin).ok_or_else(|| {
         AppError::env(format!(
             "cargo build succeeded for {bin} but reported no executable"
         ))
-    })
+    })?;
+    Ok((exe, lock))
 }
 
 pub(super) fn cargo_output(command: &mut Command) -> Result<Output> {
@@ -92,8 +132,28 @@ fn artifact_exe(stdout: &[u8], bin: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
-    use std::fs;
+
+    #[test]
+    fn executable_lock_covers_case_insensitive_names_within_a_profile() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = WorkspaceRoot {
+            root: dir.path().to_path_buf(),
+            atc_dir: dir.path().join(".atc"),
+        };
+        let held = lock_executable(&root, "My-Bin", "dev").expect("first build");
+        let same = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(root.atc_dir.join("cache/test-build/bin-my-bin-dev.lock"))
+            .expect("canonical lock file");
+        assert!(matches!(
+            fs4::FileExt::try_lock(&same),
+            Err(fs4::TryLockError::WouldBlock)
+        ));
+        let _release = lock_executable(&root, "my-bin", "release").expect("independent profile");
+        drop(held);
+        fs4::FileExt::try_lock(&same).expect("test released the executable");
+    }
 
     #[test]
     fn artifact_exe_picks_the_matching_bin() {
@@ -138,7 +198,11 @@ mod tests {
         };
         // The boundary check precedes `resolve_bin`/`build_bin`, so the
         // error is the link refusal — `cargo` is never spawned.
-        let err = build_problem(&problem, "dev").expect_err("linked source");
+        let root = WorkspaceRoot {
+            root: dir.path().to_path_buf(),
+            atc_dir: dir.path().join(".atc"),
+        };
+        let err = build_problem(&root, &problem, "dev").expect_err("linked source");
         assert!(err.to_string().contains("symlink/junction"), "{err}");
     }
 }

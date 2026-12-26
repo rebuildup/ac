@@ -172,157 +172,133 @@ pub fn statements(
         .collect()
 }
 
-/// Fetches the submit form: task page first, `/contests/{c}/submit`
-/// fallback.
-///
-/// # Errors
-///
-/// Transport, HTTP, or parse failures.
+/// Fetches the target form without following redirects. The contest
+/// form is a fallback only when the task page has no submit form.
 pub fn submit_form(client: &Client, contest: &str, task: &str) -> Result<SubmitForm> {
-    let task_url = format!("{ATCODER_BASE}/contests/{contest}/tasks/{task}");
-    if let Some(form) = client
-        .get(&task_url)
-        .ok()
-        .filter(|r| r.status == 200)
-        .and_then(|r| parse_submit_form(&r.text()).ok())
-    {
-        if form_usable(&form, task) {
+    submit_form_at(client, ATCODER_BASE, contest, task)
+}
+
+fn submit_form_at(client: &Client, base: &str, contest: &str, task: &str) -> Result<SubmitForm> {
+    let task_url = format!("{base}/contests/{contest}/tasks/{task}");
+    let submit_url = format!("{base}/contests/{contest}/submit");
+    for url in [&task_url, &submit_url] {
+        let response = client.get_no_redirect(url)?;
+        if response.status != 200 {
+            return Err(AppError::env(format!(
+                "cannot fetch submit form for {contest}/{task} (HTTP {})",
+                response.status
+            )));
+        }
+        if let Some(form) = parse_submit_form(&response.text())? {
+            verify_form_target(&form, contest, task)?;
             return Ok(form);
         }
     }
-    let submit_url = format!("{ATCODER_BASE}/contests/{contest}/submit");
-    let response = client.get(&submit_url)?;
-    if response.status != 200 {
-        return Err(AppError::env(format!(
-            "cannot fetch submit form for `{contest}` (http {})",
-            response.status
-        )));
-    }
-    let form = parse_submit_form(&response.text())?;
-    if !form_usable(&form, task) {
-        return Err(AppError::env(format!(
-            "submit form does not expose problem `{task}`"
-        )));
-    }
-    Ok(form)
+    Err(AppError::usage(format!(
+        "official submit form missing for {contest}/{task}"
+    )))
 }
 
-fn form_usable(form: &SubmitForm, task: &str) -> bool {
-    !form.csrf_token.is_empty()
-        && !form.languages.is_empty()
-        && (form.tasks.is_empty() || form.tasks.iter().any(|t| t == task))
-}
-
-/// Resolves a language pattern against the live form options.
-///
-/// # Errors
-///
-/// [`AppError::usage`] on empty options, no match, or ambiguity.
-pub fn resolve_language<'a>(form: &'a SubmitForm, query: &str) -> Result<&'a LanguageOption> {
-    if form.languages.is_empty() {
-        return Err(AppError::usage("submit form exposes no language options"));
-    }
-    let query_full = normalize_full(query);
-    if query_full.is_empty() {
+pub(crate) fn verify_form_target(form: &SubmitForm, contest: &str, task: &str) -> Result<()> {
+    let path = form
+        .action
+        .strip_prefix(ATCODER_BASE)
+        .unwrap_or(&form.action);
+    let path = path.split_once('?').map_or(path, |(path, _)| path);
+    if path != format!("/contests/{contest}/submit") {
         return Err(AppError::usage(format!(
-            "empty language pattern for `{query}`"
+            "official form has an unexpected submit action for {contest}"
         )));
     }
-    let query_base = normalize_base(&query_full);
-    // Match tiers, most specific first: the full option name
-    // (`Python (PyPy)` stays distinct from `Python`), then the
-    // toolchain-stripped base (`C++ (GCC 12.2)` → `c++`), then
-    // substring either direction. A tier only competes with itself,
-    // so `python` resolves to `Python` even when `Python (PyPy)`
-    // is also offered.
-    let mut full_exact = Vec::new();
-    let mut base_exact = Vec::new();
-    let mut partial = Vec::new();
-    for option in &form.languages {
-        let name_full = normalize_full(&option.name);
-        let name_base = normalize_base(&name_full);
-        if name_full == query_full {
-            full_exact.push(option);
-        } else if name_base == query_base {
-            base_exact.push(option);
-        } else if name_full.contains(&query_full)
-            || query_full.contains(&name_full)
-            || name_base.contains(&query_base)
-            || query_base.contains(&name_base)
+    match form.fixed_task.as_deref() {
+        Some(fixed)
+            if fixed == task
+                && (form.tasks.is_empty() || form.tasks.iter().all(|value| value == task)) =>
         {
-            partial.push(option);
+            Ok(())
         }
+        None if form
+            .tasks
+            .iter()
+            .filter(|value| value.as_str() == task)
+            .count()
+            == 1 =>
+        {
+            Ok(())
+        }
+        _ => Err(AppError::usage(format!(
+            "official form does not uniquely identify task {task}"
+        ))),
     }
-    let pool = if !full_exact.is_empty() {
-        full_exact
-    } else if !base_exact.is_empty() {
-        base_exact
-    } else {
-        partial
-    };
-    let chosen = match pool.as_slice() {
-        [] => {
-            return Err(AppError::usage(format!(
-                "no language option matches `{query}`"
-            )));
-        }
-        [option] => option,
-        _ => {
-            return Err(AppError::usage(format!(
-                "language `{query}` is ambiguous: {}",
-                pool.iter()
-                    .map(|o| o.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )));
-        }
-    };
-    Ok(chosen)
 }
 
-/// Comparison form of a language name or pattern: lowercase,
-/// `-`/`_` folded to spaces, whitespace collapsed. Parenthesized
-/// tags are preserved here — [`normalize_base`] decides which to
-/// strip.
-fn normalize_full(value: &str) -> String {
-    value
-        .replace(['-', '_'], " ")
-        .split_whitespace()
+pub(crate) fn validate_rust_request(query: &str) -> Result<()> {
+    let query = normalize_language(query);
+    if query == "rust" || rust_with_version(&query) {
+        Ok(())
+    } else {
+        Err(AppError::usage(
+            "submission uses a .rs source; use `--language rust` or an exact official Rust version",
+        ))
+    }
+}
+
+/// Accept an exact official display name or a single versioned Rust option.
+pub fn resolve_language<'a>(form: &'a SubmitForm, query: &str) -> Result<&'a LanguageOption> {
+    validate_rust_request(query)?;
+    let query = normalize_language(query);
+    let mut matches = form.languages.iter().filter(|option| {
+        let name = normalize_language(&option.name);
+        !option.name.chars().any(char::is_control)
+            && rust_with_version(&name)
+            && (query == "rust" || name == query)
+    });
+    let Some(language) = matches.next() else {
+        return Err(AppError::usage(
+            "no matching versioned Rust option on the official form",
+        ));
+    };
+    if matches.next().is_some() {
+        return Err(AppError::usage(
+            "ambiguous Rust options on the official form; specify the exact Rust name and version",
+        ));
+    }
+    if !language
+        .id
+        .parse::<u64>()
+        .is_ok_and(|id| id > 0 && id.to_string() == language.id)
+        || form
+            .languages
+            .iter()
+            .filter(|option| option.id == language.id)
+            .count()
+            != 1
+    {
+        return Err(AppError::usage(
+            "official Rust option has an invalid or shared language ID",
+        ));
+    }
+    Ok(language)
+}
+
+fn normalize_language(name: &str) -> String {
+    name.split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
-        .to_lowercase()
+        .to_ascii_lowercase()
 }
 
-/// Base comparison form: [`normalize_full`] output minus a trailing
-/// parenthesized toolchain tag that carries a version digit
-/// (`(GCC 12.2)`), then canonicalized through common aliases
-/// (`cpp`→`c++`, `csharp`→`c#`). Digit-less variant tags (`(PyPy)`,
-/// `(Mono)`) survive so variants stay selectable.
-fn normalize_base(full: &str) -> String {
-    let mut base = full.to_owned();
-    if let Some(open) = base.rfind('(') {
-        let tag = &base[open..];
-        if tag.ends_with(')') && tag.contains(|c: char| c.is_ascii_digit()) {
-            base.truncate(open);
-            base = base.trim_end().to_owned();
-        }
-    }
-    canonical(&base).to_owned()
-}
-
-/// Maps common language aliases onto the canonical base name.
-fn canonical(base: &str) -> &str {
-    match base {
-        "cpp" => "c++",
-        "csharp" => "c#",
-        "golang" => "go",
-        "js" | "node" | "nodejs" => "javascript",
-        "py" | "python3" => "python",
-        "objc" => "objective c",
-        "fsharp" => "f#",
-        "common-lisp" | "commonlisp" => "common lisp",
-        other => other,
-    }
+fn rust_with_version(name: &str) -> bool {
+    let Some(toolchain) = name
+        .strip_prefix("rust (")
+        .and_then(|name| name.strip_suffix(')'))
+    else {
+        return false;
+    };
+    let version = toolchain.strip_prefix("rustc ").unwrap_or(toolchain);
+    let version = version.split_whitespace().next().unwrap_or_default();
+    let parts: Vec<_> = version.split('.').collect();
+    parts.len() == 3 && parts.iter().all(|part| part.parse::<u32>().is_ok())
 }
 
 /// `GET /contests/{contest}/submissions/me` → newest-first rows.

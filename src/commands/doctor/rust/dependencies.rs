@@ -26,8 +26,8 @@ pub(super) fn checks(
         .and_then(|package| package.get("name"))
         .and_then(Item::as_str)
         .ok_or_else(|| AppError::usage("contest manifest has no package name"))?;
-    let (expected, expected_lock) = crate::rust_env::expected_cargo_files(root, package_name)?;
-    let expected = direct_dependencies(&expected);
+    let (desired, expected_lock) = crate::rust_env::expected_cargo_files(root, package_name)?;
+    let expected = direct_dependencies(&desired);
     let actual = direct_dependencies(&manifest);
     let changed: Vec<_> = expected
         .keys()
@@ -61,7 +61,13 @@ pub(super) fn checks(
         return Ok(rows);
     }
     let actual_lock = read_doc(dir, &path)?;
-    let lock_matches = resolved(&actual_lock) == resolved(&expected_lock);
+    let lock_matches = expected_lock.as_ref().map_or_else(
+        || {
+            crate::rust_env::lock_matches_selection(&manifest, &desired, &actual_lock.to_string())
+                .is_ok()
+        },
+        |expected| resolved(&actual_lock) == resolved(expected),
+    );
     rows.push(if lock_matches {
         Check::ok(
             "rust-lock",

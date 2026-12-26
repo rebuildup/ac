@@ -408,7 +408,7 @@ function runLogin(root) {
     writeFileSync(stub, '#!/bin/sh\nexit 0\n');
     execFileSync('chmod', ['+x', stub]);
     return new Promise((resolve, reject) => {
-        const child = spawn(ATC, ['login'], {
+        const child = spawn(ATC, ['login', '--show-pairing-url'], {
             cwd: root,
             env: { ...process.env, PATH: `${stubDir}:${process.env.PATH}` },
             stdio: ['ignore', 'pipe', 'pipe'],

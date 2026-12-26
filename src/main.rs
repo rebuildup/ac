@@ -43,14 +43,18 @@ fn main() {
             sync_rust,
             rust_language_list,
             rust_contest,
+            inspect_rust,
+            apply_rust,
         } => {
             if sync_rust {
                 rust_env::run_sync(rust_language_list.as_deref(), rust_contest.as_deref(), json)
+            } else if inspect_rust || apply_rust.is_some() {
+                rust_env::update::run_cli(rust_contest.as_deref(), apply_rust.as_deref(), json)
             } else {
                 commands::doctor::run(json)
             }
         }
-        Command::Login => commands::login::run(json),
+        Command::Login { show_pairing_url } => commands::login::run(show_pairing_url, json),
         Command::Extension => commands::extension::run(json),
         Command::Logout => commands::logout::run(json),
         Command::Join { target } => commands::join::run(&target, json),

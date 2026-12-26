@@ -49,7 +49,17 @@ pub(crate) fn render(frame: &mut Frame, state: &AppState) -> Rects {
         Overlay::Join { .. } => modals::render_join(frame, area, state, &theme),
         Overlay::Contests { .. } => contests::render(frame, area, &mut rects, state, &theme),
         Overlay::Profile { .. } => profile::render(frame, area, &mut rects, state, &theme),
-        Overlay::SubmitConfirm => modals::render_submit(frame, area, state, &theme),
+        Overlay::SubmitPreparing { target, .. } => {
+            modals::render_submit_feedback(
+                frame,
+                area,
+                state,
+                &theme,
+                &format!("Checking the official submit form for {target}…"),
+                false,
+            );
+        }
+        Overlay::SubmitConfirm(plan) => modals::render_submit(frame, area, state, &theme, plan),
         Overlay::SubmitFeedback {
             message,
             browser_url,
@@ -64,6 +74,9 @@ pub(crate) fn render(frame: &mut Frame, state: &AppState) -> Rects {
             );
         }
         Overlay::Doctor => modals::render_doctor(frame, area, state, &theme),
+        Overlay::RustUpdate { result, scroll, .. } => {
+            modals::render_rust_update(frame, area, state, &theme, result.as_ref(), *scroll);
+        }
         Overlay::Help => modals::render_help(frame, area, state, &theme),
         Overlay::None => {}
     }

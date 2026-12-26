@@ -1,17 +1,21 @@
 //! `atc submit`: POST the solution to `AtCoder` and poll the judge.
 
 mod judge;
+mod preflight;
 
-use std::fs;
+#[cfg(test)]
+pub(crate) use preflight::plan_for_fixture;
+pub(crate) use preflight::{SubmitPlan, TOOLCHAIN_STATUS, prepare_confirmation};
+
 use std::time::{Duration, Instant};
 
 use serde_json::json;
 
 use crate::atcoder;
 use crate::commands::emit;
-use crate::error::{AppError, Result, io};
+use crate::error::{AppError, Result};
 use crate::http::Client;
-use crate::parse::submit::{PostOutcome, SubmitForm, classify_post_response};
+use crate::parse::submit::{LanguageOption, PostOutcome, SubmitForm, classify_post_response};
 use crate::state::WorkspaceRoot;
 use crate::ui::{Ui, fmt_elapsed};
 use crate::workspace::ProblemRef;
@@ -56,6 +60,7 @@ pub fn run(problem: Option<&str>, language: Option<&str>, json: bool) -> Result<
         &scope,
         problem,
         language,
+        None,
         &|phase| spinner.set_phase(phase),
         &|note| {
             if !json {
@@ -108,6 +113,7 @@ pub(crate) fn submit_solution(
     scope: &crate::workspace::Scope,
     problem: Option<&str>,
     language: Option<&str>,
+    confirmed: Option<&SubmitPlan>,
     phase: &(dyn Fn(&str) + Sync),
     note: &(dyn Fn(&str) + Sync),
 ) -> Result<SubmitReport> {
@@ -123,6 +129,7 @@ pub(crate) fn submit_solution(
         scope,
         problem,
         language,
+        confirmed,
         &|text| {
             writer.phase(text);
             phase(text);
@@ -153,57 +160,36 @@ fn submit_solution_inner(
     scope: &crate::workspace::Scope,
     problem: Option<&str>,
     language: Option<&str>,
+    confirmed: Option<&SubmitPlan>,
     phase: &(dyn Fn(&str) + Sync),
     note: &(dyn Fn(&str) + Sync),
 ) -> Result<SubmitReport> {
     let started = Instant::now();
     let problem = select_problem(scope, problem).map_err(not_sent)?;
-    // Boundary check before anything leaves the package: no linked
-    // package/metadata/source/case entry may feed the POST body —
-    // and the check runs before `Client` exists, so a violation can
-    // never reach the network (design doc §5.6).
-    problem.verify_files().map_err(not_sent)?;
-    crate::commands::doctor::check_rust_override(&problem.package).map_err(not_sent)?;
-    let source_path = problem.source_path();
-    if !source_path.is_file() {
-        return Err(AppError::usage(format!(
-            "not sent: no solution file {}",
-            source_path.display()
-        )));
-    }
-    let source = fs::read_to_string(&source_path).map_err(|e| not_sent(io(&source_path, e)))?;
-    let source_len = source.len();
     let config = crate::config::load_config(root);
-    let language = language.unwrap_or(&config.language);
-    if config.submit_require_pass {
-        match crate::activity::read_results(root, problem.contest(), problem.task())
-            .and_then(|r| r.test)
-        {
-            Some(test) if !test.all_pass => {
-                note("warning: latest local test run did not pass (submit_require_pass)");
-            }
-            None => note("warning: no local test results on record"),
-            _ => {}
-        }
+    let requested = language.unwrap_or(&config.language);
+    atcoder::validate_rust_request(requested).map_err(not_sent)?;
+    let source = preflight::read_source(&problem)?;
+    if let Some(confirmed) = confirmed {
+        confirmed.check_source(&problem, &source)?;
     }
     let client = Client::new(root.clone());
-    client
-        .ensure_authenticated()
-        .map_err(|err| manual_recovery(&problem, err))?;
-
     phase("fetching submit form");
-    let form = atcoder::submit_form(&client, problem.contest(), problem.task())
-        .map_err(|err| manual_recovery(&problem, err))?;
-    let lang = atcoder::resolve_language(&form, language).map_err(not_sent)?;
-    require_direct_form(&problem, &form)?;
-
-    let fields = vec![
-        ("csrf_token".to_owned(), form.csrf_token.clone()),
-        ("data.TaskScreenName".to_owned(), problem.task().to_owned()),
-        ("data.LanguageId".to_owned(), lang.id.clone()),
-        ("sourceCode".to_owned(), source),
-    ];
-
+    let form = preflight::fetch_form(&client, &problem)?;
+    let plan = preflight::plan_for_form(
+        root,
+        problem,
+        source,
+        requested,
+        &form,
+        config.submit_require_pass,
+    )?;
+    if let Some(confirmed) = confirmed {
+        confirmed.check_language(&plan.language)?;
+    }
+    let problem = &plan.problem;
+    note(&plan.description());
+    require_direct_form(problem, &form, Some(&plan.language))?;
     let route = "atc CLI direct POST".to_owned();
     crate::activity::publish_route(&route);
 
@@ -220,13 +206,33 @@ fn submit_solution_inner(
     // rather than create an untracked submission.
     let before = judge::snapshot_submissions(&client, problem.contest()).map_err(not_sent)?;
 
+    if plan.warn_on_test {
+        let current = plan.current_test_status(root);
+        if !current.passed() {
+            if confirmed.is_some_and(|confirmed| confirmed.test.passed()) {
+                return Err(not_sent(AppError::usage(format!(
+                    "local test status changed ({}); reopen submit to review it",
+                    current.text()
+                ))));
+            }
+            note(&format!(
+                "warning: {} (submit_require_pass)",
+                current.text()
+            ));
+        }
+    }
     phase("posting submission");
     let endpoint = format!("https://atcoder.jp/contests/{}/submit", problem.contest());
-    post_once(&client, &endpoint, &problem, &fields)?;
+    post_plan(&client, &endpoint, &plan, form.csrf_token)?;
     phase("locating submission");
-    let submission_id =
-        judge::discover_submission(&client, &problem, &before, &lang.name, source_len)
-            .map_err(|err| outcome_unknown(&problem, &err.to_string()))?;
+    let submission_id = judge::discover_submission(
+        &client,
+        problem,
+        &before,
+        &plan.language.name,
+        plan.source_len(),
+    )
+    .map_err(|err| outcome_unknown(problem, &err.to_string()))?;
     // The id is proven; publish it so the activity record (and the
     // `/state` projection) can bind the official verdict exactly.
     crate::activity::publish_submission_id(&submission_id);
@@ -245,9 +251,9 @@ fn submit_solution_inner(
     );
 
     Ok(SubmitReport {
-        problem,
-        submission_id: submission_id.clone(),
-        language: lang.name.clone(),
+        problem: plan.problem,
+        submission_id,
+        language: plan.language.name,
         route,
         verdict,
         exec_ms,
@@ -260,20 +266,33 @@ fn not_sent(err: AppError) -> AppError {
     err.context("not sent")
 }
 
-fn manual_recovery(problem: &ProblemRef, reason: AppError) -> AppError {
+fn manual_recovery(
+    problem: &ProblemRef,
+    reason: AppError,
+    verified_language: Option<&LanguageOption>,
+) -> AppError {
+    let language = verified_language.map_or_else(
+        || "Rust".to_owned(),
+        |language| format!("{} (ID {})", language.name, language.id),
+    );
     AppError::usage(format!(
-        "not sent: {reason}\nOpen the official problem form. Complete its authentication, confirm task {}, select Rust (browser selection unverified), and compare the source with {} before submitting yourself.",
-        problem.task(),
+        "not sent: {reason}\nOpen the official form for {}. Complete authentication, select {language} (browser selection unverified), then paste and verify the contents of {} before clicking Submit yourself.",
+        problem.key(),
         problem.source_path().display(),
     ))
     .with_browser_url(problem.url().to_owned())
 }
 
-fn require_direct_form(problem: &ProblemRef, form: &SubmitForm) -> Result<()> {
+fn require_direct_form(
+    problem: &ProblemRef,
+    form: &SubmitForm,
+    language: Option<&LanguageOption>,
+) -> Result<()> {
     if form.requires_browser {
         return Err(manual_recovery(
             problem,
             AppError::usage("the official form requires browser authentication (Turnstile)"),
+            language,
         ));
     }
     Ok(())
@@ -284,6 +303,11 @@ fn outcome_unknown(problem: &ProblemRef, reason: &str) -> AppError {
         "submit outcome unknown ({reason}); check your submissions before retrying"
     ))
     .with_browser_url(judge::submissions_url(problem.contest()))
+}
+
+fn post_plan(client: &Client, endpoint: &str, plan: &SubmitPlan, csrf: String) -> Result<()> {
+    plan.verify_source()?;
+    post_once(client, endpoint, &plan.problem, &plan.fields(csrf))
 }
 
 fn post_once(

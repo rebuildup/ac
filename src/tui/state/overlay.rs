@@ -22,8 +22,15 @@ pub enum Overlay {
         /// Contest id input buffer.
         input: String,
     },
-    /// Submit confirmation modal (`s`).
-    SubmitConfirm,
+    /// Waiting for official submit form details.
+    SubmitPreparing {
+        /// Correlates the result with its opening action.
+        request: u64,
+        /// Target displayed while verification runs.
+        target: String,
+    },
+    /// Submit confirmation with a pinned problem, source and official language.
+    SubmitConfirm(std::sync::Arc<crate::commands::submit::SubmitPlan>),
     /// Submission stopped or needs an official-page check.
     SubmitFeedback {
         /// Explanation and next step.
@@ -33,6 +40,12 @@ pub enum Overlay {
     },
     /// Doctor diagnostics modal (`d` / palette).
     Doctor,
+    /// Preview and confirm changes to one contest's generated Rust files.
+    RustUpdate {
+        contest: String,
+        result: Option<Result<crate::rust_env::update::Report, String>>,
+        scroll: u16,
+    },
     /// Keybindings help overlay (`?`).
     Help,
     /// Contests overlay (`c` / header chip / palette): workspace

@@ -18,6 +18,10 @@ use crate::error::{AppError, Result};
 use crate::state::{WorkspaceRoot, atomic_write};
 use crate::workspace::ProblemRef;
 
+mod provenance;
+use provenance::TestProvenance;
+pub(crate) use provenance::{TestAttempt, TestStatus, submission_test_status};
+
 /// Submission history kept per problem.
 const SUBMIT_CAP: usize = 10;
 
@@ -64,6 +68,8 @@ pub(crate) struct TestResultFile {
     pub all_pass: bool,
     /// Per-case rows.
     pub cases: Vec<CaseResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) provenance: Option<TestProvenance>,
     /// Write time, unix ms.
     #[serde(default)]
     pub updated_at_ms: u64,
@@ -121,7 +127,9 @@ pub(crate) fn read_results(
     contest: &str,
     task: &str,
 ) -> Option<ProblemResults> {
-    let text = fs::read_to_string(project.result_file(contest, task)).ok()?;
+    let path = project.result_file(contest, task);
+    project.check_state_path(&path).ok()?;
+    let text = fs::read_to_string(path).ok()?;
     crate::json::from_str(&text).ok()
 }
 
@@ -136,44 +144,53 @@ pub(crate) fn read_results(
 /// # Errors
 ///
 /// Lock acquisition, serialization, or write failures.
-pub(crate) fn record_test(project: &WorkspaceRoot, cases: &[CaseReport]) -> Result<()> {
-    let _lock = crate::state::lock_state(project)?;
-    let mut by_key: BTreeMap<String, (&str, &str, Vec<&CaseReport>)> = BTreeMap::new();
+pub(crate) fn record_test(
+    project: &WorkspaceRoot,
+    cases: &[CaseReport],
+    attempts: &[TestAttempt],
+) -> Result<()> {
+    let mut by_key: BTreeMap<String, Vec<CaseResult>> = BTreeMap::new();
     for case in cases {
-        let entry = by_key
+        by_key
             .entry(case.problem.key())
-            .or_insert_with(|| (case.problem.contest(), case.problem.task(), Vec::new()));
-        entry.2.push(case);
+            .or_default()
+            .push(CaseResult {
+                case: case.case,
+                verdict: case.verdict.label().to_owned(),
+                pass: case.pass,
+                elapsed_ms: case.elapsed_ms,
+                exit_code: case.exit_code,
+                status: case.status.to_owned(),
+                cmd: case.cmd.clone(),
+                input_file: case.input_file.clone(),
+                input: case.input.clone(),
+                expected: case.expected.clone(),
+                actual: case.actual.clone(),
+                stderr: case.stderr.clone(),
+            });
     }
-    for (key, (contest, task, group)) in by_key {
-        let file = TestResultFile {
-            all_pass: group.iter().all(|c| c.pass),
-            cases: group
-                .iter()
-                .map(|c| CaseResult {
-                    case: c.case,
-                    verdict: c.verdict.label().to_owned(),
-                    pass: c.pass,
-                    elapsed_ms: c.elapsed_ms,
-                    exit_code: c.exit_code,
-                    status: c.status.to_owned(),
-                    cmd: c.cmd.clone(),
-                    input_file: c.input_file.clone(),
-                    input: c.input.clone(),
-                    expected: c.expected.clone(),
-                    actual: c.actual.clone(),
-                    stderr: c.stderr.clone(),
-                })
-                .collect(),
-            updated_at_ms: now_ms(),
+    let _lock = crate::state::lock_state(project)?;
+    for attempt in attempts {
+        let problem = &attempt.problem;
+        let key = problem.key();
+        let mut results = read_results(project, problem.contest(), problem.task())
+            .filter(|result| result.problem == key)
+            .unwrap_or_else(|| ProblemResults {
+                problem: key.clone(),
+                ..ProblemResults::default()
+            });
+        let cases = by_key.remove(&key).unwrap_or_default();
+        let Some(provenance) = attempt.finish(&cases, results.test.as_ref()) else {
+            continue;
         };
-        let mut results = read_results(project, contest, task).unwrap_or_else(|| ProblemResults {
-            problem: key.clone(),
-            ..ProblemResults::default()
+        results.test = Some(TestResultFile {
+            all_pass: provenance.complete_pass(),
+            cases,
+            provenance: Some(provenance),
+            updated_at_ms: now_ms(),
         });
-        results.test = Some(file);
         results.updated_at_ms = now_ms();
-        write_results(project, contest, task, &results)?;
+        write_results(project, problem.contest(), problem.task(), &results)?;
     }
     Ok(())
 }
