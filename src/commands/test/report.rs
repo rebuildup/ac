@@ -8,11 +8,12 @@ use serde_json::{Value, json};
 
 use crate::commands::emit;
 use crate::error::{Result, io};
-use crate::ui::{Style, Ui};
+use crate::ui::{Spinner, Style, Ui};
 use crate::workspace::ProblemRef;
 
 use super::cases::CollectedCases;
 use super::engine::{Verdict, diff};
+use super::run::CaseTiming;
 use super::{SkippedTarget, TestReport};
 
 /// One evaluated case, with the I/O captured for that execution.
@@ -25,6 +26,7 @@ pub(crate) struct CaseReport {
     pub status: &'static str,
     pub exit_code: Option<i32>,
     pub elapsed_ms: u64,
+    pub timing_us: Option<CaseTiming>,
     pub input_file: String,
     pub input: Option<String>,
     pub expected: String,
@@ -55,6 +57,7 @@ pub(super) fn render(ui: Ui, report: &TestReport, detail: bool, timeout: Duratio
             true,
             &json!({
                 "pass": report.all_pass,
+                "timing": report.timing,
                 "skipped": skipped_json(&report.skipped),
                 "cases": cases,
             }),
@@ -62,8 +65,27 @@ pub(super) fn render(ui: Ui, report: &TestReport, detail: bool, timeout: Duratio
         );
         return;
     }
-    let mut hidden_stderr = 0;
-    for c in &report.cases {
+    for c in report.cases.iter().filter(|c| detail || !c.pass) {
+        print_detail(ui, c, timeout);
+    }
+    let hidden_stderr = report
+        .cases
+        .iter()
+        .filter(|c| c.pass && !detail && !c.stderr.is_empty())
+        .count();
+    if hidden_stderr > 0 {
+        println!(
+            "{hidden_stderr} passing case(s) wrote stderr. Use --case N or --verbose to see it."
+        );
+    }
+    print_skips(ui, &report.skipped);
+    let passed = report.cases.iter().filter(|c| c.pass).count();
+    println!("{passed} passed, {} failed", report.cases.len() - passed);
+    println!("{}", ui.dim(&report.timing.to_string()));
+}
+
+pub(super) fn print_rows(ui: Ui, cases: &[CaseReport], spinner: &Spinner) {
+    for c in cases {
         let mark = if c.pass {
             ui.ok(c.verdict.label())
         } else {
@@ -74,27 +96,13 @@ pub(super) fn render(ui: Ui, report: &TestReport, detail: bool, timeout: Duratio
         } else {
             format!("{}ms", c.elapsed_ms)
         };
-        println!(
+        spinner.print_result(&format!(
             "{mark} {}  case {} ({})  {elapsed}",
             c.problem.display(),
             c.case,
             safe_line(&c.input_file)
-        );
-        if c.pass && !detail && !c.stderr.is_empty() {
-            hidden_stderr += 1;
-        }
+        ));
     }
-    for c in report.cases.iter().filter(|c| detail || !c.pass) {
-        print_detail(ui, c, timeout);
-    }
-    if hidden_stderr > 0 {
-        println!(
-            "{hidden_stderr} passing case(s) wrote stderr. Use --case N or --verbose to see it."
-        );
-    }
-    print_skips(ui, &report.skipped);
-    let passed = report.cases.iter().filter(|c| c.pass).count();
-    println!("{passed} passed, {} failed", report.cases.len() - passed);
 }
 
 fn case_json(c: &CaseReport, detail: bool, timeout: Duration) -> Value {
@@ -109,6 +117,7 @@ fn case_json(c: &CaseReport, detail: bool, timeout: Duration) -> Value {
         "verdict": c.verdict.label(),
         "pass": c.pass,
         "elapsed_ms": c.elapsed_ms,
+        "timing_us": c.timing_us,
         "exit_code": c.exit_code,
         "cmd": c.cmd,
         "has_stderr": !c.stderr.is_empty(),

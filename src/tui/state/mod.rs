@@ -16,11 +16,13 @@ mod detail;
 #[cfg(test)]
 mod fixture;
 mod profile;
+mod save_jobs;
 mod sync;
 mod sync_cache;
 pub(crate) use detail::{CaseIo, DetailData, preview};
 #[cfg(test)]
 pub(crate) use fixture::{fixture_state, temp_project};
+pub(crate) use save_jobs::SaveJobs;
 pub(crate) use sync::mtime_ms;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,8 +36,6 @@ use crate::state::{WorkspaceRoot, load_session, load_session_handle};
 use crate::tui::worker::Job;
 use crate::workspace::ProblemRef;
 
-/// Debounce window for `auto_test_on_save` (spec FR-003).
-pub(crate) const AUTO_TEST_DEBOUNCE_MS: u64 = 400;
 /// Max slug-less job rows in the active-jobs strip.
 pub(crate) const JOBS_STRIP_CAP: usize = 3;
 /// Toast auto-dismiss: info/success.
@@ -225,12 +225,8 @@ pub struct AppState {
     pub(crate) follow_seen: Option<(u64, String)>,
     /// Signature `(problem key, max case-file mtime ms)` of `detail`.
     pub(crate) detail_sig: Option<(String, u64)>,
-    /// `src/<label>.rs` mtimes (unix ms) seen at last sync (auto-test
-    /// debounce input).
-    pub(crate) last_src_ms: BTreeMap<String, u64>,
-    /// Per-problem auto-test due times (unix ms), keyed by problem
-    /// key.
-    pub(crate) auto_test_due: BTreeMap<String, u64>,
+    /// Session consent and the debounced save queue.
+    pub(crate) save_jobs: SaveJobs,
     /// Active contest filter (`None` = all problems); the official
     /// `AtCoder` contest id.
     pub active_contest: Option<String>,
@@ -301,8 +297,7 @@ impl AppState {
             problems_sig: sync::workspace_signature(project),
             follow_seen: None,
             detail_sig: None,
-            last_src_ms: BTreeMap::new(),
-            auto_test_due: BTreeMap::new(),
+            save_jobs: SaveJobs::default(),
             active_contest: None,
             contest_defaulted: false,
             watch: None,
