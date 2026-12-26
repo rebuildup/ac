@@ -39,6 +39,7 @@ pub(crate) struct CaseJob {
 
 /// Raw outcome of executing one case (before comparing outputs).
 pub(crate) struct CaseRun {
+    pub input_digest: ring::digest::Digest,
     /// `true` when the timeout killed the process.
     pub timed_out: bool,
     /// Process exit code when it exited on its own.
@@ -259,6 +260,7 @@ fn compile_errors(
                 elapsed_ms: 0,
                 timing_us: None,
                 input_file: report::filename(&input),
+                input_digest: None,
                 input: None,
                 expected: fs::read_to_string(expected).unwrap_or_default(),
                 actual: String::new(),
@@ -336,6 +338,7 @@ fn evaluate_case(job: CaseJob, timeout: Duration) -> Result<CaseReport> {
         elapsed_ms: millis(run.elapsed),
         timing_us: Some(run.timing),
         input_file: report::filename(&job.input),
+        input_digest: Some(run.input_digest),
         input: Some(run.input),
         expected: job.expected,
         actual: run.stdout,
@@ -378,6 +381,7 @@ mod tests {
         CaseRun {
             timed_out,
             exit_code: code,
+            input_digest: ring::digest::digest(&ring::digest::SHA256, b""),
             input: String::new(),
             stdout: String::new(),
             stderr: String::new(),

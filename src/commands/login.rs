@@ -20,6 +20,9 @@ const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 /// Pairing credentials do not expire (bridge reuses port+token).
 const PAIRING_TTL_SECS: u64 = 0;
 
+const MANUAL_HINT: &str =
+    "note: if the browser did not open, cancel and run `atc login --show-pairing-url`";
+
 /// Runs `atc login`.
 ///
 /// # Errors
@@ -52,6 +55,9 @@ pub fn run(show_pairing_url: bool, json: bool) -> Result<()> {
         },
         &|phase| {
             if json {
+                if phase == MANUAL_HINT {
+                    eprintln!("{MANUAL_HINT}");
+                }
                 return;
             }
             if let Some(rest) = phase.strip_prefix("note: ") {
@@ -156,7 +162,7 @@ fn login_flow_inner(
     }
 
     if !allow_manual {
-        phase("note: if the browser did not open, cancel and run `atc login --show-pairing-url`");
+        phase(MANUAL_HINT);
     }
     phase("waiting for sign-in in the browser");
     let session = match slot.owned() {

@@ -388,16 +388,33 @@ fn publish(dir: &Path, before: &Contents, after: &Contents) -> Result<()> {
     replace(staging, &entries, |from, to| fs::rename(from, to))
 }
 
+fn unchanged(dest: &Path, expected: &[u8]) -> std::io::Result<()> {
+    if !fs::symlink_metadata(dest)?.is_file() || fs::read(dest)? != expected {
+        return Err(std::io::Error::other(
+            "Rust file changed before replacement; inspect again",
+        ));
+    }
+    Ok(())
+}
+
 fn replace(
     staging: tempfile::TempDir,
     entries: &[(std::path::PathBuf, std::path::PathBuf, std::path::PathBuf)],
     rename: impl Fn(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<()> {
-    for (index, (dest, _, new)) in entries.iter().enumerate() {
-        if let Err(error) = rename(new, dest) {
+    let mut installed = Vec::new();
+    for (index, (dest, old, new)) in entries.iter().enumerate() {
+        let result = fs::read(new).and_then(|bytes| {
+            let expected = fs::read(old)?;
+            unchanged(dest, &expected)?;
+            rename(new, dest)?;
+            installed.push(bytes);
+            Ok(())
+        });
+        if let Err(error) = result {
             let mut rollback_failure = None;
-            for (dest, old, _) in entries[..index].iter().rev() {
-                if let Err(error) = rename(old, dest) {
+            for ((dest, old, _), expected) in entries[..index].iter().zip(&installed).rev() {
+                if let Err(error) = unchanged(dest, expected).and_then(|()| rename(old, dest)) {
                     rollback_failure = Some(io(dest, error));
                 }
             }

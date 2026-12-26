@@ -71,3 +71,28 @@ fn a_failed_replacement_restores_earlier_files() {
         assert_eq!(fs::read_to_string(path).unwrap(), "before");
     }
 }
+
+#[test]
+fn an_editor_save_during_publish_is_preserved() {
+    let dir = tempfile::tempdir().unwrap();
+    let staging = tempfile::tempdir_in(dir.path()).unwrap();
+    let entries = ["lock", "manifest"].map(|name| {
+        let dest = dir.path().join(name);
+        let old = staging.path().join(format!("{name}.before"));
+        let new = staging.path().join(format!("{name}.after"));
+        fs::write(&dest, "old").unwrap();
+        fs::write(&old, "old").unwrap();
+        fs::write(&new, "new").unwrap();
+        (dest, old, new)
+    });
+    let result = replace(staging, &entries, |from, to| {
+        fs::rename(from, to)?;
+        if from.ends_with("lock.after") {
+            fs::write(&entries[1].0, "external edit")?;
+        }
+        Ok(())
+    });
+    assert!(result.is_err());
+    assert_eq!(fs::read_to_string(&entries[0].0).unwrap(), "old");
+    assert_eq!(fs::read_to_string(&entries[1].0).unwrap(), "external edit");
+}
