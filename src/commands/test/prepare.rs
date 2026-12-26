@@ -1,12 +1,14 @@
 //! Explicit preparation shared by the CLI and TUI.
 
+use std::fs;
+use std::path::Path;
 use std::process::Command;
 use std::time::Instant;
 
 use serde::Serialize;
 
 use crate::config::{cargo_profile, load_config};
-use crate::error::{AppError, Result};
+use crate::error::{AppError, Result, io};
 use crate::workspace::scope::{require_root, scope_here, select_problem};
 use crate::workspace::{Scope, ScopeKind};
 
@@ -102,11 +104,41 @@ pub(crate) fn prepare(
     let manifest = dir.join("Cargo.toml");
     scope.root.check_state_path(&manifest)?;
     if !manifest.is_file() {
+        if selector.is_none() && matches!(scope.kind, ScopeKind::Collection) {
+            return fetch_official(&scope.root, started);
+        }
         return Err(AppError::usage(
-            "no Cargo.toml here; specify a joined problem or use a workspace Cargo template",
+            "no Cargo.toml here; specify a joined problem or run dependency preparation from the workspace root",
         ));
     }
-    let output = cargo_output(Command::new("cargo").arg("fetch").current_dir(&dir))?;
+    fetch(&dir, dir.display().to_string(), false, started)
+}
+
+fn fetch_official(root: &crate::state::WorkspaceRoot, started: Instant) -> Result<Prepared> {
+    let (env, description) = crate::rust_env::for_preparation(root)?;
+    let cache = root.atc_dir().join("cache");
+    root.check_state_path(&cache)?;
+    fs::create_dir_all(&cache).map_err(|error| io(&cache, error))?;
+    let staging = tempfile::Builder::new()
+        .prefix("prepare-")
+        .tempdir_in(&cache)
+        .map_err(|error| io(&cache, error))?;
+    let dir = staging.path().join("package");
+    env.create(&dir)?;
+    let src = dir.join("src");
+    fs::create_dir(&src).map_err(|error| io(&src, error))?;
+    let main = src.join("main.rs");
+    fs::write(&main, b"fn main() {}\n").map_err(|error| io(&main, error))?;
+    fetch(&dir, description, true, started)
+}
+
+fn fetch(dir: &Path, target: String, locked: bool, started: Instant) -> Result<Prepared> {
+    let mut command = Command::new("cargo");
+    command.arg("fetch").current_dir(dir);
+    if locked {
+        command.arg("--locked");
+    }
+    let output = cargo_output(&mut command)?;
     if !output.status.success() {
         let diagnostic = super::report::cargo_diagnostic(&output.stdout, &output.stderr);
         return Err(AppError::env(format!(
@@ -115,9 +147,9 @@ pub(crate) fn prepare(
         )));
     }
     Ok(Prepared {
-        target: dir.display().to_string(),
+        target,
         profile: None,
-        dependencies_only,
+        dependencies_only: true,
         elapsed_ms: millis(started.elapsed()),
     })
 }

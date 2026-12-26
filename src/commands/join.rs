@@ -46,7 +46,9 @@ pub fn run(target: &str, json: bool) -> Result<()> {
     let root = crate::workspace::require_root()?;
     let spinner = ui.spinner(&format!("joining {target}"));
     let joined = join_target(&root, target, &|phase| spinner.set_phase(phase), &|note| {
-        if !json {
+        if note.starts_with("warning:") {
+            eprintln!("{note}");
+        } else if !json {
             spinner.println(&ui.ok(note));
         }
     })?;
@@ -224,7 +226,13 @@ fn join_target_inner(
                 }
             }
         };
-    commit_joins(root, pending)
+    let contest_env = if pending.needs_new_package(root) {
+        phase("checking official Rust environment");
+        Some(crate::rust_env::for_join(root, pending.contest(), note)?)
+    } else {
+        None
+    };
+    commit_joins(root, pending, contest_env.as_ref())
 }
 
 /// Shared legacy-layout refusal for [`join_target`] and

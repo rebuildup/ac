@@ -38,6 +38,10 @@ pub enum UiMsg {
     },
     /// `atc doctor` rows for the diagnostics modal.
     DoctorDone(Vec<commands::doctor::Check>),
+    RustUpdateDone {
+        contest: String,
+        result: Result<crate::rust_env::update::Report, String>,
+    },
     /// A test or prepare job released its slot in the save scheduler.
     CargoDone,
 }
@@ -88,6 +92,13 @@ pub enum Job {
     Logout,
     /// `atc doctor` diagnostics.
     Doctor,
+    /// Revalidate the official Rust environment.
+    SyncRust,
+    /// Inspect the generated Rust files, or apply an inspected plan.
+    RustUpdate {
+        contest: String,
+        plan: Option<String>,
+    },
     /// Refresh `.atc/cache/contests.json` from atcoder.jp (silent).
     FetchContests,
     /// Refresh `.atc/cache/diffs.json` from kenkoooo (silent).
@@ -131,6 +142,8 @@ impl Job {
             Self::Login => "login".to_owned(),
             Self::Logout => "logout".to_owned(),
             Self::Doctor => "doctor".to_owned(),
+            Self::SyncRust => "sync Rust environment".to_owned(),
+            Self::RustUpdate { contest, .. } => format!("update Rust environment for {contest}"),
             Self::FetchContests => "fetch contests".to_owned(),
             Self::FetchDiffs => "fetch diffs".to_owned(),
             Self::FetchHistory { handle } => format!("fetch history {handle}"),
@@ -178,7 +191,7 @@ pub fn spawn(project: WorkspaceRoot, job: Job, tx: Sender<UiMsg>) {
             match outcome {
                 // Silent jobs (cache fetches) report nothing at all.
                 _ if silent => {}
-                Ok(Ok(())) if job.builds() => {}
+                Ok(Ok(())) if job.builds() || matches!(job, Job::RustUpdate { .. }) => {}
                 Ok(Ok(())) => send(
                     &tx,
                     UiMsg::Toast {
@@ -346,7 +359,7 @@ fn run_job(project: &WorkspaceRoot, job: &Job, tx: &Sender<UiMsg>) -> crate::err
             )?;
         }
         Job::Join { target } => {
-            commands::join::join_target(project, target, noop, noop)?;
+            commands::join::join_target(project, target, noop, &|note| forward_note(tx, note))?;
         }
         Job::Get { problem } => {
             commands::get::refresh_targets(project, &scope, problem.as_deref(), noop)?;
@@ -359,6 +372,15 @@ fn run_job(project: &WorkspaceRoot, job: &Job, tx: &Sender<UiMsg>) -> crate::err
             let checks = commands::doctor::diagnose();
             send(tx, UiMsg::DoctorDone(checks));
         }
+        Job::SyncRust => forward_note(tx, &crate::rust_env::sync_from_tui(project)?),
+        Job::RustUpdate { contest, plan } => send(
+            tx,
+            UiMsg::RustUpdateDone {
+                contest: contest.clone(),
+                result: crate::rust_env::update::run_for_contest(project, contest, plan.as_deref())
+                    .map_err(|error| error.to_string()),
+            },
+        ),
         Job::FetchContests => {
             let _ = crate::cache::refresh_contests(project);
         }

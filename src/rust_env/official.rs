@@ -17,11 +17,20 @@ pub(super) fn fetch_snapshot(
     list_override: Option<&str>,
     contest: Option<&str>,
 ) -> Result<Snapshot> {
-    let agent = ureq::AgentBuilder::new()
+    let agent = agent();
+    synchronize(list_override, contest, &|url| fetch(&agent, url))
+}
+
+pub(super) fn contest_version(contest: &str) -> Result<String> {
+    let url = rules_url(contest)?;
+    rules_version(&fetch(&agent(), &url)?)
+}
+
+fn agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
         .redirects(0)
         .timeout(TIMEOUT)
-        .build();
-    synchronize(list_override, contest, &|url| fetch(&agent, url))
+        .build()
 }
 
 pub(super) fn synchronize(

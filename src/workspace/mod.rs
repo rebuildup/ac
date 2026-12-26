@@ -443,6 +443,7 @@ pub fn init_project(dir: &Path) -> Result<InitOutcome> {
         fs::write(&gitignore, ATC_GITIGNORE).map_err(|e| io(&gitignore, e))?;
     }
     template::initialize(&project)?;
+    crate::rust_env::initialize(&project)?;
     Ok(InitOutcome { root, created })
 }
 

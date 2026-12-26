@@ -26,6 +26,7 @@ pub enum Command {
     },
     /// Diagnose the environment: binary path, PATH conflicts, tools,
     /// browser, project state.
+    #[command(group(clap::ArgGroup::new("rust_action").args(["sync_rust", "inspect_rust", "apply_rust"])))]
     Doctor {
         /// Revalidate the official Rust environment for this workspace.
         #[arg(long)]
@@ -33,9 +34,15 @@ pub enum Command {
         /// Official language list URL to use if announcement discovery fails.
         #[arg(long, requires = "sync_rust")]
         rust_language_list: Option<String>,
-        /// Include the contest's rules in the official Rust cross-check.
-        #[arg(long, requires = "sync_rust")]
+        /// Contest for Rust inspection, application, or the official rules cross-check.
+        #[arg(long, requires = "rust_action")]
         rust_contest: Option<String>,
+        /// Inspect changes to an existing contest's generated Rust environment.
+        #[arg(long)]
+        inspect_rust: bool,
+        /// Apply a Rust update using the plan from --inspect-rust.
+        #[arg(long, value_name = "PLAN")]
+        apply_rust: Option<String>,
     },
     /// Log in to `AtCoder` via the browser bridge extension.
     Login {

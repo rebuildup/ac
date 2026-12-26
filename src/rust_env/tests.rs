@@ -18,6 +18,93 @@ fn bundle_pins_official_lock_and_direct_dependencies() {
     assert!(!direct.contains_key("proconio-derive"));
 }
 
+#[test]
+fn selected_dependencies_preserve_unoverridden_pins_and_validate_the_resolved_lock() {
+    let snapshot = bundled();
+    let settings = project::Settings::parse(
+        "dependencies = ['itertools', 'proconio']\n\
+         [dependency-overrides.itertools]\nversion = '0.13.0'\n\
+         [dependency-overrides.proconio]\nfeatures = []\ndefault-features = false\n",
+    )
+    .unwrap();
+    let fixture_lock = r#"version = 4
+
+[[package]]
+name = "trial"
+version = "0.1.0"
+dependencies = ["itertools", "proconio"]
+
+[[package]]
+name = "itertools"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+[[package]]
+name = "proconio"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+"#;
+    let env = ContestEnv::resolve(&snapshot, &settings, "trial", |files| {
+        let deps = &files.manifest["dependencies"];
+        assert_eq!(deps.as_table_like().unwrap().len(), 2);
+        assert_eq!(deps["itertools"].as_str(), Some("=0.13.0"));
+        assert_eq!(deps["proconio"]["version"].as_str(), Some("=0.5.0"));
+        assert_eq!(deps["proconio"]["default-features"].as_bool(), Some(false));
+        assert!(deps["proconio"]["features"].as_array().unwrap().is_empty());
+        assert!(files.lockfile.contains("name = \"trial\""));
+        assert!(files.lockfile.contains("name = \"proconio-derive\""));
+        Ok(fixture_lock.to_owned())
+    })
+    .unwrap();
+    assert_eq!(env.0.lockfile, fixture_lock);
+    assert!(
+        ContestEnv::resolve(&snapshot, &settings, "trial", |_| Ok(
+            fixture_lock.replace("0.13.0", "0.14.0")
+        ))
+        .is_err()
+    );
+
+    let settings = project::Settings::parse("dependencies = ['proconio']").unwrap();
+    let error = ContestEnv::resolve(&snapshot, &settings, "trial", |files| {
+        let features = files.manifest["dependencies"]["proconio"]["features"]
+            .as_array()
+            .unwrap();
+        assert_eq!(features.get(0).unwrap().as_str(), Some("derive"));
+        Err(invalid("fixture registry unavailable"))
+    })
+    .err()
+    .expect("registry failure must stop generation");
+    assert!(error.to_string().contains("fixture registry unavailable"));
+}
+
+#[test]
+fn invalid_selections_fail_before_cargo_is_called() {
+    for text in [
+        "dependencies = ['proconio', 'proconio']",
+        "dependencies = ['proconio', 5]",
+        "[dependency-overrides.proconio]\nversion = '^0.5'",
+        "[dependency-overrides.proconio]\nfeatures = ['derive', 'derive']",
+        "[dependency-overrides.proconio]\npath = '../proconio'",
+    ] {
+        assert!(project::Settings::parse(text).is_err(), "{text}");
+    }
+    for text in [
+        "dependencies = ['imaginary-crate']",
+        "dependencies = ['itertools']\n[dependency-overrides.proconio]\nfeatures = []",
+    ] {
+        let settings = project::Settings::parse(text).unwrap();
+        assert!(
+            ContestEnv::resolve(&bundled(), &settings, "trial", |_| panic!(
+                "no Cargo resolution for invalid settings"
+            ))
+            .is_err(),
+            "{text}"
+        );
+    }
+}
+
 fn definition(version: &str, manifest: &str) -> String {
     format!(
         "language = 'Rust'\ndisplay = 'Rust (rustc {version})'\ninstall = '''\n\
@@ -150,9 +237,13 @@ fn refresh_failure_retains_good_cache_and_distinguishes_first_offline_use() {
     assert!(first.verified.is_none());
     let good = refresh(&root, Some("abc490"), || Ok(bundled())).unwrap();
     assert!(good.failure.is_none());
+    let checked = good.verified.as_ref().unwrap().checked_at;
+    assert!(good.fresh(checked + REFRESH_AFTER_SECS - 1).is_some());
+    assert!(good.fresh(checked + REFRESH_AFTER_SECS).is_none());
     let failed = refresh(&root, None, offline).unwrap();
     assert_eq!(failed.selected().1, "cache");
     assert!(failed.failure.is_some());
+    assert!(failed.fresh(checked).is_none());
     let read_back = Cache::read(&root).unwrap();
     assert_eq!(
         read_back.verified.unwrap().checked_at,
