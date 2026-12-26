@@ -39,13 +39,14 @@ pub(super) fn parse_target(target: &str) -> Result<Target> {
     if trimmed.contains("://") {
         return parse_url(trimmed);
     }
-    if let Some((contest, _)) = trimmed.rsplit_once('_') {
-        if valid_slug(contest) && !contest.is_empty() {
-            return Ok(Target::Problem {
-                contest: contest.to_owned(),
-                task: trimmed.to_owned(),
-            });
-        }
+    if let Some((contest, _)) = trimmed.rsplit_once('_')
+        && valid_slug(contest)
+        && !contest.is_empty()
+    {
+        return Ok(Target::Problem {
+            contest: contest.to_owned(),
+            task: trimmed.to_owned(),
+        });
     }
     if valid_slug(trimmed) {
         return Ok(Target::Contest(trimmed.to_owned()));

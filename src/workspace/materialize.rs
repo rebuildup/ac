@@ -211,10 +211,10 @@ fn write_if_changed(
     bytes: &[u8],
     changed: &mut Vec<String>,
 ) -> Result<()> {
-    if let Ok(existing) = fs::read(path) {
-        if existing == bytes {
-            return Ok(());
-        }
+    if let Ok(existing) = fs::read(path)
+        && existing == bytes
+    {
+        return Ok(());
     }
     atomic_write(path, bytes, false)?;
     changed.push(display_rel(base, path));

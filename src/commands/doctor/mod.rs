@@ -140,10 +140,8 @@ fn env_checks() -> Vec<Check> {
     let mut checks = vec![binary_check()];
     let cargo_ok = push_tool_check(&mut checks, "cargo", &["--version"]);
     push_tool_check(&mut checks, "rustc", &["--version"]);
-    if !cargo_ok {
-        if let Some(check) = rustup_home_check() {
-            checks.push(check);
-        }
+    if !cargo_ok && let Some(check) = rustup_home_check() {
+        checks.push(check);
     }
     checks.push(Check::ok("browser", browser::detect_browser().to_owned()));
     checks

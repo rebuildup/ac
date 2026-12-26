@@ -208,10 +208,10 @@ pub(crate) fn submission_test_status(
     let Some(provenance) = result.provenance else {
         return TestStatus::Unverified;
     };
-    if let Some(fingerprint) = &provenance.fingerprint {
-        if !snapshot(problem, Some(source)).is_ok_and(|input| &input.fingerprint == fingerprint) {
-            return TestStatus::Stale;
-        }
+    if let Some(fingerprint) = &provenance.fingerprint
+        && !snapshot(problem, Some(source)).is_ok_and(|input| &input.fingerprint == fingerprint)
+    {
+        return TestStatus::Stale;
     }
     match provenance.status {
         Coverage::Failed => {

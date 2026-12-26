@@ -245,10 +245,10 @@ impl Bridge {
                 sweep_trials(&mut guard.trials);
                 match guard.trials.get(trial) {
                     Some(t) => {
-                        if let Some(delivered) = &t.delivered {
-                            if !delivered.acked {
-                                return Ok(delivered.session.clone());
-                            }
+                        if let Some(delivered) = &t.delivered
+                            && !delivered.acked
+                        {
+                            return Ok(delivered.session.clone());
                         }
                     }
                     None => {

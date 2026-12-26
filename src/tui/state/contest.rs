@@ -134,10 +134,10 @@ impl AppState {
                 {
                     Ok((official, problems)) => {
                         self.active_contest = Some(official);
-                        if let Some(first) = problems.first() {
-                            if let Some(index) = self.index_of(&first.key()) {
-                                self.select(index);
-                            }
+                        if let Some(first) = problems.first()
+                            && let Some(index) = self.index_of(&first.key())
+                        {
+                            self.select(index);
                         }
                     }
                     Err(error) => self.push_toast(

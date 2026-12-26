@@ -302,12 +302,12 @@ fn uses_rustup_proxy(dir: &Path) -> bool {
     else {
         return false;
     };
-    if let (Ok(cargo), Ok(rustup)) = (cargo.canonicalize(), rustup.canonicalize()) {
-        if cargo == rustup {
-            return rustup
-                .file_stem()
-                .is_some_and(|name| name.eq_ignore_ascii_case("rustup"));
-        }
+    if let (Ok(cargo), Ok(rustup)) = (cargo.canonicalize(), rustup.canonicalize())
+        && cargo == rustup
+    {
+        return rustup
+            .file_stem()
+            .is_some_and(|name| name.eq_ignore_ascii_case("rustup"));
     }
     if let (Ok(cargo_meta), Ok(rustup_meta)) = (cargo.metadata(), rustup.metadata()) {
         // Rustup can install either links or copies of a single executable.

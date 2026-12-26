@@ -67,10 +67,10 @@ pub(crate) fn normalize_cookie(raw: &str) -> Option<String> {
     if value.len() >= "cookie:".len() && value[.."cookie:".len()].eq_ignore_ascii_case("cookie:") {
         value = value["cookie:".len()..].trim();
     }
-    if let Some((name, rest)) = value.split_once('=') {
-        if name.trim().eq_ignore_ascii_case(SESSION_COOKIE) {
-            value = rest;
-        }
+    if let Some((name, rest)) = value.split_once('=')
+        && name.trim().eq_ignore_ascii_case(SESSION_COOKIE)
+    {
+        value = rest;
     }
     value = value.split(';').next().unwrap_or(value).trim();
     if value.is_empty() || value.chars().any(|c| c.is_whitespace() || c.is_control()) {

@@ -10,14 +10,12 @@ use super::document;
 #[must_use]
 pub fn extract_csrf_token(html: &str) -> Option<String> {
     let document = document(html);
-    if let Ok(input_selector) = Selector::parse("input[name=\"csrf_token\"]") {
-        if let Some(input) = document.select(&input_selector).next() {
-            if let Some(value) = input.value().attr("value") {
-                if !value.is_empty() {
-                    return Some(value.to_owned());
-                }
-            }
-        }
+    if let Ok(input_selector) = Selector::parse("input[name=\"csrf_token\"]")
+        && let Some(input) = document.select(&input_selector).next()
+        && let Some(value) = input.value().attr("value")
+        && !value.is_empty()
+    {
+        return Some(value.to_owned());
     }
     for quote in ['"', '\''] {
         let needle = format!("csrfToken = {quote}");

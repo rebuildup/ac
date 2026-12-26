@@ -72,7 +72,7 @@ pub enum Command {
         /// Build one selected solution without running cases.
         #[arg(long, conflicts_with_all = ["case", "timeout", "list", "verbose"])]
         prepare: bool,
-        /// Prepare a workspace dependency template or fetch contest dependencies.
+        /// Prebuild collection dependencies or fetch dependencies for a joined contest.
         #[arg(long, requires = "prepare")]
         dependencies_only: bool,
         /// Select case N (1-based, in natural filename order).

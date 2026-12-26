@@ -235,20 +235,20 @@ fn ensure_inner(project: &WorkspaceRoot) -> Result<EnsureSlot> {
             // adopt the winner as Remote instead of serving split
             // state behind stale coordinates.
             let ours = bridge.info().clone();
-            if let Some(published) = load_bridge(project) {
-                if published.port != ours.port || published.service_token != ours.service_token {
-                    drop(bridge);
-                    if bridge_alive(published.port) && remote_verified(project, &published) {
-                        return Ok(EnsureSlot::Remote(published));
-                    }
-                    // Winner died between publish and probe: report
-                    // honestly rather than claiming ownership of
-                    // coordinates that are already gone.
-                    return Err(AppError::usage(
-                        "lost the bridge start race and the winning \
-                         bridge is already gone; retry the command",
-                    ));
+            if let Some(published) = load_bridge(project)
+                && (published.port != ours.port || published.service_token != ours.service_token)
+            {
+                drop(bridge);
+                if bridge_alive(published.port) && remote_verified(project, &published) {
+                    return Ok(EnsureSlot::Remote(published));
                 }
+                // Winner died between publish and probe: report
+                // honestly rather than claiming ownership of
+                // coordinates that are already gone.
+                return Err(AppError::usage(
+                    "lost the bridge start race and the winning \
+                         bridge is already gone; retry the command",
+                ));
             }
             let bridge = Arc::new(bridge);
             OWNED_BRIDGES
@@ -261,10 +261,11 @@ fn ensure_inner(project: &WorkspaceRoot) -> Result<EnsureSlot> {
             // Lost a start race: a peer published a live bridge
             // between our probe and bind — attach to it instead of
             // failing or stealing `bridge.json`.
-            if let Some(info) = load_bridge(project) {
-                if bridge_alive(info.port) && remote_verified(project, &info) {
-                    return Ok(EnsureSlot::Remote(info));
-                }
+            if let Some(info) = load_bridge(project)
+                && bridge_alive(info.port)
+                && remote_verified(project, &info)
+            {
+                return Ok(EnsureSlot::Remote(info));
             }
             Err(err)
         }
