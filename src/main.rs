@@ -48,7 +48,15 @@ fn main() {
             problem,
             case,
             timeout,
-        } => commands::test::run(problem.as_deref(), case, timeout, json),
+            verbose,
+            list,
+        } => {
+            if list {
+                commands::test::list(problem.as_deref(), case, json)
+            } else {
+                commands::test::run(problem.as_deref(), case, timeout, verbose, json)
+            }
+        }
         Command::Submit { problem, language } => {
             commands::submit::run(problem.as_deref(), language.as_deref(), json)
         }

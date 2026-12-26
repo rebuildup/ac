@@ -471,24 +471,6 @@ impl AppState {
             .rail_scroll
             .min(visible.len().saturating_sub(visible_rows));
     }
-
-    /// Enter/Space: expands every sample case, or collapses all when
-    /// every case is already expanded.
-    pub fn toggle_all_cases(&mut self) {
-        let Some(detail) = &self.detail else {
-            return;
-        };
-        let indices: Vec<usize> = detail.cases.iter().map(|c| c.case).collect();
-        if indices.is_empty() {
-            return;
-        }
-        let all = indices.iter().all(|i| self.expanded_cases.contains(i));
-        self.expanded_cases = if all {
-            BTreeSet::new()
-        } else {
-            indices.into_iter().collect()
-        };
-    }
 }
 
 #[cfg(test)]

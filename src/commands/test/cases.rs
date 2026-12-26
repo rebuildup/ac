@@ -47,6 +47,7 @@ pub(super) fn collect_all_cases(
 /// Collects `(input, expected)` pairs for `problem`, optionally only
 /// the 1-based `--case N`.
 fn collect_cases(problem: &ProblemRef, only: Option<usize>) -> Result<Vec<(PathBuf, PathBuf)>> {
+    problem.verify_files()?;
     let dir = problem.cases_dir();
     if !dir.is_dir() {
         return Err(AppError::usage(format!(

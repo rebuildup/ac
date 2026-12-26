@@ -126,6 +126,8 @@ fn case(problem: &ProblemRef, verdict: Verdict, pass: bool) -> CaseReport {
         status: "ok",
         exit_code: Some(0),
         elapsed_ms: 12,
+        input_file: "sample_1.in".to_owned(),
+        input: Some("1\n".to_owned()),
         expected: "1\n".to_owned(),
         actual: "1\n".to_owned(),
         stderr: String::new(),
