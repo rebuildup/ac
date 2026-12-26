@@ -70,7 +70,7 @@ pub fn run() -> Result<()> {
     let project = require_root()?;
     // A resident TUI is a long-lived `atc` process: keep the bridge
     // slot ensured so the extension can reach `/state` (and the
-    // Turnstile/session relays) for the whole session, not only
+    // session relay) for the whole session, not only
     // while a worker command runs.
     crate::bridge::ensure_state(&project);
     let guard = TerminalGuard::enter()?;
@@ -131,6 +131,12 @@ fn drain_messages(state: &mut AppState, rx: &mpsc::Receiver<UiMsg>) {
     while let Ok(msg) = rx.try_recv() {
         match msg {
             UiMsg::Toast { kind, text } => state.push_toast(kind, text),
+            UiMsg::SubmitFailed(err) => {
+                state.overlay = state::Overlay::SubmitFeedback {
+                    message: err.to_string(),
+                    browser_url: err.browser_url().map(str::to_owned),
+                };
+            }
             UiMsg::DoctorDone(checks) => {
                 state.doctor_checks = Some(checks.iter().map(doctor_row).collect());
             }

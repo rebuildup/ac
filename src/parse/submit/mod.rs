@@ -27,8 +27,8 @@ pub struct SubmitForm {
     pub languages: Vec<LanguageOption>,
     /// Task screen names the form accepts.
     pub tasks: Vec<String>,
-    /// Cloudflare Turnstile sitekey when the POST is challenged.
-    pub turnstile_sitekey: Option<String>,
+    /// The official page asks the browser to complete Turnstile.
+    pub requires_browser: bool,
 }
 
 /// Parses the submit form from a task page or `/contests/{c}/submit`.
@@ -95,21 +95,18 @@ pub fn parse_submit_form(html: &str) -> Result<SubmitForm> {
             csrf_token,
             languages,
             tasks,
-            turnstile_sitekey: turnstile_sitekey(&document),
+            requires_browser: requires_browser(&document),
         });
     }
     Err(parse_err("submit form", "no form with csrf_token found"))
 }
 
-/// Turnstile sitekey from any `[data-sitekey]` element.
-fn turnstile_sitekey(document: &scraper::Html) -> Option<String> {
-    let selector = Selector::parse("[data-sitekey]").ok()?;
-    document
-        .select(&selector)
-        .filter_map(|element| element.value().attr("data-sitekey"))
-        .map(str::trim)
-        .find(|value| !value.is_empty())
-        .map(str::to_owned)
+/// Recognize the widget or its loader without reading any token or sitekey.
+fn requires_browser(document: &Html) -> bool {
+    Selector::parse(
+        "[data-sitekey], .cf-turnstile, [name='cf-turnstile-response'], script[src*='challenges.cloudflare.com/turnstile/']",
+    )
+    .is_ok_and(|selector| document.select(&selector).next().is_some())
 }
 
 /// Outcome of the submit POST.
@@ -135,10 +132,14 @@ pub enum PostOutcome {
 
 /// Classifies the submit POST response.
 #[must_use]
-pub fn classify_post_response(response: &Response) -> PostOutcome {
+pub fn classify_post_response(response: &Response, contest: &str) -> PostOutcome {
     if (300..400).contains(&response.status) {
         if let Some(location) = response.location() {
-            if location.contains("/submissions/me") {
+            let path = location
+                .strip_prefix("https://atcoder.jp")
+                .unwrap_or(location);
+            let path = path.split(['?', '#']).next().unwrap_or_default();
+            if path == format!("/contests/{contest}/submissions/me") {
                 return PostOutcome::Accepted {
                     location: Some(location.to_owned()),
                 };
@@ -156,39 +157,14 @@ pub fn classify_post_response(response: &Response) -> PostOutcome {
             reason: format!("http {}", response.status),
         };
     }
-    if let Some(reason) = rejection_reason(response) {
-        return PostOutcome::Rejected { reason };
+    if response.status == 200 && response.text().contains("alert-danger") {
+        return PostOutcome::Rejected {
+            reason: "the submission form displayed an error".to_owned(),
+        };
     }
     PostOutcome::Unknown {
         reason: format!("unclassified http {}", response.status),
     }
-}
-
-/// `alert-danger` notice text on a re-rendered submit page.
-fn rejection_reason(response: &Response) -> Option<String> {
-    let html = response.text();
-    if !html.contains("alert-danger") {
-        return None;
-    }
-    let document = document(&html);
-    let selector = Selector::parse(".alert-danger").ok()?;
-    let text = document
-        .select(&selector)
-        .next()
-        .map(|element| {
-            element
-                .text()
-                .collect::<String>()
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
-        .filter(|text| !text.is_empty());
-    Some(
-        text.unwrap_or_else(|| {
-            format!("atcoder rejected the submission (http {})", response.status)
-        }),
-    )
 }
 
 /// Judge verdict codes that end result tracking.

@@ -149,20 +149,18 @@ pub(super) fn discover_submission(
             match pick_new_submission(&rows, before, problem.task(), language, source_len) {
                 SubmissionPick::Found(id) => return Ok(id),
                 SubmissionPick::Ambiguous => {
-                    return Err(AppError::env(format!(
-                        "submission accepted but the new submission id could not be proven from submissions/me (ambiguous or insufficient official metadata); check {} — do not resubmit blindly",
-                        submissions_url(problem.contest())
-                    )));
+                    return Err(AppError::env(
+                        "new submission id could not be identified from the submissions list (ambiguous or insufficient official metadata)",
+                    ));
                 }
                 SubmissionPick::Pending => {}
             }
         }
         std::thread::sleep(Duration::from_secs(1));
     }
-    Err(AppError::env(format!(
-        "submission accepted but the new submission id could not be proven; check {} — do not resubmit blindly",
-        submissions_url(problem.contest())
-    )))
+    Err(AppError::env(
+        "new submission id could not be identified from the submissions list",
+    ))
 }
 
 /// Polls `status/json` until a terminal verdict or timeout. Returns

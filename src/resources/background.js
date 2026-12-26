@@ -3,11 +3,6 @@
 // Owns everything that content scripts cannot do:
 // - `chrome.cookies` read of `REVEL_SESSION` and POST /auth/import
 //   (login pairing, one-time, kept in `chrome.storage.session`).
-// - Turnstile minting via `chrome.scripting.executeScript` in the
-//   page MAIN world — content scripts live in an isolated world and
-//   cannot see `window.turnstile`.
-// - Service-pairing long-poll of `/auth/turnstile/poll` so the SW
-//   stays alive while a submit is in flight.
 // - Badge status on atcoder.jp tabs + in-page status relay.
 
 'use strict';
@@ -19,19 +14,11 @@
 const LOGIN_PAIRINGS_KEY = 'atc.login.pairings';
 const LEGACY_LOGIN_PAIRING_KEY = 'atc.login.pairing';
 const STATE_PAIRINGS_KEY = 'atc.state.pairings';
-const SERVICE_PAIRINGS_KEY = 'atc.service.pairings';
 const COOKIE_URL = 'https://atcoder.jp/';
 const COOKIE_NAME = 'REVEL_SESSION';
 const COOKIE_DOMAIN_SUFFIX = 'atcoder.jp';
 const PAIRING_TTL_MS = 15 * 60 * 1000;
-const POLL_WAIT_MS = 20000;
-const POLL_ERROR_BACKOFF_MS = 5000;
 const KEEPALIVE_ALARM = 'atc-service-keepalive';
-// port -> pairing token of the running loop. Keyed by generation,
-// not just port: when a fresh `atc` run rotates the service token,
-// the new pairing's loop must start immediately instead of waiting
-// for the stale loop to notice and exit.
-const activePolls = new Map();
 
 const BADGE = {
     synced: { text: 'AC', color: '#2da44e' },
@@ -50,15 +37,9 @@ function sleep(ms) {
 // and each override carries a hard expiry so a dead service
 // worker or lost terminal message cannot leave it stuck.
 const AUTH_BADGE_MS = {
-    challenging: 120 * 1000, // covers the 40 s mint deadline + slack
-    done: 8 * 1000,
-    error: 8 * 1000,
     connected: 8 * 1000,
 };
 const AUTH_BADGE_STYLE = {
-    challenging: { text: '…', color: '#9a6700' },
-    done: { text: '✓', color: '#1a7f37' },
-    error: { text: '!', color: '#cf222e' },
     connected: { text: '✓', color: '#1a7f37' },
 };
 const authBadges = new Map(); // tabId -> {text, color, until}
@@ -351,30 +332,6 @@ chrome.cookies.onChanged.addListener((changeInfo) => {
     }
 });
 
-// --- service pairings (persistent, storage.local) ------------------------
-
-async function readServicePairings() {
-    try {
-        const stored = await chrome.storage.local.get(SERVICE_PAIRINGS_KEY);
-        const pairings = stored[SERVICE_PAIRINGS_KEY];
-        if (!Array.isArray(pairings)) {
-            return [];
-        }
-        return pairings.filter(
-            (p) =>
-                p &&
-                Number.isInteger(p.port) &&
-                p.port >= 1 &&
-                p.port <= 65535 &&
-                typeof p.token === 'string' &&
-                /^[0-9a-f]+$/i.test(p.token)
-        );
-    } catch (error) {
-        console.warn('[atc-service] cannot read pairings', error);
-        return [];
-    }
-}
-
 // Pairing stores are read-modify-write arrays: concurrent stores for
 // *different* ports would otherwise each read the pre-write array
 // and the later write would silently drop the earlier port's
@@ -388,46 +345,11 @@ function enqueuePairingWrite(work) {
     return run;
 }
 
-async function storeServicePairing(port, token) {
-    // One pairing per port: a fresh `atc` run rotates the service
-    // token, and the newest pairing is the only valid generation —
-    // keeping the stale one would let an old stateLoop/pollLoop
-    // resurrect a dead credential.
-    await enqueuePairingWrite(async () => {
-        const pairings = (await readServicePairings()).filter(
-            (p) => p.port !== port
-        );
-        pairings.push({ port, token });
-        try {
-            await chrome.storage.local.set({ [SERVICE_PAIRINGS_KEY]: pairings });
-        } catch (error) {
-            console.warn('[atc-service] cannot store pairing', error);
-        }
-    });
-}
-
-async function removeServicePairing(port, token) {
-    await enqueuePairingWrite(async () => {
-        const pairings = await readServicePairings();
-        const kept = pairings.filter(
-            (p) => !(p.port === port && (token === undefined || p.token === token))
-        );
-        if (kept.length === pairings.length) {
-            return;
-        }
-        try {
-            await chrome.storage.local.set({ [SERVICE_PAIRINGS_KEY]: kept });
-        } catch (error) {
-            console.warn('[atc-service] cannot remove pairing', error);
-        }
-    });
-}
-
 // --- state pairings (persistent, storage.local) -------------------------
 //
 // The read-only `atc-state=<port>.<token>` credential: accepted by
-// `GET /state` only. Kept in a separate store from the service
-// pairings so the state-view permission can never reach `/auth/*`
+// `GET /state` only. Kept in a separate store from the
+// login trial so the state-view permission can never reach `/auth/*`
 // — the bridge enforces the same split server-side.
 
 async function readStatePairings() {
@@ -453,9 +375,7 @@ async function readStatePairings() {
 }
 
 async function storeStatePairing(port, token) {
-    // One pairing per port: a fresh `atc` run rotates the state
-    // token together with the service token, and the newest pairing
-    // is the only valid generation.
+    // One pairing per port. A new bridge can rotate the state token.
     await enqueuePairingWrite(async () => {
         const pairings = (await readStatePairings()).filter(
             (p) => p.port !== port
@@ -486,59 +406,7 @@ async function removeStatePairing(port, token) {
     });
 }
 
-async function pollLoop(pairing) {
-    if (activePolls.get(pairing.port) === pairing.token) {
-        return;
-    }
-    activePolls.set(pairing.port, pairing.token);
-    try {
-        for (;;) {
-            const current = await readServicePairings();
-            if (!current.some((p) => p.port === pairing.port && p.token === pairing.token)) {
-                return;
-            }
-            let job = null;
-            try {
-                const response = await fetch(
-                    `http://127.0.0.1:${pairing.port}/auth/turnstile/poll?wait_ms=${POLL_WAIT_MS}`,
-                    { headers: { Authorization: `Bearer ${pairing.token}` } }
-                );
-                if (response.status === 200) {
-                    job = await response.json().catch(() => null);
-                } else if (response.status === 401) {
-                    // Bridge rotated its service token; this pairing is
-                    // stale and can never succeed — drop it so a fresh
-                    // `atc submit` re-pairs. Only this generation's
-                    // credential is removed; a newer pairing for the
-                    // same port survives.
-                    await removeServicePairing(pairing.port, pairing.token);
-                    return;
-                } else if (response.status !== 204) {
-                    await sleep(POLL_ERROR_BACKOFF_MS);
-                    continue;
-                }
-            } catch {
-                // Bridge down between commands: keep the pairing and retry.
-                await sleep(POLL_ERROR_BACKOFF_MS);
-                continue;
-            }
-            if (job && typeof job.id === 'string' && typeof job.sitekey === 'string') {
-                await handleChallenge(pairing, job);
-            }
-        }
-    } finally {
-        if (activePolls.get(pairing.port) === pairing.token) {
-            activePolls.delete(pairing.port);
-        }
-    }
-}
-
-function startServicePolling() {
-    readServicePairings().then((pairings) => {
-        for (const pairing of pairings) {
-            pollLoop(pairing);
-        }
-    });
+function startStatePolling() {
     readStatePairings().then((pairings) => {
         for (const pairing of pairings) {
             stateLoop(pairing);
@@ -549,7 +417,7 @@ function startServicePolling() {
 // --- run-state projection (#860) ----------------------------------------
 //
 // The SW is the ONLY fetcher of `GET /state`: one bounded poll per
-// service pairing, results cached in `chrome.storage.local` so the
+// state pairing, results cached in `chrome.storage.local` so the
 // last-known snapshot survives a service-worker restart. Content
 // scripts and the popup pull snapshots through `atc-state-query`;
 // state never triggers a broadcast to every tab, and a failed fetch
@@ -564,7 +432,7 @@ const STATE_FETCH_TIMEOUT_MS = 4000;
 // Cached snapshots older than this are dropped at load: a bridge
 // that has been gone for days must not resurrect as "last known".
 const STATE_CACHE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
-// port -> pairing token of the running state loop (see activePolls).
+// port -> pairing token of the running state loop.
 const activeStatePolls = new Map();
 // port -> { projectId, fetchedAt, dataAt, reachable, state }
 //   fetchedAt: last poll *attempt* (success or failure)
@@ -829,9 +697,7 @@ async function stateLoop(pairing) {
                         );
                     }
                 } else if (response.status === 401) {
-                    // Bridge rotated its state token; same handling
-                    // as the Turnstile poll — drop only this
-                    // generation's pairing and snapshot.
+                    // Drop only this expired generation and its snapshot.
                     await removeStatePairing(pairing.port, pairing.token);
                     const stillPaired = (await readStatePairings()).some(
                         (p) => p.port === pairing.port
@@ -993,203 +859,6 @@ function senderScope(senderUrl) {
     }
     const tm = /^\/contests\/[^/]+\/tasks\/([^/?#]+)/.exec(u.pathname);
     return { contest: cm[1], task: tm ? tm[1] : null };
-}
-
-async function atcoderTabId() {
-    try {
-        const tabs = await chrome.tabs.query({ url: 'https://atcoder.jp/*' });
-        const active = tabs.find((tab) => tab.active);
-        return (active || tabs[0] || {}).id;
-    } catch {
-        return undefined;
-    }
-}
-
-// Both functions run in the page's main world via
-// `chrome.scripting.executeScript`: content scripts live in an isolated
-// world that cannot see `window.turnstile`, and page CSP blocks inline
-// `<script>` injection, so the extension API is the only reliable
-// injection path. `executeScript` does not await a returned promise, so
-// the starter kicks off the mint and stores the outcome on
-// `window.__atcTurnstileMints`; the reader collects it on a later call.
-// Both functions must stay self-contained — they are serialized.
-function pageStartTurnstileMint(sitekey, requestId) {
-    window.__atcTurnstileMints = window.__atcTurnstileMints || {};
-    const store = window.__atcTurnstileMints;
-    if (store[requestId]) {
-        return;
-    }
-    store[requestId] = { status: 'pending' };
-    const finish = (payload) => {
-        // First result wins: the 30s watchdog (or a late error
-        // callback) must not overwrite a token that already landed.
-        if (store[requestId].status === 'done') {
-            return;
-        }
-        store[requestId] = Object.assign({ status: 'done' }, payload);
-    };
-    const containerId = 'atc-ts-' + requestId;
-    const cleanup = () => {
-        const container = document.getElementById(containerId);
-        if (container) {
-            container.remove();
-        }
-    };
-    const render = () => {
-        if (!document.body) {
-            setTimeout(render, 50);
-            return;
-        }
-        const container = document.createElement('div');
-        container.id = containerId;
-        container.style.cssText =
-            'position:fixed;left:-10000px;top:0;width:300px;height:70px;';
-        document.body.appendChild(container);
-        try {
-            window.turnstile.render(container, {
-                sitekey: sitekey,
-                callback: (token) => {
-                    cleanup();
-                    finish({ token: token });
-                },
-                'error-callback': () => {
-                    cleanup();
-                    finish({ error: 'turnstile challenge error' });
-                },
-                'timeout-callback': () => {
-                    cleanup();
-                    finish({ error: 'turnstile challenge timeout' });
-                },
-            });
-        } catch (error) {
-            cleanup();
-            finish({ error: String(error) });
-        }
-    };
-    if (window.turnstile) {
-        render();
-    } else {
-        const api = document.createElement('script');
-        api.src =
-            'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
-        api.async = true;
-        api.onload = () => {
-            let tries = 0;
-            const timer = setInterval(() => {
-                tries += 1;
-                if (window.turnstile) {
-                    clearInterval(timer);
-                    render();
-                    return;
-                }
-                if (tries > 300) {
-                    clearInterval(timer);
-                    finish({ error: 'turnstile api load timeout' });
-                }
-            }, 50);
-        };
-        api.onerror = () => finish({ error: 'turnstile api failed to load' });
-        (document.head || document.documentElement).appendChild(api);
-    }
-    setTimeout(() => {
-        cleanup();
-        finish({ error: 'turnstile mint timeout' });
-    }, 30000);
-}
-
-function pageReadTurnstileMint(requestId) {
-    const entry = (window.__atcTurnstileMints || {})[requestId];
-    if (!entry || entry.status !== 'done') {
-        return null;
-    }
-    delete window.__atcTurnstileMints[requestId];
-    return { token: entry.token, error: entry.error };
-}
-
-async function executeInTab(tabId, func, args) {
-    const results = await chrome.scripting.executeScript({
-        target: { tabId: tabId },
-        world: 'MAIN',
-        func: func,
-        args: args,
-    });
-    return results && results[0] ? results[0].result : null;
-}
-
-async function mintInTab(tabId, sitekey, requestId) {
-    const deadline = Date.now() + 40000;
-    let started = false;
-    while (Date.now() < deadline) {
-        try {
-            if (!started) {
-                await executeInTab(tabId, pageStartTurnstileMint, [sitekey, requestId]);
-                started = true;
-            }
-            const result = await executeInTab(tabId, pageReadTurnstileMint, [requestId]);
-            if (result && (result.token || result.error)) {
-                return result;
-            }
-        } catch {
-            // Tab still loading or not scriptable yet; retry.
-        }
-        await sleep(500);
-    }
-    return { error: 'no atcoder.jp tab could run the Turnstile challenge' };
-}
-
-async function handleChallenge(pairing, job) {
-    let tabId = await atcoderTabId();
-    if (tabId === undefined) {
-        try {
-            const created = await chrome.tabs.create({
-                url: 'https://atcoder.jp/',
-                active: false,
-            });
-            tabId = created.id;
-        } catch {
-            tabId = undefined;
-        }
-    }
-    // The badge marks only the tab that actually runs the challenge —
-    // the counterpart of this auth attempt — never every AtCoder tab.
-    if (tabId !== undefined) {
-        tabStatus(tabId, 'challenging');
-    }
-    const minted =
-        tabId === undefined
-            ? { error: 'could not open an atcoder.jp tab for the challenge' }
-            : await mintInTab(tabId, job.sitekey, job.id);
-    const body = { id: job.id };
-    if (minted.token) {
-        body.token = minted.token;
-    } else {
-        body.error = minted.error || 'turnstile mint failed';
-    }
-    try {
-        const response = await fetch(
-            `http://127.0.0.1:${pairing.port}/auth/turnstile/result`,
-            {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    Authorization: `Bearer ${pairing.token}`,
-                },
-                body: JSON.stringify(body),
-            }
-        );
-        if (response.ok) {
-            tabStatus(tabId, minted.token ? 'done' : 'error');
-        } else {
-            // Bridge rejected the result (job gone/expired): the
-            // mint is over either way — never leave 'challenging'.
-            tabStatus(tabId, 'error');
-        }
-    } catch (error) {
-        console.warn('[atc-service] cannot deliver challenge result', error);
-        // Bridge unreachable mid-challenge: the status contract is
-        // transient — report the terminal error state.
-        tabStatus(tabId, 'error');
-    }
 }
 
 // --- restricted read-only fetch proxy -----------------------------------
@@ -1515,7 +1184,7 @@ async function openTaskTabs(message, sender, sendResponse) {
 // --- action popup state -------------------------------------------------
 // The popup asks for a read-only snapshot: whether an AtCoder session
 // cookie is visible to the browser (same check the badge uses) and
-// whether any service pairing is stored. No tokens or ports leave the
+// whether any state pairing is stored. No tokens or ports leave the
 // worker — only booleans.
 
 async function popupState() {
@@ -1529,8 +1198,8 @@ async function popupState() {
     } catch {
         cookieState = 'unknown';
     }
-    const pairings = await readServicePairings();
-    return { cookieState, servicePaired: pairings.length > 0 };
+    const pairings = await readStatePairings();
+    return { cookieState, statePaired: pairings.length > 0 };
 }
 
 // --- messages ------------------------------------------------------------
@@ -1587,30 +1256,12 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (message.type === 'atc-popup-state') {
         popupState()
             .then(sendResponse)
-            .catch(() => sendResponse({ cookieState: 'unknown', servicePaired: false }));
+            .catch(() => sendResponse({ cookieState: 'unknown', statePaired: false }));
         return true;
     }
     if (message.type === 'atc-open-tabs') {
         openTaskTabs(message, _sender, sendResponse);
         return true;
-    }
-    if (message.type === 'atc-service-pairing') {
-        const port = Number(message.port);
-        const token = typeof message.token === 'string' ? message.token : '';
-        if (
-            Number.isInteger(port) &&
-            port >= 1 &&
-            port <= 65535 &&
-            /^[0-9a-f]+$/i.test(token)
-        ) {
-            // Always (re)start polling: the message itself just woke the
-            // service worker, so an existing loop may have died with it.
-            storeServicePairing(port, token.toLowerCase()).then(() => {
-                startServicePolling();
-            });
-        }
-        sendResponse({ ok: true });
-        return false;
     }
     if (message.type === 'atc-state-pairing') {
         const port = Number(message.port);
@@ -1622,8 +1273,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
             /^[0-9a-f]+$/i.test(token)
         ) {
             // Read-only credential: arms the `/state` poll loop only.
-            // It is stored separately from the service pairing so it
-            // can never be presented to `/auth/*`.
+
             storeStatePairing(port, token.toLowerCase()).then(() => {
                 stateLoop({ port, token: token.toLowerCase() });
             });
@@ -1676,7 +1326,7 @@ if (chrome.alarms) {
         chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 1 });
         chrome.alarms.onAlarm.addListener((alarm) => {
             if (alarm && alarm.name === KEEPALIVE_ALARM) {
-                startServicePolling();
+                startStatePolling();
                 return;
             }
             // Auth-badge restore backup: `atc-badge-<tabId>` fires
@@ -1687,13 +1337,16 @@ if (chrome.alarms) {
             }
         });
     } catch (error) {
-        console.warn('[atc-service] cannot create keepalive alarm', error);
+        console.warn('[atc-state] cannot create keepalive alarm', error);
     }
 }
-chrome.runtime.onStartup?.addListener?.(startServicePolling);
-chrome.runtime.onInstalled?.addListener?.(startServicePolling);
+chrome.runtime.onStartup?.addListener?.(startStatePolling);
+chrome.runtime.onInstalled?.addListener?.(() => {
+    chrome.storage.local.remove('atc.service.pairings').catch(() => {});
+    startStatePolling();
+});
 // Restoring the persisted snapshot is async; `atc-state-query`
 // awaits this before reading stateCache so a message that woke the
 // worker cannot observe the pre-restore empty map.
 const stateCacheReady = loadStateCache();
-stateCacheReady.then(startServicePolling);
+stateCacheReady.then(startStatePolling);

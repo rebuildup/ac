@@ -230,14 +230,13 @@ fn login_url_carries_pairing_fragments() {
     let url = login_url(41000, "tok", "state-tok", 0, "trial-1");
     assert!(url.starts_with("https://atcoder.jp/login#atc-login=41000.tok.0"));
     assert!(url.contains("&atc-trial=trial-1"));
-    assert!(url.contains("&atc-service=41000.tok"));
     assert!(url.contains("&atc-state=41000.state-tok"));
 }
 
 #[test]
 fn windows_open_argv_preserves_fragment_and_ampersand() {
     let url = format!(
-        "https://atcoder.jp/login#{}&atc-service=1.t",
+        "https://atcoder.jp/login#{}&atc-state=1.t",
         pairing_fragment(1, "t", 0)
     );
     let (program, args) = windows_open_argv(&url);

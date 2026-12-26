@@ -7,8 +7,7 @@
 //!   `atc` process runs" contract.
 //! - A *foreign* live bridge → [`EnsureSlot::Remote`]; the command
 //!   uses the token-authenticated HTTP relay endpoints
-//!   (`/auth/turnstile/request|await`, `/auth/session`) instead of
-//!   stealing `bridge.json` or the Turnstile job maps. Both bridges
+//!   (`/auth/session`) instead of stealing `bridge.json`. Both bridges
 //!   project the same `.atc/` files, so `/state` stays consistent.
 //!
 //! The slot is cached per `(process, root)`: TUI worker threads and
@@ -22,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::{Bridge, MintAnswer, bridge_alive};
+use super::{Bridge, bridge_alive};
 use crate::error::{AppError, Result};
 use crate::state::{BridgeInfo, WorkspaceRoot, load_bridge};
 
@@ -311,72 +310,6 @@ fn post(info: &BridgeInfo, path: &str, body: &Value) -> Result<(u16, Option<Valu
 }
 
 impl BridgeInfo {
-    /// Registers a Turnstile mint request on the *remote* bridge;
-    /// returns the job id the extension will answer.
-    ///
-    /// # Errors
-    /// Non-200 response or transport failure.
-    pub(crate) fn turnstile_request_remote(&self, sitekey: &str) -> Result<String> {
-        let (status, body) = post(
-            self,
-            "/auth/turnstile/request",
-            &json!({ "sitekey": sitekey }),
-        )?;
-        if status != 200 {
-            return Err(AppError::env(format!(
-                "remote bridge rejected turnstile request (HTTP {status})"
-            )));
-        }
-        body.and_then(|v| v.get("id")?.as_str().map(str::to_owned))
-            .ok_or_else(|| AppError::env("remote bridge returned no turnstile id".to_owned()))
-    }
-
-    /// Cancels an unanswered remote Turnstile job — best-effort; a
-    /// dead bridge or already-answered job is not an error.
-    pub(crate) fn turnstile_cancel_remote(&self, id: &str) {
-        let _ = post(self, "/auth/turnstile/cancel", &json!({ "id": id }));
-    }
-
-    /// One bounded wait for a remote Turnstile answer: `Ok(Some)` =
-    /// delivered (token or mint error), `Ok(None)` = still pending.
-    ///
-    /// # Errors
-    /// Transport failure, unknown job id, or unexpected status.
-    pub(crate) fn turnstile_await_remote(
-        &self,
-        id: &str,
-        wait: Duration,
-    ) -> Result<Option<MintAnswer>> {
-        let wait_ms = u64::try_from(wait.as_millis())
-            .unwrap_or(u64::MAX)
-            .min(25_000);
-        let (status, body) = get(
-            self,
-            &format!("/auth/turnstile/await?id={id}&wait_ms={wait_ms}"),
-        )?;
-        match status {
-            200 => {
-                let value = body.unwrap_or(Value::Null);
-                if let Some(token) = value.get("token").and_then(Value::as_str) {
-                    return Ok(Some(Ok(token.to_owned())));
-                }
-                if let Some(error) = value.get("error").and_then(Value::as_str) {
-                    return Ok(Some(Err(error.to_owned())));
-                }
-                // `200 {}` — the job is still pending (answers are
-                // peeked server-side, so a delivered answer may be
-                // re-read after a lost response).
-                Ok(None)
-            }
-            404 => Err(AppError::env(format!(
-                "remote bridge lost turnstile job {id}"
-            ))),
-            other => Err(AppError::env(format!(
-                "remote bridge await failed (HTTP {other})"
-            ))),
-        }
-    }
-
     /// Mints a login trial on the *remote* bridge — the per-attempt
     /// capability the session poll and the extension's `/auth/import`
     /// are bound to.
