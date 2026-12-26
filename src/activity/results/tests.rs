@@ -128,6 +128,7 @@ fn case(problem: &ProblemRef, verdict: Verdict, pass: bool) -> CaseReport {
         elapsed_ms: 12,
         timing_us: None,
         input_file: "sample_1.in".to_owned(),
+        input_digest: Some(ring::digest::digest(&ring::digest::SHA256, b"1\n")),
         input: Some("1\n".to_owned()),
         expected: "1\n".to_owned(),
         actual: "1\n".to_owned(),
@@ -149,6 +150,19 @@ fn test_inputs(project: &WorkspaceRoot, contest: &str, task: &str, count: usize)
         fs::write(cases.join(format!("sample_{index}.out")), b"1\n").expect("expected");
     }
     problem
+}
+
+#[test]
+fn transient_changes_to_executed_bytes_invalidate_pass() {
+    let (_dir, project) = temp_project();
+    let a = test_inputs(&project, "abc351", "abc351_a", 1);
+    let mut row = case(&a, Verdict::Pass, true);
+    row.expected = "temporary".into();
+    record_test(&project, &[row], &[TestAttempt::begin(&a, None)]).unwrap();
+    assert_eq!(
+        submission_test_status(&project, &a, "fn main() {}"),
+        TestStatus::Stale
+    );
 }
 
 #[test]

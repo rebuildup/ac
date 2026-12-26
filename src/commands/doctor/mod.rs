@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -285,39 +285,29 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// kills the child on expiry. `Ok(None)` means timed out; spawn
 /// errors propagate as `Err`.
 fn output_bounded(cmd: &mut Command, cap: Duration) -> std::io::Result<Option<Output>> {
-    use std::io::Read;
-    fn drain(
-        pipe: impl Read + Send + 'static,
-    ) -> std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>> {
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let result = pipe
-                .take(1024 * 1024)
-                .read_to_end(&mut bytes)
-                .map(|_| bytes);
-            let _ = tx.send(result);
-        });
-        rx
+    use std::io::{Read, Seek};
+    fn captured(mut file: fs::File) -> std::io::Result<Vec<u8>> {
+        let limit = file.metadata()?.len().min(1024 * 1024);
+        file.rewind()?;
+        let mut bytes = Vec::new();
+        file.take(limit).read_to_end(&mut bytes)?;
+        Ok(bytes)
     }
+    // Anonymous files have no EOF dependency on inherited pipe handles.
+    let stdout = tempfile::tempfile()?;
+    let stderr = tempfile::tempfile()?;
     let deadline = Instant::now() + cap;
-    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
-    let stdout = drain(child.stdout.take().expect("piped stdout"));
-    let stderr = drain(child.stderr.take().expect("piped stderr"));
+    let mut child = cmd
+        .stdout(stdout.try_clone()?)
+        .stderr(stderr.try_clone()?)
+        .spawn()?;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let remaining = || deadline.saturating_duration_since(Instant::now());
-                let Ok(stdout) = stdout.recv_timeout(remaining()) else {
-                    return Ok(None);
-                };
-                let Ok(stderr) = stderr.recv_timeout(remaining()) else {
-                    return Ok(None);
-                };
                 return Ok(Some(Output {
                     status,
-                    stdout: stdout?,
-                    stderr: stderr?,
+                    stdout: captured(stdout)?,
+                    stderr: captured(stderr)?,
                 }));
             }
             Ok(None) if Instant::now() < deadline => {
@@ -424,13 +414,13 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn output_bounded_limits_inherited_pipes() {
+    fn output_bounded_returns_without_waiting_for_descendants() {
         let result = output_bounded(
-            Command::new("sh").args(["-c", "sleep 3 &"]),
+            Command::new("sh").args(["-c", "echo ready; sleep 3 &"]),
             Duration::from_millis(250),
         )
         .unwrap();
-        assert!(result.is_none());
+        assert_eq!(result.unwrap().stdout, b"ready\n");
     }
 
     #[cfg(unix)]

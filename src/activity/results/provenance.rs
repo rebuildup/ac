@@ -13,13 +13,21 @@ use crate::error::{AppError, Result, io};
 use crate::state::WorkspaceRoot;
 use crate::workspace::ProblemRef;
 
-use super::{CaseResult, TestResultFile, read_results};
+use super::{TestResultFile, read_results};
+use crate::commands::test::engine::CaseReport;
 
 #[derive(PartialEq, Eq)]
 struct Snapshot {
     fingerprint: String,
-    case_count: usize,
+    case_bytes: Vec<([u8; 32], [u8; 32])>,
     modified: Vec<SystemTime>,
+}
+
+fn byte_digest(bytes: &[u8]) -> [u8; 32] {
+    ring::digest::digest(&SHA256, bytes)
+        .as_ref()
+        .try_into()
+        .expect("SHA256 digest")
 }
 
 fn hash_part(hash: &mut Context, bytes: &[u8]) {
@@ -67,9 +75,13 @@ fn snapshot_pairs(
         ));
     }
     let mut times = vec![modified];
+    let mut case_bytes = Vec::with_capacity(pairs.len());
     for (input, expected) in pairs {
-        times.push(hash_file(&mut hash, input)?.1);
-        times.push(hash_file(&mut hash, expected)?.1);
+        let (data, modified) = hash_file(&mut hash, input)?;
+        times.push(modified);
+        let (answer, modified) = hash_file(&mut hash, expected)?;
+        times.push(modified);
+        case_bytes.push((byte_digest(&data), byte_digest(&answer)));
     }
     let mut fingerprint = String::with_capacity(64);
     for byte in hash.finish().as_ref() {
@@ -77,7 +89,7 @@ fn snapshot_pairs(
     }
     Ok(Snapshot {
         fingerprint,
-        case_count: pairs.len(),
+        case_bytes,
         modified: times,
     })
 }
@@ -119,7 +131,7 @@ impl TestAttempt {
 
     pub(super) fn finish(
         &self,
-        cases: &[CaseResult],
+        cases: &[&CaseReport],
         previous: Option<&TestResultFile>,
     ) -> Option<TestProvenance> {
         let previous = previous.and_then(|test| test.provenance.as_ref());
@@ -128,7 +140,21 @@ impl TestAttempt {
         }
         let after = snapshot(&self.problem, None).ok();
         let changed = self.before.is_some() && self.before != after;
-        let stable = after.filter(|after| self.before.as_ref() == Some(after));
+        let stable = after.filter(|after| {
+            self.before.as_ref() == Some(after)
+                && cases.iter().all(|row| {
+                    !row.pass
+                        || row
+                            .case
+                            .checked_sub(1)
+                            .and_then(|index| after.case_bytes.get(index))
+                            .is_some_and(|(data, answer)| {
+                                row.input_digest
+                                    .is_some_and(|digest| digest.as_ref() == data)
+                                    && byte_digest(row.expected.as_bytes()) == *answer
+                            })
+                })
+        });
         let failed = cases.is_empty() || cases.iter().any(|case| !case.pass);
         let (status, fingerprint, full_pass_at_ms) = match (stable, failed) {
             (None, _) if changed => (Coverage::Stale, None, None),
@@ -137,7 +163,7 @@ impl TestAttempt {
             (Some(input), true) => (Coverage::Failed, Some(input.fingerprint), None),
             (Some(input), false) => {
                 let full = self.only_case.is_none()
-                    && cases.len() == input.case_count
+                    && cases.len() == input.case_bytes.len()
                     && cases
                         .iter()
                         .enumerate()

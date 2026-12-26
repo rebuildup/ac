@@ -149,25 +149,9 @@ pub(crate) fn record_test(
     cases: &[CaseReport],
     attempts: &[TestAttempt],
 ) -> Result<()> {
-    let mut by_key: BTreeMap<String, Vec<CaseResult>> = BTreeMap::new();
+    let mut by_key: BTreeMap<String, Vec<&CaseReport>> = BTreeMap::new();
     for case in cases {
-        by_key
-            .entry(case.problem.key())
-            .or_default()
-            .push(CaseResult {
-                case: case.case,
-                verdict: case.verdict.label().to_owned(),
-                pass: case.pass,
-                elapsed_ms: case.elapsed_ms,
-                exit_code: case.exit_code,
-                status: case.status.to_owned(),
-                cmd: case.cmd.clone(),
-                input_file: case.input_file.clone(),
-                input: case.input.clone(),
-                expected: case.expected.clone(),
-                actual: case.actual.clone(),
-                stderr: case.stderr.clone(),
-            });
+        by_key.entry(case.problem.key()).or_default().push(case);
     }
     let _lock = crate::state::lock_state(project)?;
     for attempt in attempts {
@@ -183,6 +167,23 @@ pub(crate) fn record_test(
         let Some(provenance) = attempt.finish(&cases, results.test.as_ref()) else {
             continue;
         };
+        let cases = cases
+            .into_iter()
+            .map(|case| CaseResult {
+                case: case.case,
+                verdict: case.verdict.label().to_owned(),
+                pass: case.pass,
+                elapsed_ms: case.elapsed_ms,
+                exit_code: case.exit_code,
+                status: case.status.to_owned(),
+                cmd: case.cmd.clone(),
+                input_file: case.input_file.clone(),
+                input: case.input.clone(),
+                expected: case.expected.clone(),
+                actual: case.actual.clone(),
+                stderr: case.stderr.clone(),
+            })
+            .collect();
         results.test = Some(TestResultFile {
             all_pass: provenance.complete_pass(),
             cases,

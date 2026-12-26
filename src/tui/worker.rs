@@ -286,7 +286,7 @@ fn run_login(project: &WorkspaceRoot, tx: &Sender<UiMsg>) -> crate::error::Resul
                 tx,
                 UiMsg::Toast {
                     kind: ToastKind::Info,
-                    text: "Sign in in the browser. If it did not open, cancel and run atc login --show-pairing-url".to_owned(),
+                    text: "No browser? Run atc login --show-pairing-url".to_owned(),
                 },
             );
         },

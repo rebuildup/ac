@@ -28,6 +28,7 @@ pub(crate) struct CaseReport {
     pub elapsed_ms: u64,
     pub timing_us: Option<CaseTiming>,
     pub input_file: String,
+    pub input_digest: Option<ring::digest::Digest>,
     pub input: Option<String>,
     pub expected: String,
     pub actual: String,

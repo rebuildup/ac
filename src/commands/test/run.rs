@@ -95,6 +95,7 @@ impl Drain {
 pub(super) fn run_case(exe: &Path, input: &Path, timeout: Duration) -> Result<CaseRun> {
     let started = Instant::now();
     let data = fs::read(input).map_err(|e| io(input, e))?;
+    let input_digest = ring::digest::digest(&ring::digest::SHA256, &data);
     let input = String::from_utf8_lossy(&data).into_owned();
     let input_read = Instant::now();
     let mut child: Child = Command::new(exe)
@@ -131,6 +132,7 @@ pub(super) fn run_case(exe: &Path, input: &Path, timeout: Duration) -> Result<Ca
     let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
     let finished = Instant::now();
     Ok(CaseRun {
+        input_digest,
         input,
         timed_out,
         exit_code: exit_status.and_then(|status| status.code()),
