@@ -198,6 +198,15 @@ function currentTask(url) {
 let runStateProjects = [];
 let selectedProjectId = null;
 let runStateProjectsSig = null;
+let runStateProjectsLabelSig = null;
+
+function projectLabel(p) {
+    const account =
+        p.state && p.state.project && p.state.project.account;
+    return account
+        ? `${account} (${p.projectId.slice(0, 6)})`
+        : `project ${p.projectId.slice(0, 6)}`;
+}
 
 function selectedProject() {
     if (runStateProjects.length === 1) return runStateProjects[0];
@@ -212,7 +221,24 @@ function renderProjectSelect() {
     const select = document.getElementById('project-select');
     if (!row || !select) return;
     const sig = runStateProjects.map((p) => p.projectId).join(',');
-    if (sig === runStateProjectsSig) return;
+    const labelSig = runStateProjects.map(projectLabel).join('|');
+    const labelsChanged = labelSig !== runStateProjectsLabelSig;
+    runStateProjectsLabelSig = labelSig;
+    if (sig === runStateProjectsSig) {
+        // Same project set: an account/handle change must still
+        // refresh the option labels. Update textContent in place so
+        // the user's selection and focus survive the refresh.
+        if (labelsChanged) {
+            const byId = new Map(
+                runStateProjects.map((p) => [p.projectId, projectLabel(p)])
+            );
+            for (const opt of select.options) {
+                const label = byId.get(opt.value);
+                if (label !== undefined) opt.textContent = label;
+            }
+        }
+        return;
+    }
     runStateProjectsSig = sig;
     if (runStateProjects.length > 1) {
         row.hidden = false;
@@ -220,11 +246,7 @@ function renderProjectSelect() {
         for (const p of runStateProjects) {
             const opt = document.createElement('option');
             opt.value = p.projectId;
-            const account =
-                p.state && p.state.project && p.state.project.account;
-            opt.textContent = account
-                ? `${account} (${p.projectId.slice(0, 6)})`
-                : `project ${p.projectId.slice(0, 6)}`;
+            opt.textContent = projectLabel(p);
             select.appendChild(opt);
         }
         if (!runStateProjects.some((p) => p.projectId === selectedProjectId)) {
@@ -273,9 +295,12 @@ function renderRunStateBody() {
         state.project && typeof state.project.account === 'string'
             ? state.project.account
             : null;
-    if (account) {
-        body.appendChild(el('div', 'meta', `account: ${account}`));
-    }
+    // Same attribution contract as the in-page chip: a missing
+    // handle is labeled explicitly so a foreign project's official
+    // verdict can never read as the viewer's own.
+    body.appendChild(
+        el('div', 'meta', `account: ${account || '不明（atc 記録）'}`)
+    );
 
     const results = Array.isArray(state.results) ? state.results : [];
     const activities = Array.isArray(state.activities) ? state.activities : [];

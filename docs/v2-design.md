@@ -546,9 +546,10 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
 - **通知 identity**: `result-notifier` の確定通知は
   `(contest, submission_id, verdict)` を共通 event identity とし、
   `chrome.storage.local` ではなくページ `localStorage` の共有
-  ledger(`atc.result-notifier-notified`)で claim する。同期的な
-  read-check-write は same-origin タブ間で atomic なので、
-  複数タブが同じ WJ→確定遷移を poll しても toast は 1 回だけ。
+  ledger(`atc.result-notifier-notified`)で claim する。claim の
+  read-check-write は `navigator.locks` の critical section で
+  serialize し(unavailable 環境では同期 fallback)、同一 origin
+  の複数タブが同じ WJ→確定遷移を poll しても toast は 1 回だけ。
   ledger key は `results[].submits[]` が持つ公式判定 identity と
   同じ tuple であり、CLI/TUI 側の記録と拡張通知が同一イベントを
   指す。TTL 30 日・上限 500 件で prune する。

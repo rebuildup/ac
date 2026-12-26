@@ -37,29 +37,41 @@ freeze SHA `d1f89cf`) + 実 Chrome (headless=new, CDP
   渡す(固定 credential はコミットしない。bridge は loopback
   read-only の state token のみで、service token ではない)
 - `retest.mjs` — タスク一覧マーカー + popup の再検証
-- `state-trace.mjs` — 最終監査 item 4 の
+- `state-trace.mjs` — 最終監査 item 4 + CodeRabbit 7 件対応の
   machine-judged live 証跡。`node state-trace.mjs <atc-bin>
-  <cdp-port> [workdir]`(macOS 付属の `expect` で TUI に実 pty
-  を与える。Python 等の追加 runtime は不要)。実バイナリの
-  TUI プロセスが bridge を
-  所有し(`/state` は実 projection コード経由)、実 Chrome
-  (unpacked extension, CDP) 上で以下を正負両方検証して
+  <cdp-port> [workdir] [--keep]`(macOS 付属の `expect` で TUI に
+  実 pty を与える。Python 等の追加 runtime は不要)。
+  **実 CLI `atc test` と実 TUI `t` キー入力**が状態遷移を駆動する:
+  実バイナリの TUI プロセスが bridge を所有し(`/state` は実
+  projection コード経由)、実 `atc test` プロセスが CLI 由来の
+  live job を生成、TUI の `t` が TUI 由来の live job を生成する。
+  実 Chrome (unpacked extension, CDP) 上で以下を正負両方検証して
   **失敗時 nonzero exit**:
   - 2 project(TUI-owned bridge)同時ペアリング → 同一 problem の
     ambiguity で chip 非表示(誤帰属しない)
-  - module OFF → ペア済み live ページでも chip なし
-  - popup が両 project の account を列挙、明示選択で `接続中`
+  - module OFF → ペア済み live ページでも chip なし、
+    ON→OFF→ON で chip が復帰する(strict)
+  - popup が両 project の account を列挙、明示選択で `接続中`、
+    live job の `.prob.live`/`.jobs` が bridge+job 生存中に描画され
+    切断後に消える
   - bridge 切断を popup が開いたまま `最終既知` へ遷移
     (4s live refresh、再オープン不要)
   - ambiguity 解消後に chip 出現、live job/サンプル/公式判定を
-    分離表示、`submission_id` を判定と混同しない
-  - `active:false` の活動記録は `実行中` を名乗らない
+    分離表示、`submission_id` を判定と混同しない、
+    `account <handle>` 帰属ラベルを表示
+  - 実 `atc test` の完了で real result file が書かれ、
+    `live:false` の活動記録は `実行中` を名乗らない
     (非 live negative)
   - bridge 切断で chip が DOM から除去される
-  fixture 入力(`.atc/activities`/`results`/`session.json`)は
-  `fixture_user_a/b` 等の**合成値で実 credential ではない**。
+  合成値は session handle(`fixture_user_a/b`)と `atc submit`
+  judge record のみ — `atc submit` は AtCoder 接続が必要で
+  offline では実行不能なため、提出判定 record は labeled
+  fixture として実 result file に merge する。CLI `atc test` は
+  `ensure_state` 経由で bridge election に参加するため、
+  ペアリング確立**後**にのみ起動する(TUI bridge が安定した
+  authority であることが前提)。
   実行後 workdir は自動削除される(`--keep` で保持)。
-  実測: 16/16 PASS(2026-12-26, debug binary + Chrome for
+  実測: 23/23 PASS(2026-12-27, debug binary + Chrome for
   Testing headed)。
 
 ## 契約テストの red/green

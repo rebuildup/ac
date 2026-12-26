@@ -280,3 +280,41 @@ fn oversized_results_file_is_counted_as_truncated() {
     let state = project_state(&project);
     assert_eq!(state["truncated"]["problems"], 1);
 }
+
+/// An oversized results file is refused by the per-file cap *before*
+/// the cumulative budget is charged, so it cannot starve a later
+/// valid file regardless of directory iteration order.
+#[test]
+fn oversized_file_does_not_consume_read_budget() {
+    let (_dir, project) = temp_project();
+    let oversized = result_path(&project, "abc350", "abc350_big");
+    fs::create_dir_all(oversized.parent().unwrap()).unwrap();
+    let size = usize::try_from(MAX_STATE_FILE_BYTES + 1).expect("fits usize");
+    fs::write(&oversized, vec![b' '; size]).unwrap();
+    let valid = result_path(&project, "abc350", "abc350_a");
+    fs::write(&valid, serde_json::to_vec(&sample_results()).unwrap()).unwrap();
+
+    let mut budget = MAX_STATE_TOTAL_BYTES;
+    let mut skipped = 0usize;
+    assert!(
+        project_result_file(
+            "abc350",
+            "abc350_big",
+            &oversized,
+            &mut budget,
+            &mut skipped
+        )
+        .is_none()
+    );
+    assert_eq!(skipped, 1);
+    assert_eq!(
+        budget, MAX_STATE_TOTAL_BYTES,
+        "rejected oversized file must not consume read budget"
+    );
+    let (updated, projected) =
+        project_result_file("abc350", "abc350_a", &valid, &mut budget, &mut skipped)
+            .expect("valid file must still project");
+    assert_eq!(updated, sample_results().updated_at_ms);
+    assert_eq!(projected["problem"], "abc350/abc350_a");
+    assert!(budget < MAX_STATE_TOTAL_BYTES);
+}

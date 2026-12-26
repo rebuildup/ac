@@ -128,7 +128,10 @@
                 claim(`${r.contest}/${r.task}`, 'result', r);
             }
             for (const a of Array.isArray(e.activities) ? e.activities : []) {
-                claim(a && a.problem, 'activity', a);
+                // Only *live* activities claim a problem: a finished
+                // job's record must not make the problem ambiguous
+                // against another project's results.
+                if (a && a.live === true) claim(a.problem, 'activity', a);
             }
         }
         return byProblem;
@@ -186,10 +189,20 @@
         return `${Math.floor(diff / 86_400_000)}日前`;
     }
 
+    // Account attribution contract: every rendered verdict belongs
+    // to the atc record of *some* project. A known handle is shown
+    // verbatim; an unknown one gets an explicit unattributed label —
+    // never silence, which would let a foreign project's official
+    // verdict read as the viewer's own.
+    function accountLabel(account) {
+        return typeof account === 'string' && account
+            ? `account ${account}`
+            : 'account 不明';
+    }
+
     function buildDetail(match) {
         const frag = document.createDocumentFragment();
-        const metaBits = ['atc 記録'];
-        if (match.account) metaBits.push(`account ${match.account}`);
+        const metaBits = ['atc 記録', accountLabel(match.account)];
         metaBits.push(`${fmtAge(match.dataAt) || '今'} 時点の状態`);
         frag.appendChild(el('div', 'atc-rs-meta', metaBits.join(' · ')));
 
@@ -367,26 +380,45 @@
         const parts = [];
         for (const [key, m] of byProblem) {
             if (m.ambiguous) continue;
+            // Every field the renderer can display must be covered:
+            // job stage/progress/source/age, per-case verdict/pass/
+            // elapsed, all_pass, submit id/verdict/language/age, and
+            // the account label. Only transport timestamps
+            // (`dataAt`/`fetchedAt`) are excluded — they advance on
+            // every poll without changing what the user sees.
             const jobs = m.activities
                 .filter((a) => a && a.live === true)
                 .map(
                     (a) =>
                         `${a.kind}:${a.stage}:${a.progress ? a.progress.done : ''}/` +
-                        `${a.progress ? a.progress.total : ''}:${a.source || ''}`
+                        `${a.progress ? a.progress.total : ''}:${a.source || ''}:` +
+                        `${a.updated_at_ms ?? ''}`
                 )
                 .sort();
             const r = m.result;
             const submits = r && Array.isArray(r.submits) ? r.submits : [];
             const submitSig = submits
-                .slice(-4)
-                .map((s) => `${s.submission_id}:${s.verdict}`)
+                .slice(-8)
+                .map(
+                    (s) =>
+                        `${s.submission_id}:${s.verdict}:${s.language || ''}:` +
+                        `${s.at_ms ?? ''}:${s.elapsed_ms ?? ''}`
+                )
                 .join(',');
+            const cases =
+                r && r.test && Array.isArray(r.test.cases) ? r.test.cases : [];
             const testSig =
                 r && r.test
-                    ? `${r.test.all_pass}:${(r.test.cases || []).length}`
+                    ? `${r.test.all_pass}:${cases
+                          .map(
+                              (c) =>
+                                  `${c.case}:${c.verdict}:${c.pass}:${c.elapsed_ms ?? ''}`
+                          )
+                          .join(',')}`
                     : '-';
             parts.push(
-                `${key}:${m.projectId}:${jobs.join(';')}:${testSig}:${submitSig}`
+                `${key}:${m.projectId}:${m.account || ''}:${jobs.join(';')}:` +
+                    `${testSig}:${submitSig}`
             );
         }
         parts.sort();
@@ -466,5 +498,10 @@
 
     // Pure matching/labeling helpers, exposed for contract tests.
     // The isolated world keeps this unreachable from page scripts.
-    globalThis.__atcRunStatus = { collectMatches, problemParts, snapshotSignature };
+    globalThis.__atcRunStatus = {
+        collectMatches,
+        problemParts,
+        snapshotSignature,
+        accountLabel,
+    };
 })();

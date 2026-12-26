@@ -208,3 +208,100 @@ test('signature is stable across no-op polls but changes on real state', () => {
     const s4 = rs.snapshotSignature(rs.collectMatches(done));
     assert.notEqual(s3, s4);
 });
+
+test('a finished (non-live) activity alone does not claim the problem', () => {
+    // Regression: any activity record used to claim, so a crashed
+    // job's stale record made the problem ambiguous against another
+    // project's results and suppressed the chip entirely.
+    const byProblem = rs.collectMatches({
+        entries: [
+            entry({
+                projectId: 'p1',
+                activities: [
+                    activity('abc350/abc350_a', { live: false, active: false }),
+                ],
+            }),
+            entry({
+                projectId: 'p2',
+                problems: [result('abc350/abc350_a')],
+            }),
+        ],
+    });
+    const m = byProblem.get('abc350/abc350_a');
+    assert.ok(m);
+    assert.equal(m.ambiguous, false);
+    assert.equal(m.projectId, 'p2');
+    assert.equal(m.result.problem, 'abc350/abc350_a');
+});
+
+test('signature changes when a case flips pass with all_pass still false', () => {
+    // Regression: the old signature only counted cases, so 0/2 → 1/2
+    // with all_pass=false was invisible and the chip went stale.
+    const mk = (pass) => ({
+        entries: [
+            entry({
+                problems: [
+                    result('abc350/abc350_a', {
+                        test: {
+                            all_pass: false,
+                            updated_at_ms: Date.now(),
+                            cases: [
+                                { case: 1, verdict: 'WA', pass: false, elapsed_ms: 3 },
+                                { case: 2, verdict: pass ? 'AC' : 'WA', pass, elapsed_ms: 4 },
+                            ],
+                        },
+                    }),
+                ],
+            }),
+        ],
+    });
+    const s0 = rs.snapshotSignature(rs.collectMatches(mk(false)));
+    const s1 = rs.snapshotSignature(rs.collectMatches(mk(true)));
+    assert.notEqual(s0, s1);
+});
+
+test('signature changes on account, verdict and elapsed_ms updates', () => {
+    const base = {
+        entries: [
+            entry({
+                account: 'user_a',
+                problems: [
+                    result('abc350/abc350_a', {
+                        submits: [
+                            {
+                                submission_id: '1',
+                                verdict: 'WA',
+                                language: 'Rust',
+                                at_ms: 1000,
+                                elapsed_ms: 10,
+                            },
+                        ],
+                    }),
+                ],
+            }),
+        ],
+    };
+    const s0 = rs.snapshotSignature(rs.collectMatches(base));
+    for (const mutate of [
+        (e) => { e.entries[0].account = 'user_b'; },
+        (e) => { e.entries[0].problems[0].submits[0].verdict = 'AC'; },
+        (e) => { e.entries[0].problems[0].submits[0].elapsed_ms = 99; },
+    ]) {
+        const copy = JSON.parse(JSON.stringify(base));
+        mutate(copy);
+        assert.notEqual(
+            s0,
+            rs.snapshotSignature(rs.collectMatches(copy)),
+            'rendered field change must invalidate the signature'
+        );
+    }
+});
+
+test('account attribution: known handle shown, unknown explicitly unattributed', () => {
+    // A foreign project's verdict must always carry its account
+    // label; silence would let it read as the viewer's own result.
+    assert.equal(rs.accountLabel('someone_else'), 'account someone_else');
+    assert.equal(rs.accountLabel(null), 'account 不明');
+    assert.equal(rs.accountLabel(''), 'account 不明');
+    assert.equal(rs.accountLabel(undefined), 'account 不明');
+});

@@ -199,33 +199,49 @@ fn project_results(project: &WorkspaceRoot) -> (Vec<Value>, usize) {
             if !id_token(&task_id) {
                 continue;
             }
-            let file_len = fs::metadata(&path).map_or(u64::MAX, |m| m.len());
-            if file_len > budget {
-                skipped += 1;
-                continue;
+            if let Some(entry) =
+                project_result_file(&contest_id, &task_id, &path, &mut budget, &mut skipped)
+            {
+                out.push(entry);
             }
-            // Charge the budget before reading: a file that fails to
-            // decode still consumed I/O, so corrupt inputs cannot
-            // bypass the cumulative bound.
-            budget = budget.saturating_sub(file_len);
-            let Some(text) = read_state_file(&path) else {
-                skipped += 1;
-                continue;
-            };
-            let Ok(results) = crate::json::from_str::<ProblemResults>(&text) else {
-                skipped += 1;
-                continue;
-            };
-            out.push((
-                results.updated_at_ms,
-                project_problem(&contest_id, &task_id, &results),
-            ));
         }
     }
     out.sort_by_key(|(updated, _)| std::cmp::Reverse(*updated));
     let dropped = out.len().saturating_sub(MAX_PROBLEMS) + skipped;
     out.truncate(MAX_PROBLEMS);
     (out.into_iter().map(|(_, v)| v).collect(), dropped)
+}
+
+/// Projects one `results/<contest>/<task>.json` against the
+/// cumulative read `budget`. The per-file cap is checked *before*
+/// charging so a file `read_state_file` would refuse cannot consume
+/// budget and starve later valid results; a file that is admitted
+/// but fails to decode still consumed I/O and stays charged.
+fn project_result_file(
+    contest_id: &str,
+    task_id: &str,
+    path: &std::path::Path,
+    budget: &mut u64,
+    skipped: &mut usize,
+) -> Option<(u64, Value)> {
+    let file_len = fs::metadata(path).map_or(u64::MAX, |m| m.len());
+    if file_len > MAX_STATE_FILE_BYTES || file_len > *budget {
+        *skipped += 1;
+        return None;
+    }
+    *budget = budget.saturating_sub(file_len);
+    let Some(text) = read_state_file(path) else {
+        *skipped += 1;
+        return None;
+    };
+    let Ok(results) = crate::json::from_str::<ProblemResults>(&text) else {
+        *skipped += 1;
+        return None;
+    };
+    Some((
+        results.updated_at_ms,
+        project_problem(contest_id, task_id, &results),
+    ))
 }
 
 /// Bounded read of one `.atc` state file: regular file, inside the

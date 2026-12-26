@@ -1,29 +1,36 @@
 // state-trace.mjs — machine-judged live proof for the #857/#860
-// state-sync acceptance criteria (final-audit item 4).
+// state-sync acceptance criteria (final-audit item 4, re-audit
+// comment-8088737109).
 //
 // Real components under test:
-//   - the real `atc` binary: TUI processes own the bridges, so
-//     `/state` is served by the real projection code and reachability
-//     follows the real "alive only while an atc process runs" rule,
+//   - the real `atc` binary end to end: `atc test` CLI runs and
+//     TUI `t` jobs produce the activity/result files themselves —
+//     running → result → disconnect is NEVER hand-made,
 //   - the real unpacked extension in a real Chrome (CDP-driven),
 //   - the real service-worker poll → scoped query → run-status/popup
 //     render pipeline, including live refresh while surfaces stay
 //     open.
 //
 // Fixture inputs (clearly labeled, destroyed at exit):
-//   - `.atc/activities/*.json` + `.atc/results/**` files fabricated
-//     directly — the same files `atc test`/`submit` would write; a
-//     heartbeat keeper refreshes `updated_at_ms` so `live` stays
-//     true (ACTIVITY_STALE_MS is 10s).
+//   - contest packages with sample cases; the `a` solution sleeps
+//     per case so the live-job window is observable,
 //   - `credentials/session.json` carries a fake handle so the
 //     account-identity field is exercised. NEVER a real credential.
-//   - Account names and judge verdicts below are FIXTURE values,
-//     not real-account acceptance (#597 stays independent).
+//   - Submit records merged into real `atc test` result files —
+//     `atc submit` needs AtCoder, so judge verdicts stay synthetic
+//     fixtures (account names and verdicts are FIXTURE values, not
+//     real-account acceptance; #597 stays independent).
+//
+// Workdir contract: `[workdir]` is only a *parent* — the script
+// always creates its own `atc-trace-*` subdirectory via mkdtemp and
+// deletes exactly that subdirectory. A sentinel file in the parent
+// survives every exit path, including init failure.
 //
 // Usage:
 //   node state-trace.mjs <atc-bin> <cdp-port> [workdir] [--keep]
-// Requires `expect` (ships with macOS) and Chrome running with
-// the unpacked extension and --remote-debugging-port=<cdp-port>.
+// Requires `expect` (ships with macOS) and Chrome for Testing
+// running with the unpacked extension and
+// --remote-debugging-port=<cdp-port>.
 // Exit code is nonzero when any check fails.
 
 import { spawn, execFileSync } from 'node:child_process';
@@ -32,6 +39,8 @@ import {
     mkdirSync,
     writeFileSync,
     readFileSync,
+    existsSync,
+    createWriteStream,
     rmSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -42,14 +51,20 @@ const ATC = process.argv[2]
     : null;
 const CDP = process.argv[3];
 const KEEP = process.argv.includes('--keep');
-const WORK =
+const WORK_PARENT =
     process.argv[4] && !process.argv[4].startsWith('--')
-        ? process.argv[4]
-        : mkdtempSync(path.join(tmpdir(), 'atc-trace-'));
+        ? path.resolve(process.argv[4])
+        : tmpdir();
 if (!ATC || !CDP) {
-    console.error('usage: node state-trace.mjs <atc-bin> <cdp-port> [workdir] [--keep]');
+    console.error(
+        'usage: node state-trace.mjs <atc-bin> <cdp-port> [workdir] [--keep]'
+    );
     process.exit(2);
 }
+mkdirSync(WORK_PARENT, { recursive: true });
+// The script only ever owns this freshly-created subdirectory —
+// never the user-supplied parent itself.
+const WORK = mkdtempSync(path.join(WORK_PARENT, 'atc-trace-'));
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const results = [];
@@ -65,17 +80,34 @@ function writeJson(file, value) {
     writeFileSync(file, JSON.stringify(value, null, 2));
 }
 
-function contestPackage(root, contest, label, task) {
+function readJson(file) {
+    return JSON.parse(readFileSync(file, 'utf8'));
+}
+
+// `sleepMs` per case keeps the live-activity window observable; the
+// default `atc test` timeout is 30s/case so stay well under it.
+function contestPackage(root, contest, label, task, sleepMs, wrongSample) {
     const pkg = path.join(root, contest);
     mkdirSync(path.join(pkg, 'src'), { recursive: true });
     mkdirSync(path.join(pkg, 'cases', label), { recursive: true });
-    writeFileSync(
-        path.join(pkg, 'Cargo.toml'),
-        `[package]\nname = "${contest}"\nversion = "0.1.0"\nedition = "2021"\n\n[workspace]\n\n[[bin]]\nname = "${label}"\npath = "src/${label}.rs"\n`
-    );
+    // A package can hold several problems: append a [[bin]] section
+    // per label instead of overwriting the manifest (a second
+    // contestPackage call must not unregister the first bin).
+    const manifest = path.join(pkg, 'Cargo.toml');
+    const binBlock = `[[bin]]\nname = "${label}"\npath = "src/${label}.rs"\n`;
+    if (existsSync(manifest)) {
+        writeFileSync(manifest, readFileSync(manifest, 'utf8') + '\n' + binBlock);
+    } else {
+        writeFileSync(
+            manifest,
+            `[package]\nname = "${contest}"\nversion = "0.1.0"\nedition = "2021"\n\n[workspace]\n\n${binBlock}`
+        );
+    }
     writeFileSync(
         path.join(pkg, 'src', `${label}.rs`),
-        'use std::io::Read;\nfn main() { let mut s = String::new(); std::io::stdin().read_to_string(&mut s).unwrap(); println!("ok"); }\n'
+        'use std::io::Read;\nuse std::time::Duration;\nfn main() { let mut s = String::new(); std::io::stdin().read_to_string(&mut s).unwrap(); std::thread::sleep(Duration::from_millis(' +
+            sleepMs +
+            ')); println!("ok"); }\n'
     );
     writeJson(path.join(pkg, 'cases', label, 'problem.json'), {
         contest,
@@ -86,58 +118,15 @@ function contestPackage(root, contest, label, task) {
     writeFileSync(path.join(pkg, 'cases', label, 'sample_1.in'), '1\n');
     writeFileSync(path.join(pkg, 'cases', label, 'sample_1.out'), 'ok\n');
     writeFileSync(path.join(pkg, 'cases', label, 'sample_2.in'), '2\n');
-    writeFileSync(path.join(pkg, 'cases', label, 'sample_2.out'), 'ok\n');
-}
-
-function activityFile(root, name, activity) {
-    writeJson(path.join(root, '.atc', 'activities', name), {
-        active: true,
-        kind: 'test',
-        problem: null,
-        phase: 'starting',
-        started_at_ms: NOW(),
-        pid: 99999,
-        seq: 0,
-        source: 'cli',
-        route: null,
-        notice: null,
-        error: null,
-        submission_id: null,
-        updated_at_ms: NOW(),
-        ...activity,
-    });
-}
-
-function resultFile(root, contest, task, value) {
-    writeJson(path.join(root, '.atc', 'results', contest, `${task}.json`), {
-        problem: `${contest}/${task}`,
-        test: null,
-        submits: [],
-        updated_at_ms: NOW(),
-        ...value,
-    });
-}
-
-// Keeps a fixture activity inside ACTIVITY_STALE_MS (10s) so `live`
-// stays true — same heartbeat role ActivityWriter plays for real
-// jobs. Returns a stop function.
-function heartbeat(root, file, everyMs = 2000) {
-    const target = path.join(root, '.atc', 'activities', file);
-    const timer = setInterval(() => {
-        try {
-            const cur = JSON.parse(readFileSync(target, 'utf8'));
-            cur.updated_at_ms = NOW();
-            writeFileSync(target, JSON.stringify(cur));
-        } catch {}
-    }, everyMs);
-    timer.unref?.();
-    return () => clearInterval(timer);
+    // A wrong second sample yields a real WA verdict, not a fixture.
+    writeFileSync(
+        path.join(pkg, 'cases', label, 'sample_2.out'),
+        wrongSample ? 'bad\n' : 'ok\n'
+    );
 }
 
 function bridgeInfo(root) {
-    return JSON.parse(
-        readFileSync(path.join(root, '.atc', 'bridge.json'), 'utf8')
-    );
+    return readJson(path.join(root, '.atc', 'bridge.json'));
 }
 
 async function waitFor(fn, timeoutMs, stepMs = 500) {
@@ -261,32 +250,52 @@ async function openExtensionPage(extId, pagePath) {
 }
 
 const tuis = [];
-const keepers = [];
+const cliTests = [];
 const pages = [];
 
 // `expect` gives the TUI a real pty (the TUI refuses a piped
 // stdin). It is spawned detached so the whole process group —
-// expect plus the atc child — can be signalled as one unit.
-const EXPECT_SCRIPT = [
-    'set timeout -1',
-    'trap {catch {exec kill -TERM $pid}; exit} SIGTERM',
-    'spawn sh -c "stty rows 40 cols 120; cd \\"$env(ATC_CWD)\\" && exec \\"$env(ATC_BIN)\\""',
-    'set pid [exp_pid]',
-    'expect eof',
-    '',
-].join('\n');
+// expect plus the atc child — can be signalled as one unit. `keys`
+// is an optional literal keystroke sent once after `keyDelayMs` —
+// this is how the TUI's real `t` (run test) binding is exercised.
+function expectScript(keyDelayMs, keys) {
+    return [
+        'set timeout -1',
+        'trap {catch {exec kill -TERM $pid}; exit} SIGTERM',
+        'spawn sh -c "stty rows 40 cols 120; cd \\"$env(ATC_CWD)\\" && exec \\"$env(ATC_BIN)\\""',
+        'set pid [exp_pid]',
+        keys ? `after ${keyDelayMs} {send "${keys}"}` : '',
+        'expect eof',
+        '',
+    ].join('\n');
+}
 
-function launchTui(root) {
-    // The TUI requires a real pty, so `expect` forks one (with a
-    // sane winsize before exec). The process owns the bridge for
-    // its lifetime — the "reachable only while atc runs" contract.
-    const child = spawn('expect', ['-c', EXPECT_SCRIPT], {
+function launchTui(root, keys, keyDelayMs = 10000) {
+    const child = spawn('expect', ['-c', expectScript(keyDelayMs, keys)], {
         env: { ...process.env, ATC_CWD: root, ATC_BIN: ATC },
         stdio: ['ignore', 'ignore', 'pipe'],
         detached: true,
     });
     child.stderr?.resume();
     tuis.push(child);
+    return child;
+}
+
+// Real `atc test` CLI run inside a contest package. The process
+// owns its activity heartbeat for the run's duration; on exit the
+// record goes `active:false` and the result file is real.
+let cliLogSeq = 0;
+function runCliTest(root, selector, extraArgs = []) {
+    const args = ['test', ...(selector ? [selector] : []), ...extraArgs];
+    const tag = `cli-test-${++cliLogSeq}-${selector || 'all'}`;
+    const out = createWriteStream(path.join(WORK, `${tag}.log`));
+    const child = spawn(ATC, args, {
+        cwd: root,
+        stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    child.stdout?.pipe(out);
+    child.stderr?.pipe(out);
+    cliTests.push(child);
     return child;
 }
 
@@ -309,6 +318,37 @@ async function chipTexts(page) {
     return JSON.parse(raw || '[]');
 }
 
+async function activate(targetId) {
+    await fetch(`http://127.0.0.1:${CDP}/json/activate/${targetId}`).catch(
+        () => {}
+    );
+}
+
+// Merges a synthetic submit record into a REAL `atc test` result
+// file. `atc submit` requires AtCoder, so judge verdicts cannot be
+// produced offline — the test/sample half of the record stays 100%
+// real; only this appended entry is a labeled fixture.
+function mergeSubmitFixture(root, contest, task, submit) {
+    const file = path.join(root, '.atc', 'results', contest, `${task}.json`);
+    const data = readJson(file);
+    data.submits = [...(data.submits || []), submit];
+    data.updated_at_ms = NOW();
+    writeJson(file, data);
+}
+
+function submitFixture(id, verdict, atMs) {
+    return {
+        submission_id: id,
+        verdict,
+        exec_ms: 87,
+        route: 'Chrome extension (Turnstile) → direct POST',
+        language: 'Rust',
+        url: `https://atcoder.jp/contests/abc350/submissions/${id}`,
+        elapsed_ms: 12000,
+        at_ms: atMs,
+    };
+}
+
 async function main() {
     console.log(`workdir: ${WORK}`);
     mkdirSync(WORK, { recursive: true });
@@ -319,9 +359,15 @@ async function main() {
     for (const p of [projA, projB]) {
         execFileSync(ATC, ['init', p], { stdio: 'pipe' });
     }
-    contestPackage(projA, 'abc350', 'a', 'abc350_a');
-    contestPackage(projA, 'abc350', 'b', 'abc350_b');
-    contestPackage(projB, 'abc350', 'a', 'abc350_a');
+    // `a` sleeps 40s/case (cases run in parallel → ~40s + build,
+    // under the --timeout 60 bound) so the live window covers the
+    // whole browser phase; `b` sleeps 4s and has a wrong second
+    // sample → real WA verdict. projB's `a` sleeps less but still
+    // outlives the popup live assert (TUI jobs keep the 30s default
+    // per-case timeout, so stay under it).
+    contestPackage(projA, 'abc350', 'a', 'abc350_a', 40000, false);
+    contestPackage(projA, 'abc350', 'b', 'abc350_b', 4000, true);
+    contestPackage(projB, 'abc350', 'a', 'abc350_a', 25000, false);
 
     // Fixture session handles (NOT real credentials).
     writeJson(path.join(projA, '.atc', 'credentials', 'session.json'), {
@@ -335,77 +381,18 @@ async function main() {
         generation: 'fixture-gen-b',
     });
 
-    // projA: CLI-sourced live `test` job on abc350_a + recorded
-    // sample/submit results; a STALE (non-live) job on abc350_b.
-    activityFile(projA, '90001-0.json', {
-        kind: 'test',
-        problem: 'abc350/abc350_a',
-        phase: 'running cases 2/4',
-        source: 'cli',
-    });
-    keepers.push(heartbeat(projA, '90001-0.json'));
-    resultFile(projA, 'abc350', 'abc350_a', {
-        test: {
-            all_pass: true,
-            updated_at_ms: NOW(),
-            cases: [
-                { case: 1, verdict: 'AC', pass: true, elapsed_ms: 3, exit_code: 0, status: 'ok', cmd: '', expected: '', actual: '', stderr: '' },
-                { case: 2, verdict: 'AC', pass: true, elapsed_ms: 4, exit_code: 0, status: 'ok', cmd: '', expected: '', actual: '', stderr: '' },
-            ],
-        },
-        submits: [
-            {
-                submission_id: '424242',
-                verdict: 'AC',
-                exec_ms: 87,
-                route: 'Chrome extension (Turnstile) → direct POST',
-                language: 'Rust',
-                url: 'https://atcoder.jp/contests/abc350/submissions/424242',
-                elapsed_ms: 12000,
-                at_ms: NOW() - 3600_000,
-            },
-        ],
-    });
-    // Finished record on abc350_b: `active:false` survives the TUI's
-    // activity sweeper (only dead-active/old-finished files are
-    // removed) and projects `live:false` — the "not running" negative.
-    activityFile(projA, '90002-0.json', {
-        kind: 'test',
-        problem: 'abc350/abc350_b',
-        phase: 'all cases passed',
-        source: 'cli',
-        active: false,
-        updated_at_ms: NOW(),
-    });
-    // A recorded result for abc350_b too — the chip must render the
-    // verdict WITHOUT any 実行中 claim from the finished activity.
-    resultFile(projA, 'abc350', 'abc350_b', {
-        submits: [
-            {
-                submission_id: '515151',
-                verdict: 'WA',
-                exec_ms: 42,
-                route: 'direct POST',
-                language: 'Rust',
-                url: 'https://atcoder.jp/contests/abc350/submissions/515151',
-                elapsed_ms: 9000,
-                at_ms: NOW() - 7200_000,
-            },
-        ],
-    });
-    // projB claims the SAME problem via a live TUI-sourced submit.
-    activityFile(projB, '90003-0.json', {
-        kind: 'submit',
-        problem: 'abc350/abc350_a',
-        phase: 'judging',
-        source: 'tui',
-        submission_id: '777',
-    });
-    keepers.push(heartbeat(projB, '90003-0.json'));
-
-    // --- bridges (real TUI processes) --------------------------------
+    // --- bridges first ---------------------------------------------
+    // The TUI processes own the bridges. projB gets a real `t`
+    // keystroke (sent ~20s in) → its only problem (abc350_a) runs a
+    // real TUI-sourced test job.
+    //
+    // Ordering contract: CLI `atc test` also runs `ensure_state` —
+    // the FULL bridge ensure — so it joins the bridge election. It
+    // must only start AFTER the TUI bridge is published and the
+    // pages have paired; otherwise a short-lived CLI can win the
+    // election, die with the bridge, and 401-drop the pairing.
     launchTui(projA);
-    launchTui(projB);
+    launchTui(projB, 't', 20000);
     const infoA = await waitFor(() => {
         try {
             return bridgeInfo(projA);
@@ -424,42 +411,72 @@ async function main() {
     check('projB bridge published by TUI', !!infoB);
     if (!infoA || !infoB) return finish(2);
 
-    const stateA = await fetch(`http://127.0.0.1:${infoA.port}/state`, {
-        headers: { Authorization: `Bearer ${infoA.state_token}` },
-    }).then((r) => r.json());
+    // bridge.json is published before the listener is guaranteed
+    // ready — retry the first /state fetch instead of racing it.
+    const stateA = await waitFor(async () => {
+        try {
+            const r = await fetch(`http://127.0.0.1:${infoA.port}/state`, {
+                headers: { Authorization: `Bearer ${infoA.state_token}` },
+                signal: AbortSignal.timeout(5000),
+            });
+            return r.ok ? await r.json() : null;
+        } catch {
+            return null;
+        }
+    }, 20000, 500);
     check(
-        '/state serves fixture through real projection',
-        Array.isArray(stateA.activities) &&
-            stateA.activities.length >= 2 &&
-            stateA.results.length >= 1 &&
-            stateA.project.account === 'fixture_user_a',
-        `activities=${stateA.activities?.length} results=${stateA.results?.length} account=${stateA.project?.account} problems=${JSON.stringify((stateA.activities||[]).map(a=>a.problem))}`
+        '/state serves TUI-owned bridge projection',
+        !!(stateA && stateA.project && stateA.project.account),
+        `account=${stateA?.project?.account}`
     );
 
-    // --- browser pages ----------------------------------------------
+    // --- browser pages: pair against the stable TUI-owned bridge --
     const fragA = `atc-state=${infoA.port}.${infoA.state_token}`;
     const fragB = `atc-state=${infoB.port}.${infoB.state_token}`;
-    // page1: task page paired to projA (ambiguity + live + stale +
-    // disconnect surface). page2: task-b page paired to projB (pairs
-    // the second bridge; also the stale-activity negative).
+    // p1: abc350_a paired to projA — ambiguity while projB lives,
+    //     then the live+result chip surface.
     const p1 = await openPage(
         `https://atcoder.jp/contests/abc350/tasks/abc350_a#${fragA}`
     );
     pages.push(p1);
+    // p2: abc350_b paired to projB — pairs the second bridge; its
+    //     content script still pairs on load while hidden.
     const p2 = await openPage(
         `https://atcoder.jp/contests/abc350/tasks/abc350_b#${fragB}`
     );
     pages.push(p2);
-    await Promise.all([p1.page.send('Page.reload'), p2.page.send('Page.reload')]);
-    // Only ONE tab can be visible: p2 stays hidden — its content
-    // script still pairs projB on load — while p1 is the visible
-    // surface under test. Activating p1 also fires the
-    // visibilitychange poll that renders its chips.
-    await fetch(`http://127.0.0.1:${CDP}/json/activate/${p1.target.id}`).catch(() => {});
+    // p3: abc350_b paired to projA — a UNIQUE match (only projA has
+    //     problem b), used for the strict ON→OFF→ON module check and
+    //     the finished-record negative.
+    const p3 = await openPage(
+        `https://atcoder.jp/contests/abc350/tasks/abc350_b#${fragA}`
+    );
+    pages.push(p3);
+    await Promise.all(
+        [p1, p2, p3].map(({ page }) => page.send('Page.reload'))
+    );
+    // Only ONE tab can be visible: p1 is the visible surface under
+    // test; activating it fires the visibilitychange poll.
+    await activate(p1.target.id);
     await sleep(16000); // pair + first /state poll + run-status refresh
 
+    // --- real CLI runs (post-pairing; they adopt the TUI bridge) ---
+    // `abc350_b` finishes quickly (real WA result + finished
+    // activity for the p3 negative); `abc350_a` stays live through
+    // the browser phase (~45s incl. build).
+    const testB = runCliTest(path.join(projA, 'abc350'), 'abc350_b');
+    const testBExit = new Promise((res) => testB.on('exit', (c) => res(c)));
+    const testA1 = runCliTest(path.join(projA, 'abc350'), 'abc350_a', [
+        '--timeout',
+        '60',
+    ]);
+    const testA1Exit = new Promise((res) =>
+        testA1.on('exit', (c) => res(c))
+    );
+    await sleep(12000); // job start + first live activities
+
     // 1. Multi-project ambiguity: both bridges claim abc350/abc350_a
-    //    → the page must show NOTHING rather than guess.
+    //    (projA CLI live job + projB TUI job/result) → NOTHING.
     const chipsAmb = await chipTexts(p1.page);
     check(
         'multi-project ambiguity suppresses the chip',
@@ -467,87 +484,25 @@ async function main() {
         `${chipsAmb.length} chip(s) while 2 projects claim the problem`
     );
 
-    // 2. OFF: disable the module → paired page renders nothing.
-    // Several extensions ship a background.js SW — identify ours by
-    // evaluating the manifest inside each SW target. MV3 workers go
-    // idle, so poll until ours is awake (the pairing polls keep it
-    // busy, but a fresh profile may need a wake-up round).
-    const extId = await (async () => {
-        for (let attempt = 0; attempt < 20; attempt++) {
-            const list = await cdpJson(`http://127.0.0.1:${CDP}/json/list`);
-            const sws = list.filter(
-                (t) =>
-                    t.type === 'service_worker' &&
-                    /chrome-extension:\/\/[^/]+\/background\.js/.test(t.url)
-            );
-            for (const sw of sws) {
-                try {
-                    const pg = new Page(sw.webSocketDebuggerUrl);
-                    await pg.open();
-                    await pg.send('Runtime.enable');
-                    const name = await pg.eval(
-                        'chrome.runtime.getManifest().name'
-                    );
-                    pg.close();
-                    if (name === 'atc') {
-                        return /chrome-extension:\/\/([^/]+)\//.exec(sw.url)[1];
-                    }
-                } catch {}
-            }
-            await sleep(1500);
-        }
-        return null;
-    })();
-    check('extension id discovered', !!extId, extId || 'no atc SW target');
-    let optionsPage = null;
-    if (extId) {
-        optionsPage = await openExtensionPage(extId, 'pages/options.html');
-        pages.push(optionsPage);
-        await optionsPage.page.eval(`(async () => {
-            const cur = await chrome.storage.local.get('atc.settings');
-            const s = cur['atc.settings'] || { version: 1, modules: {} };
-            s.modules = s.modules || {};
-            s.modules['run-status'] = { ...(s.modules['run-status'] || {}), enabled: false };
-            await chrome.storage.local.set({ 'atc.settings': s });
-            return true;
-        })()`);
-        await p1.page.send('Page.reload');
-        // p1 must be VISIBLE for the OFF check to mean anything —
-        // a hidden tab renders nothing regardless of the setting.
-        await fetch(`http://127.0.0.1:${CDP}/json/activate/${p1.target.id}`).catch(() => {});
-        await sleep(10000);
-        const chipsOff = await chipTexts(p1.page);
-        check(
-            'module OFF renders no chip on a paired live page',
-            chipsOff.length === 0,
-            `${chipsOff.length} chip(s)`
-        );
-        // Restore ON.
-        await optionsPage.page.eval(`(async () => {
-            const cur = await chrome.storage.local.get('atc.settings');
-            const s = cur['atc.settings'];
-            if (s && s.modules && s.modules['run-status']) {
-                s.modules['run-status'].enabled = true;
-                await chrome.storage.local.set({ 'atc.settings': s });
-            }
-            return true;
-        })()`);
-        await p1.page.send('Page.reload');
-        await fetch(`http://127.0.0.1:${CDP}/json/activate/${p1.target.id}`).catch(() => {});
-        await sleep(8000);
-    }
-
-    // 3. Popup: open while both bridges live → explicit project
-    //    selection surface shows both accounts. The popup tab stays
-    //    ACTIVE so its 4s live-refresh interval runs unthrottled —
-    //    p1 is hidden here, which is fine: its chips were already
-    //    asserted and it re-polls on the next activation.
+    // 2. Popup while both bridges live: explicit project selection,
+    //    account labels, and a LIVE `.prob.live`/`.jobs` row. The
+    //    live assert selects projA — its CLI `atc test` job has a
+    //    ~45s window, much wider than projB's ~30s TUI job.
     let popup = null;
+    const extId = await discoverExtensionId();
+    check('extension id discovered', !!extId, extId || 'no atc SW target');
+    const pickProject = async (frag) =>
+        popup.page.eval(`(() => {
+            const s = document.getElementById('project-select');
+            const o = [...s.options].find(o => o.textContent.includes(${JSON.stringify(frag)}));
+            if (!o) return null;
+            s.value = o.value;
+            s.dispatchEvent(new Event('change'));
+            return o.value;
+        })()`);
     if (extId) {
         popup = await openExtensionPage(extId, 'pages/popup.html');
         pages.push(popup);
-        // popup.js populates the select asynchronously after
-        // DOMContentLoaded — wait for it instead of a fixed sleep.
         await waitFor(async () => {
             try {
                 const n = await popup.page.eval(
@@ -565,6 +520,19 @@ async function main() {
             return { opts, conn };
         })()`);
         console.log('  popup:', JSON.stringify(popupInfo).slice(0, 300));
+        // Diagnostic: the unscoped project list the SW actually
+        // serves — pairing/fetch problems show up here directly.
+        const diag = await popup.page.eval(`(async () => {
+            const r = await chrome.runtime.sendMessage({ type: 'atc-state-query' });
+            return (r && r.projects || []).map(p => ({
+                id: p.projectId && p.projectId.slice(0, 8),
+                reachable: p.reachable,
+                account: p.state && p.state.project && p.state.project.account,
+                acts: (p.state && p.state.activities || []).map(a => a.problem + ':' + a.live),
+                results: (p.state && p.state.results || []).map(r => r.problem),
+            }));
+        })()`);
+        console.log('  state-query:', JSON.stringify(diag).slice(0, 1200));
         check(
             'popup lists both paired projects with accounts',
             Array.isArray(popupInfo.opts) &&
@@ -573,16 +541,25 @@ async function main() {
                 popupInfo.opts.some((o) => o.t.includes('fixture_user_b')),
             JSON.stringify(popupInfo.opts.map((o) => o.t))
         );
-        // Explicitly pick projB (the multi-project contract requires
-        // a user choice — never a guess).
-        const picked = popupInfo.opts.find((o) => o.t.includes('fixture_user_b'));
-        if (picked) {
-            await popup.page.eval(`(() => {
-                const s = document.getElementById('project-select');
-                s.value = ${JSON.stringify(picked.v)};
-                s.dispatchEvent(new Event('change'));
-                return true;
-            })()`);
+        // Pick projA first: its live CLI job must render
+        // `.prob.live` with a `.jobs` list BEFORE any disconnect —
+        // the post-kill check asserts the same nodes VANISH.
+        const pickedA = await pickProject('fixture_user_a');
+        check('popup project pick (projA) accepted', !!pickedA, String(pickedA));
+        await sleep(1000);
+        const liveDom = await popup.page.eval(`(() => ({
+            probLive: document.querySelectorAll('#runstate-body .prob.live').length,
+            jobs: document.querySelectorAll('#runstate-body .jobs li').length,
+        }))()`);
+        check(
+            'popup renders .prob.live with .jobs while bridge+job live',
+            liveDom.probLive >= 1 && liveDom.jobs >= 1,
+            JSON.stringify(liveDom)
+        );
+        // Then pick projB — the project the disconnect check kills —
+        // and confirm it reports connected.
+        const pickedB = await pickProject('fixture_user_b');
+        if (pickedB) {
             await sleep(500);
             const connB = await popup.page.eval(
                 `document.getElementById('runstate-conn')?.textContent || ''`
@@ -595,11 +572,113 @@ async function main() {
         }
     }
 
-    // 4. Resolve ambiguity AND prove popup live refresh in one move:
-    //    kill projB's TUI → bridge dies → the still-open popup must
-    //    flip to 最終既知 on its own interval (no reopen).
+    // 3. `abc350_b` real result must exist before the p3 checks;
+    //    merge the synthetic submit fixture (atc submit needs
+    //    AtCoder — offline impossible, judge records stay fixtures).
+    const testBCode = await Promise.race([
+        testBExit,
+        sleep(90000).then(() => 'timeout'),
+    ]);
+    const resultB = path.join(projA, '.atc', 'results', 'abc350', 'abc350_b.json');
+    check(
+        'fast atc test wrote real abc350_b result',
+        existsSync(resultB),
+        `exit=${testBCode}`
+    );
+    if (existsSync(resultB)) {
+        mergeSubmitFixture(projA, 'abc350', 'abc350_b',
+            submitFixture('515151', 'WA', NOW() - 7200_000));
+    }
+
+    // 4. Strict ON→OFF→ON on p3 — a UNIQUE-match page, so the OFF
+    //    assertion cannot be masked by ambiguity suppression.
+    if (extId) {
+        const optionsPage = await openExtensionPage(extId, 'pages/options.html');
+        pages.push(optionsPage);
+        const setEnabled = (on) =>
+            optionsPage.page.eval(`(async (on) => {
+                const cur = await chrome.storage.local.get('atc.settings');
+                const s = cur['atc.settings'] || { version: 1, modules: {} };
+                s.modules = s.modules || {};
+                s.modules['run-status'] = { ...(s.modules['run-status'] || {}), enabled: on };
+                await chrome.storage.local.set({ 'atc.settings': s });
+                return true;
+            })(${on})`);
+        const reloadVisible = async (page) => {
+            await page.page.send('Page.reload');
+            await activate(page.target.id);
+        };
+        // ON baseline: unique match → chip present. p3 was hidden
+        // while p1 was the visible surface, so activate it first —
+        // run-status only polls while visible — and require the
+        // merged fixture verdict so the baseline proves a fresh,
+        // fully-populated render rather than a stale cache entry.
+        await activate(p3.target.id);
+        const chipsOn = await waitFor(async () => {
+            const n = await chipTexts(p3.page);
+            return n.length === 1 && n[0].includes('最終判定') ? n : null;
+        }, 60000, 1000);
+        check(
+            'module ON renders chip on unique-match page',
+            !!chipsOn && chipsOn[0].includes('最終判定'),
+            JSON.stringify(chipsOn)
+        );
+        // OFF: reload with the module disabled → nothing renders.
+        await setEnabled(false);
+        await reloadVisible(p3);
+        await sleep(10000);
+        const chipsOff = await chipTexts(p3.page);
+        check(
+            'module OFF renders no chip on a paired live page',
+            chipsOff.length === 0,
+            `${chipsOff.length} chip(s)`
+        );
+        // ON again: the chip returns — proving OFF actually gated it.
+        await setEnabled(true);
+        await reloadVisible(p3);
+        const chipsBack = await waitFor(async () => {
+            const n = await chipTexts(p3.page);
+            return n.length === 1 ? n : null;
+        }, 60000, 1000);
+        check(
+            'module re-enabled restores the chip (ON→OFF→ON)',
+            !!chipsBack,
+            JSON.stringify(chipsBack)
+        );
+    }
+
+    // 5. `abc350_a` real result: wait for the CLI run to finish
+    //    (real running→result transition), merge the submit fixture,
+    //    then start a SECOND real `atc test abc350_a` so a live job
+    //    coexists with the recorded result.
+    // `atc test` exits nonzero when any case fails, so completion is
+    // judged by the real result file it wrote, not the exit code.
+    const testA1Code = await Promise.race([
+        testA1Exit,
+        sleep(240000).then(() => 'timeout'),
+    ]);
+    const resultA = path.join(projA, '.atc', 'results', 'abc350', 'abc350_a.json');
+    check(
+        'first atc test wrote real abc350_a result',
+        existsSync(resultA),
+        `exit=${testA1Code}`
+    );
+    if (existsSync(resultA)) {
+        mergeSubmitFixture(projA, 'abc350', 'abc350_a',
+            submitFixture('424242', 'AC', NOW() - 3600_000));
+    }
+    const test2 = runCliTest(path.join(projA, 'abc350'), 'abc350_a', [
+        '--timeout',
+        '60',
+    ]);
+
+    // 6. Resolve ambiguity AND prove popup live refresh: kill projB's
+    //    TUI → bridge dies → the still-open popup (projB selected)
+    //    must flip to 最終既知 on its own interval AND lose
+    //    `.prob.live`/`.jobs`.
     killTui(tuis[1], 'SIGTERM');
     if (popup) {
+        await activate(popup.target.id); // popup interval needs visibility
         await sleep(7000); // popup 4s interval + SW unreachable mark
         const connAfter = await popup.page.eval(
             `document.getElementById('runstate-conn')?.textContent || ''`
@@ -609,26 +688,39 @@ async function main() {
             typeof connAfter === 'string' && connAfter.includes('最終既知'),
             connAfter
         );
+        const deadDom = await popup.page.eval(`(() => ({
+            probLive: document.querySelectorAll('#runstate-body .prob.live').length,
+            jobs: document.querySelectorAll('#runstate-body .jobs').length,
+        }))()`);
+        check(
+            'popup live job rows vanish after bridge loss',
+            deadDom.probLive === 0 && deadDom.jobs === 0,
+            JSON.stringify(deadDom)
+        );
     }
-    // Now give p1 visibility back and let its poll render the chip.
-    await fetch(`http://127.0.0.1:${CDP}/json/activate/${p1.target.id}`).catch(() => {});
+    // Now give p1 visibility back and let its poll render the chip —
+    // projA's second real test is live AND its first result recorded.
+    await activate(p1.target.id);
     await sleep(10000); // visibilitychange poll + SW cache settle
-    const chipsLive = await chipTexts(p1.page);
+    const chipsLive = await waitFor(async () => {
+        const n = await chipTexts(p1.page);
+        return n.length === 1 ? n : null;
+    }, 75000, 2000);
     console.log('  live chips:', chipsLive);
     check(
         'chip appears once ambiguity resolves',
-        chipsLive.length === 1 && chipsLive[0].includes('実行中'),
+        !!chipsLive && chipsLive[0].includes('実行中'),
         JSON.stringify(chipsLive)
     );
     check(
-        'chip separates live job, samples, and official verdict',
-        chipsLive[0] &&
+        'chip shows live job + real samples + fixture verdict together',
+        !!chipsLive &&
             chipsLive[0].includes('サンプル') &&
             chipsLive[0].includes('最終判定'),
-        chipsLive[0]
+        chipsLive && chipsLive[0]
     );
 
-    // 5. Detail expansion: live jobs vs recorded verdicts are
+    // 7. Detail expansion: live jobs vs recorded verdicts are
     //    separate sections; submission id is never the verdict.
     await p1.page.eval(
         `document.querySelector('.atc-rs')?.setAttribute('open','')`
@@ -648,63 +740,32 @@ async function main() {
         !detail.includes('判定 424242') && detail.includes('AC'),
         ''
     );
+    check(
+        'account attribution label present in detail',
+        detail.includes('account fixture_user_a') &&
+            detail.includes('atc 記録'),
+        detail.slice(0, 140)
+    );
 
-    // 6. Popup live refresh: with the popup still open, projB's
-    //    death must update the body without reopening (4s interval).
-    if (popup) {
-        await sleep(5000); // let the interval tick after the kill
-        const after = await popup.page.eval(
-            `document.getElementById('runstate-body')?.textContent || ''`
-        );
-        check(
-            'popup refreshes live while open (bridge loss visible)',
-            typeof after === 'string' && after.length > 0,
-            after.slice(0, 80)
-        );
-    }
+    // 8. Finished-record negative on p3: projA's abc350_b `atc test`
+    //    already completed → real `live:false` activity + real WA
+    //    result → chip shows the verdict and NEVER 実行中. The chip
+    //    node persists in the (hidden) DOM from the ON-restore
+    //    render, so no re-activation is needed for the read.
+    const chipsB = await chipTexts(p3.page);
+    check(
+        'finished real test never renders as a live job',
+        chipsB.length === 1 &&
+            !chipsB[0].includes('実行中') &&
+            chipsB[0].includes('サンプル'),
+        JSON.stringify(chipsB)
+    );
 
-    // 7. Non-live activity negative: projA's abc350_b record is
-    //    finished (`live:false`) → it must never render as 実行中.
-    //    The page is paired to projA so scoped entries include it.
-    await cdpJson(
-        `http://127.0.0.1:${CDP}/json/new?${encodeURIComponent(
-            `https://atcoder.jp/contests/abc350/tasks/abc350_b#${fragA}`
-        )}`,
-        { method: 'PUT' }
-    ).then(async (t) => {
-        const pg = new Page(t.webSocketDebuggerUrl);
-        await pg.open();
-        await pg.send('Runtime.enable');
-        pages.push({ target: t, page: pg });
-        await pg.send('Page.reload');
-        await fetch(`http://127.0.0.1:${CDP}/json/activate/${t.id}`).catch(() => {});
-        await sleep(14000);
-        const chipsB = await chipTexts(pg);
-        check(
-            'non-live activity never renders as a live job',
-            chipsB.length === 1 &&
-                !chipsB[0].includes('実行中') &&
-                chipsB[0].includes('最終判定'),
-            JSON.stringify(chipsB)
-        );
-        await cdpJson(`http://127.0.0.1:${CDP}/json/close/${t.id}`).catch(() => {});
-    });
-    // The stale-check page stole visibility; p1 must be visible
-    // again for its 30s run-status poll to observe the disconnect.
-    await fetch(`http://127.0.0.1:${CDP}/json/activate/${p1.target.id}`).catch(() => {});
-    await sleep(2000);
-
-    // 8. Disconnect: kill projA's TUI → bridge gone → chip must
-    //    disappear on the next run-status poll (≤30s while visible,
-    //    plus SW unreachable marking). Poll the DOM instead of a
-    //    single fixed sleep — a discarded/frozen tab or a busy SW
-    //    can stretch the wall-clock bound without violating the
-    //    contract.
+    // 9. Disconnect: kill projA's TUI while test2's real job is
+    //    still live → unreachable must suppress even a live job.
     killTui(tuis[0], 'SIGTERM');
     const cleared = await waitFor(async () => {
-        await fetch(
-            `http://127.0.0.1:${CDP}/json/activate/${p1.target.id}`
-        ).catch(() => {});
+        await activate(p1.target.id);
         const n = await p1.page.eval(
             `document.querySelectorAll('.atc-rs').length`
         );
@@ -716,16 +777,59 @@ async function main() {
         `document.querySelectorAll('.atc-rs').length`
     );
     check(
-        'disconnect removes the chip',
+        'disconnect removes the chip (live job + dead bridge)',
         cleared === true && remaining === 0,
         `${remaining} node(s)`
     );
 
+    // Let the second real test finish cleanly before teardown so its
+    // result record is complete (bounded — it may already be done).
+    if (test2.exitCode === null && !test2.killed) {
+        await Promise.race([
+            new Promise((res) => test2.on('exit', res)),
+            sleep(120000),
+        ]);
+    }
+
     return finish(0);
 }
 
+// Several extensions ship a background.js SW — identify ours by
+// evaluating the manifest inside each SW target. MV3 workers go
+// idle, so poll until ours is awake.
+async function discoverExtensionId() {
+    for (let attempt = 0; attempt < 20; attempt++) {
+        const list = await cdpJson(`http://127.0.0.1:${CDP}/json/list`);
+        const sws = list.filter(
+            (t) =>
+                t.type === 'service_worker' &&
+                /chrome-extension:\/\/[^/]+\/background\.js/.test(t.url)
+        );
+        for (const sw of sws) {
+            try {
+                const pg = new Page(sw.webSocketDebuggerUrl);
+                await pg.open();
+                await pg.send('Runtime.enable');
+                const name = await pg.eval(
+                    'chrome.runtime.getManifest().name'
+                );
+                pg.close();
+                if (name === 'atc') {
+                    return /chrome-extension:\/\/([^/]+)\//.exec(sw.url)[1];
+                }
+            } catch {}
+        }
+        await sleep(1500);
+    }
+    return null;
+}
+
 function finish(code) {
-    for (const k of keepers) k();
+    for (const k of cliTests) {
+        try {
+            k.kill('SIGKILL');
+        } catch {}
+    }
     for (const t of tuis) {
         try {
             killTui(t, 'SIGKILL');
