@@ -106,13 +106,13 @@ help を表示する。
 | `atc join <target>` | 問題準備 | target はコンテスト ID(`abc350`)・問題参照(`abc350_a`)・task URL・問題 URL。collection cwd で実行し `<root>/<contest>/` の独立パッケージを生成/更新(§5)。コンテスト指定で配下全問題を一括準備。終了済みコンテストは `/register` POST を投げず practice として扱う(§5)。次は `atc test` と案内 |
 | `atc get [problem]` | 再取得 | `cases/` サンプルと `problem.json` 制約の更新。`src/<label>.rs`・ユーザーケースは保持。差分があれば変更ファイル一覧 |
 | `atc test [problem] [--case N] [--timeout SEC] [--verbose\|--list]` | ローカルテスト | ファイル名つきの判定一覧と全失敗の入力・期待出力・stdout・stderr・再実行コマンド。単独ケースまたは `--verbose` は成功分も表示し、`--list` は実行・結果更新なしで入出力を表示。contest project 内で `cargo build --bin <label>`。既定 timeout 30 秒 |
-| `atc submit [problem] [--language PATTERN]` | 提出と結果確認 | `src/<label>.rs` を提出 → Turnstile 必要時は拡張 bridge 経由で token 取得 → 判定結果(AC/WA/…と実行時間)と結果ページ URL を表示。`--language` 省略時は `.atc/config.json` の `language`、既定 `rust` |
+| `atc submit [problem] [--language PATTERN]` | 提出と結果確認 | `src/<label>.rs` を提出 → Turnstile が必要なら未送信で停止し公式フォームを案内 → 判定結果(AC/WA/…と実行時間)と結果ページ URL を表示。`--language` 省略時は `.atc/config.json` の `language`、既定 `rust` |
 
 - `atc submit` の提出 ID 特定契約(#768): baseline 取得 → POST →
   新規行の特定を `(contest, task)` 単位の OS advisory lock
   (`.atc/submit/<contest>-<task>.lock`)で直列化し、CLI/TUI の
   同時実行でも baseline→POST→ID 確定が交錯しないようにする
-  (Turnstile 待機と判定ポーリングは lock 区間外)。baseline は
+  (判定ポーリングは lock 区間外)。baseline は
   POST 直前に取り、`submissions/me` の表欠落・行破損・未認証は
   「0 件」と区別して POST 前に fail closed する。ID は
   「baseline に無い ID かつ task リンク一致」の行のみを候補とし、
@@ -436,12 +436,6 @@ manifest の `[[bin]]` `path` を `src/<label>.rs` に更新する。
 
 - UDS・名前付きパイプ・バックグラウンド常駐プロセスを一切使わない。
   すべてのコマンドは起動 → 処理 → 終了の stateless 実行。
-- `atc submit` が Turnstile token を必要とする間だけ、プロセス内に
-  `127.0.0.1` の HTTP bridge を立てる(寿命 = コマンド寿命)。
-  TUI が起動する submit ジョブも同じコマンドコアを worker thread で
-  走らせるため、bridge の寿命はそのジョブに限定される。
-  daemon の再起動耐性・port 永続化問題はこの設計では発生しない。
-
 ### ログイン / Turnstile の最小境界
 
 配送契約は ADR-0016/0018/0020 を継承し、配送経路は first-party
@@ -458,13 +452,11 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
   の pairing で `REVEL_SESSION` を bridge(`/auth/import`)へ POST し、
   atc はそれを HTTP クライアントへ取り込んで AtCoder `/settings` で
   verify してから `.atc/credentials/` に保存する。
-- `atc submit`: `.atc/bridge.json` の service pairing
-  (`atc-service=<port>.<token>`)を拡張が `chrome.storage.local` に
-  保持している前提で、Turnstile が必要なときだけ token を要求する。
-  port が前回と同じなら再 pairing 不要。bind 失敗で port が変わった
-  場合は service token も再生成し、`atc login` の再実行で再連携する。
-- 拡張が未接続・browser が閉じている場合、submit は推測で進めず
-  「拡張機能の接続が必要」という明確なエラーと次の一手を返す。
+- `atc submit`: 公式フォームが Turnstile を要求する場合は POST 前に
+  未送信として停止する。対象問題の公式ページで利用者が認証し、タスク、
+  Rust の選択、ローカルソースとの一致を確認して明示提出する。
+  復旧案内は秘密を含まない。POST 後に受付結果が判明しない場合は、
+  公式の自分の提出一覧を案内し、再送しない。
 - **表示してよい秘密と表示してはいけない秘密の境界**: 表示を許すのは
   loopback 限定・期限付きの pairing URL(fragment)だけである。
   一方、`REVEL_SESSION` 等の永続 credential、cookie 値、
@@ -473,9 +465,9 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
   bridge は loopback bind・body size 上限・Host 検査・CORS origin
   制限を行う。
 - **拡張機能側の視覚的ステータス**: 常時の状態面は toolbar
-  badge と action popup(セッション連携・submit pairing・
+  badge と action popup(セッション連携・実行状態連携・
   module 有効数・設定への導線)に置く。bridge の認証操作
-  (Turnstile mint・session import)の進行は操作を始めた
+  (session import)の進行は操作を始めた
   counterpart タブの toolbar badge で示し、ページへ常設の
   待機表示は置かない。AtCoder ページ上の atc 実行状態は
   `run-status` module のコンパクト chip(タスクページは題名
@@ -489,11 +481,8 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
   `fetch` は CORS / Mixed Content / Private Network Access 制約で
   ブロックされるため使わない)。スリープ中の Service Worker を
   即時起床させるため、`atcoder.jp` 上の content script が URL
-  フラグメント(`#atc-turnstile=<port>.<token>`)またはページイベントを
-  受け取った瞬間に `chrome.runtime.sendMessage` を送る。
-  `atc submit` は Turnstile 要求時にまず数秒だけ拡張からの応答を
-  待ち、応答がなければ `#atc-turnstile=` 付き URL を端末に表示して
-  待機する。一定時間応答がない場合はハングせず明確なエラーを返す。
+  フラグメントまたはページイベントを受け取った瞬間に
+  `chrome.runtime.sendMessage` を送る。
 
 ### ブラウザ向け状態 projection(#860)
 
@@ -523,12 +512,9 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
   プロセス終了まで serve する。`test`/`get`/`join`/`submit`/
   TUI worker のコマンドコアは `ensure_state` を best-effort で
   呼び、bridge 起動失敗でコマンド自体を失敗させない。
-  `submit`/`login` は `ensure` の slot を使い、`Owned` なら
-  従来の in-process job map、`Remote` なら認証付き HTTP relay
-  (`POST /auth/turnstile/request`・`GET /auth/turnstile/await`・
-  `GET /auth/session`)で Turnstile/session をやり取りする。
-  これにより TUI 常駐中の CLI submit/login や CLI↔CLI 並行でも
-  `bridge.json`・Turnstile job・auth 経路を奪い合わない。
+  `login` は `ensure` の slot を使い、`Owned` ならプロセス内の
+  セッショントライアル、`Remote` なら認証付き HTTP relay
+  (`/auth/session`)でセッションを受け取る。
 - **鮮度と帰属**: `live` は `activity_live`(active かつ heartbeat
   10s 以内)で計算する。bridge が落ちた後は拡張は最後に取得した
   projection を `generated_at_ms` 付きの最終既知として扱い、live
