@@ -13,8 +13,8 @@ use crate::parse::problem::{
 };
 use crate::parse::site::{account_from_settings, extract_csrf_token, registerable};
 use crate::parse::submit::{
-    LanguageOption, PostOutcome, StatusClass, SubmissionRow, SubmitForm, classify_post_response,
-    classify_status_html, parse_my_submissions, parse_submit_form,
+    LanguageOption, StatusClass, SubmissionRow, SubmitForm, classify_status_html,
+    parse_my_submissions, parse_submit_form,
 };
 use serde_json::Value;
 
@@ -323,22 +323,6 @@ fn canonical(base: &str) -> &str {
         "common-lisp" | "commonlisp" => "common lisp",
         other => other,
     }
-}
-
-/// POSTs the submission form. `turnstile_token` is included when the
-/// form was challenged.
-///
-/// # Errors
-///
-/// Transport failures before the request could be sent.
-pub fn post_submission(
-    client: &Client,
-    contest: &str,
-    fields: &[(String, String)],
-) -> Result<PostOutcome> {
-    let url = format!("{ATCODER_BASE}/contests/{contest}/submit");
-    let response = client.post_form(&url, fields)?;
-    Ok(classify_post_response(&response))
 }
 
 /// `GET /contests/{contest}/submissions/me` → newest-first rows.

@@ -8,11 +8,10 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 
 use crate::atcoder;
-use crate::bridge::Bridge;
 use crate::commands::emit;
 use crate::error::{AppError, Result, io};
 use crate::http::Client;
-use crate::parse::submit::PostOutcome;
+use crate::parse::submit::{PostOutcome, SubmitForm, classify_post_response};
 use crate::state::WorkspaceRoot;
 use crate::ui::{Ui, fmt_elapsed};
 use crate::workspace::ProblemRef;
@@ -20,12 +19,6 @@ use crate::workspace::scope::{require_root, scope_here, select_problem};
 
 /// Judge polling cap.
 const POLL_TIMEOUT: Duration = Duration::from_secs(600);
-/// Turnstile mint wait.
-const TURNSTILE_TIMEOUT: Duration = Duration::from_secs(90);
-/// Grace period for an already-open atcoder.jp tab before the
-/// `#atc-turnstile=` wake URL is opened.
-const WAKE_GRACE: Duration = Duration::from_secs(3);
-
 /// Final outcome of [`submit_solution`].
 #[derive(Debug)]
 pub(crate) struct SubmitReport {
@@ -105,11 +98,7 @@ pub fn run(problem: Option<&str>, language: Option<&str>, json: bool) -> Result<
 
 /// Core submit logic shared by the CLI and the TUI worker.
 ///
-/// `phase` receives progress text (`waiting for Turnstile token`),
-/// `note` human-readable notices (route explanation, the
-/// `#atc-turnstile=` wake URL). Both may run on the calling thread;
-/// `phase` may also be invoked from scoped worker threads inside the
-/// parallel fetch paths, so it must be `Sync`.
+/// `phase` receives progress updates; `note` receives human-readable notices.
 ///
 /// # Errors
 ///
@@ -168,20 +157,20 @@ fn submit_solution_inner(
     note: &(dyn Fn(&str) + Sync),
 ) -> Result<SubmitReport> {
     let started = Instant::now();
-    let problem = select_problem(scope, problem)?;
+    let problem = select_problem(scope, problem).map_err(not_sent)?;
     // Boundary check before anything leaves the package: no linked
     // package/metadata/source/case entry may feed the POST body —
     // and the check runs before `Client` exists, so a violation can
     // never reach the network (design doc §5.6).
-    problem.verify_files()?;
+    problem.verify_files().map_err(not_sent)?;
     let source_path = problem.source_path();
     if !source_path.is_file() {
         return Err(AppError::usage(format!(
-            "no solution file {}",
+            "not sent: no solution file {}",
             source_path.display()
         )));
     }
-    let source = fs::read_to_string(&source_path).map_err(|e| io(&source_path, e))?;
+    let source = fs::read_to_string(&source_path).map_err(|e| not_sent(io(&source_path, e)))?;
     let source_len = source.len();
     let config = crate::config::load_config(root);
     let language = language.unwrap_or(&config.language);
@@ -197,66 +186,46 @@ fn submit_solution_inner(
         }
     }
     let client = Client::new(root.clone());
-    client.ensure_authenticated()?;
+    client
+        .ensure_authenticated()
+        .map_err(|err| manual_recovery(&problem, err))?;
 
     phase("fetching submit form");
-    let form = atcoder::submit_form(&client, problem.contest(), problem.task())?;
-    let lang = atcoder::resolve_language(&form, language)?;
+    let form = atcoder::submit_form(&client, problem.contest(), problem.task())
+        .map_err(|err| manual_recovery(&problem, err))?;
+    let lang = atcoder::resolve_language(&form, language).map_err(not_sent)?;
+    require_direct_form(&problem, &form)?;
 
-    let mut fields = vec![
+    let fields = vec![
         ("csrf_token".to_owned(), form.csrf_token.clone()),
         ("data.TaskScreenName".to_owned(), problem.task().to_owned()),
         ("data.LanguageId".to_owned(), lang.id.clone()),
         ("sourceCode".to_owned(), source),
     ];
 
-    let route = if form.turnstile_sitekey.is_some() {
-        "Chrome extension (Turnstile) → atc CLI direct POST"
-    } else {
-        "atc CLI direct POST"
-    }
-    .to_owned();
+    let route = "atc CLI direct POST".to_owned();
     crate::activity::publish_route(&route);
-    if let Some(sitekey) = form.turnstile_sitekey.clone() {
-        note(
-            "submit route: Chrome extension mints the Turnstile token; atc posts the submission directly",
-        );
-        let token = acquire_turnstile(root, &problem, &sitekey, phase, note)?;
-        fields.push(("cf-turnstile-response".to_owned(), token));
-    }
 
     // Serialize baseline → POST → id discovery per (contest, task)
     // so a concurrent CLI/TUI submit for the same task cannot
     // interleave and make either submission unprovable (#768). The
     // baseline is taken inside the lock, immediately before the
-    // POST; the Turnstile wait above deliberately stays outside it.
-    let submit_lock = crate::state::lock_submit(root, problem.contest(), problem.task())?;
+    // POST.
+    let submit_lock =
+        crate::state::lock_submit(root, problem.contest(), problem.task()).map_err(not_sent)?;
     phase("fetching submissions baseline");
     // The baseline is required: without it `discover_submission`
     // cannot prove which row is ours, so abort *before* the POST
     // rather than create an untracked submission.
-    let before = judge::snapshot_submissions(&client, problem.contest())?;
+    let before = judge::snapshot_submissions(&client, problem.contest()).map_err(not_sent)?;
 
     phase("posting submission");
-    let outcome = atcoder::post_submission(&client, problem.contest(), &fields)?;
-    match outcome {
-        PostOutcome::Rejected { reason } => {
-            return Err(AppError::usage(format!(
-                "AtCoder rejected the submission for {}: {reason}",
-                problem.task()
-            )));
-        }
-        PostOutcome::Unknown { reason } => {
-            return Err(AppError::env(format!(
-                "submit outcome unknown ({reason}); check {}",
-                judge::submissions_url(problem.contest())
-            )));
-        }
-        PostOutcome::Accepted { .. } => {}
-    }
+    let endpoint = format!("https://atcoder.jp/contests/{}/submit", problem.contest());
+    post_once(&client, &endpoint, &problem, &fields)?;
     phase("locating submission");
     let submission_id =
-        judge::discover_submission(&client, &problem, &before, &lang.name, source_len)?;
+        judge::discover_submission(&client, &problem, &before, &lang.name, source_len)
+            .map_err(|err| outcome_unknown(&problem, &err.to_string()))?;
     // The id is proven; publish it so the activity record (and the
     // `/state` projection) can bind the official verdict exactly.
     crate::activity::publish_submission_id(&submission_id);
@@ -264,7 +233,10 @@ fn submit_solution_inner(
     // minutes, so the per-task lock is released first.
     drop(submit_lock);
     let (verdict, exec_ms) =
-        judge::poll_verdict(&client, problem.contest(), &submission_id, phase)?;
+        judge::poll_verdict(&client, problem.contest(), &submission_id, phase).map_err(|err| {
+            AppError::env(format!("submission {submission_id} sent; verdict unavailable ({err}); check your submissions"))
+                .with_browser_url(judge::submissions_url(problem.contest()))
+        })?;
     let url = format!(
         "https://atcoder.jp/contests/{}/submissions/{}",
         problem.contest(),
@@ -283,130 +255,52 @@ fn submit_solution_inner(
     })
 }
 
-/// Runs the bridge + extension Turnstile exchange for `sitekey`.
-///
-/// The bridge slot comes from [`crate::bridge::ensure`]: an
-/// in-process bridge uses the shared-memory job maps; a bridge owned
-/// by another `atc` process (e.g. a resident TUI) is driven through
-/// the authenticated `/auth/turnstile/*` relay endpoints, so neither
-/// process steals `bridge.json` or the other's auth path.
-fn acquire_turnstile(
-    root: &WorkspaceRoot,
+fn not_sent(err: AppError) -> AppError {
+    err.context("not sent")
+}
+
+fn manual_recovery(problem: &ProblemRef, reason: AppError) -> AppError {
+    AppError::usage(format!(
+        "not sent: {reason}\nOpen the official problem form. Complete its authentication, confirm task {}, select Rust (browser selection unverified), and compare the source with {} before submitting yourself.",
+        problem.task(),
+        problem.source_path().display(),
+    ))
+    .with_browser_url(problem.url().to_owned())
+}
+
+fn require_direct_form(problem: &ProblemRef, form: &SubmitForm) -> Result<()> {
+    if form.requires_browser {
+        return Err(manual_recovery(
+            problem,
+            AppError::usage("the official form requires browser authentication (Turnstile)"),
+        ));
+    }
+    Ok(())
+}
+
+fn outcome_unknown(problem: &ProblemRef, reason: &str) -> AppError {
+    AppError::env(format!(
+        "submit outcome unknown ({reason}); check your submissions before retrying"
+    ))
+    .with_browser_url(judge::submissions_url(problem.contest()))
+}
+
+fn post_once(
+    client: &Client,
+    endpoint: &str,
     problem: &ProblemRef,
-    sitekey: &str,
-    phase: &(dyn Fn(&str) + Sync),
-    note: &(dyn Fn(&str) + Sync),
-) -> Result<String> {
-    let slot = crate::bridge::ensure(root)?;
-    let problem_url = problem.url().to_owned();
-    let extension_dir = root.atc_dir().join("browser-extension");
-    if let Some(bridge) = slot.owned() {
-        let request_id = bridge.request_turnstile(sitekey)?;
-        let wake_url = format!(
-            "{problem_url}#{}",
-            crate::browser::turnstile_fragment(
-                bridge.info().port,
-                &bridge.info().service_token,
-                &bridge.info().state_token,
-            )
-        );
-        phase("waiting for Turnstile token (browser)");
-        await_turnstile(bridge, &request_id, &wake_url, &extension_dir, note)
-    } else {
-        let info = slot.info().clone();
-        let request_id = info.turnstile_request_remote(sitekey)?;
-        let wake_url = format!(
-            "{problem_url}#{}",
-            crate::browser::turnstile_fragment(info.port, &info.service_token, &info.state_token,)
-        );
-        phase("waiting for Turnstile token (browser)");
-        await_turnstile_remote(&info, &request_id, &wake_url, &extension_dir, note)
-    }
-}
-
-/// Waits for the extension's Turnstile answer. Gives an already-open
-/// atcoder.jp tab [`WAKE_GRACE`] to respond on its own, then wakes the
-/// extension by opening (and reporting) the `#atc-turnstile=` URL. A
-/// failed `open_url` is not fatal — the URL stays visible for a manual
-/// click while the bridge keeps waiting.
-fn await_turnstile(
-    bridge: &Bridge,
-    request_id: &str,
-    wake_url: &str,
-    extension_dir: &std::path::Path,
-    note: &(dyn Fn(&str) + Sync),
-) -> Result<String> {
-    let started = Instant::now();
-    let deadline = started + TURNSTILE_TIMEOUT;
-    let mut woken = false;
-    loop {
-        if let Some(result) = bridge.take_turnstile(request_id) {
-            return result.map_err(AppError::env);
-        }
-        if !woken && started.elapsed() >= WAKE_GRACE {
-            woken = true;
-            note(&format!(
-                "opening the problem page to wake the MV3 extension for Turnstile — the submission itself is posted directly by atc; you can close that tab once authentication completes\n{wake_url}"
-            ));
-            if let Err(err) = crate::browser::open_url(wake_url) {
-                note(&format!(
-                    "could not open a browser automatically ({err}); open the URL above manually"
-                ));
-            }
-        }
-        if Instant::now() >= deadline {
-            // Do not leave a mint request for a dead waiter: the
-            // extension would otherwise service it and open an
-            // AtCoder tab nobody consumes.
-            bridge.cancel_turnstile(request_id);
-            return Err(AppError::env(format!(
-                "timed out waiting for the browser Turnstile token; the atc extension must be loaded (chrome://extensions → Load unpacked → {}) and an atcoder.jp tab open\nif the extension is installed, open this URL in that browser and retry:\n{wake_url}",
-                extension_dir.display()
-            )));
-        }
-        std::thread::sleep(Duration::from_millis(250));
-    }
-}
-
-/// Remote variant of [`await_turnstile`]: identical wake/timeout
-/// semantics, but polls the owning process's bridge over the
-/// authenticated `/auth/turnstile/await` long-poll instead of the
-/// in-process job map.
-fn await_turnstile_remote(
-    info: &crate::state::BridgeInfo,
-    request_id: &str,
-    wake_url: &str,
-    extension_dir: &std::path::Path,
-    note: &(dyn Fn(&str) + Sync),
-) -> Result<String> {
-    let started = Instant::now();
-    let deadline = started + TURNSTILE_TIMEOUT;
-    let mut woken = false;
-    loop {
-        match info.turnstile_await_remote(request_id, Duration::from_secs(2))? {
-            Some(Ok(token)) => return Ok(token),
-            Some(Err(error)) => return Err(AppError::env(error)),
-            None => {}
-        }
-        if !woken && started.elapsed() >= WAKE_GRACE {
-            woken = true;
-            note(&format!(
-                "opening the problem page to wake the MV3 extension for Turnstile — the submission itself is posted directly by atc; you can close that tab once authentication completes\n{wake_url}"
-            ));
-            if let Err(err) = crate::browser::open_url(wake_url) {
-                note(&format!(
-                    "could not open a browser automatically ({err}); open the URL above manually"
-                ));
-            }
-        }
-        if Instant::now() >= deadline {
-            info.turnstile_cancel_remote(request_id);
-            return Err(AppError::env(format!(
-                "timed out waiting for the browser Turnstile token; the atc extension must be loaded (chrome://extensions → Load unpacked → {}) and an atcoder.jp tab open\nif the extension is installed, open this URL in that browser and retry:\n{wake_url}",
-                extension_dir.display()
-            )));
-        }
-        std::thread::sleep(Duration::from_millis(250));
+    fields: &[(String, String)],
+) -> Result<()> {
+    let response = client
+        .post_form(endpoint, fields)
+        .map_err(|_| outcome_unknown(problem, "no classifiable POST response"))?;
+    match classify_post_response(&response, problem.contest()) {
+        PostOutcome::Accepted { .. } => Ok(()),
+        PostOutcome::Rejected { reason } => Err(AppError::usage(format!(
+            "AtCoder rejected the submission for {}: {reason}",
+            problem.task()
+        ))),
+        PostOutcome::Unknown { reason } => Err(outcome_unknown(problem, &reason)),
     }
 }
 

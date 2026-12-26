@@ -14,7 +14,7 @@ fn lang_form(names: &[&str]) -> SubmitForm {
             })
             .collect(),
         tasks: Vec::new(),
-        turnstile_sitekey: None,
+        requires_browser: false,
     }
 }
 

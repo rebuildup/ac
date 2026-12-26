@@ -18,6 +18,19 @@ const SRC = readFileSync(
     'utf8'
 );
 
+test('retired submit pairing cannot start a challenge in either tab', async () => {
+    const { calls, send } = makeHarness(async () => {
+        assert.fail('retired submit pairing must not fetch');
+    });
+    for (const [id, task] of [[1, 'abc350_a'], [2, 'abc350_b']]) {
+        await send(
+            { type: 'atc-service-pairing', port: 41000, token: 'aabb' },
+            { tab: { id }, url: `https://atcoder.jp/contests/abc350/tasks/${task}` }
+        );
+    }
+    assert.deepEqual(calls, { executeScript: [], fetch: [], tabsCreate: [] });
+});
+
 function makeHarness(fetchImpl, opts = {}) {
     const calls = { executeScript: [], fetch: [], tabsCreate: [] };
     const sessionData = opts.sessionData || {};

@@ -110,6 +110,7 @@ atc test abc350_a --list
 ```text
 atcoder/
 ├── .atc/                  設定、セッション、実行結果
+│   └── template.rs        新しい解答の雛形
 ├── abc350/
 │   ├── Cargo.toml
 │   ├── src/
@@ -126,6 +127,18 @@ atcoder/
 ```
 
 `abc350/cases/a/` に移動すると、引数なしの `atc test` でその問題を実行できます。作業ディレクトリに複数の A 問題がある場合は、`abc350_a` のように問題を指定してください。
+
+### 解答の雛形を編集する
+
+既存のワークスペースでは、ルートで `atc init` を再実行すると、雛形ファイルがない場合だけ既定の内容が配置されます。雛形は Git で共有できます。
+
+```sh
+nvim .atc/template.rs
+atc join abc350
+nvim abc350/src/a.rs
+```
+
+CLI と TUI のコンテスト全体・単問 join、Watch-Join は同じ雛形を使います。編集内容は新しく作る解答に適用されます。既存解答は空ファイルでも保全されます。
 
 ### Cargo だけで実行する
 

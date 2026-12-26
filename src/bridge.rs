@@ -3,17 +3,9 @@
 //! Endpoints (all require the service token from `bridge.json`):
 //!
 //! - `POST /auth/import` — extension delivers `REVEL_SESSION`.
-//! - `GET  /auth/turnstile/poll` — extension picks up a pending
-//!   Turnstile mint request with its sitekey (`204` when none;
-//!   `?wait_ms=` long-polls).
-//! - `POST /auth/turnstile/result` — extension delivers the minted
-//!   token.
 //! - `GET  /health` — liveness probe for `atc doctor`.
 //! - `GET  /state` — read-only projection of `.atc/activities/` +
 //!   `.atc/results/` for the paired extension (design doc §state-sync).
-//! - `POST /auth/turnstile/request` + `GET /auth/turnstile/await` —
-//!   token-authenticated Turnstile job relay so a *second* `atc`
-//!   process can drive the extension through a bridge it does not own.
 //! - `POST /auth/session/begin` + `GET /auth/session?trial=` +
 //!   `POST /auth/session/ack` — trial-scoped session handoff so
 //!   `atc login` works through a bridge owned by another process.
@@ -29,7 +21,7 @@
 //! process. An in-process bridge is kept alive for the process
 //! lifetime; a foreign live bridge is used read-only-ish through the
 //! authenticated HTTP endpoints above, so CLI↔TUI and CLI↔CLI
-//! parallelism never fights over `bridge.json` or Turnstile jobs.
+//! parallelism never fights over `bridge.json`.
 
 mod ensure;
 mod guard;
@@ -75,24 +67,6 @@ pub struct Bridge {
     shutdown: Arc<AtomicBool>,
 }
 
-/// The extension's answer to a Turnstile mint request: the token,
-/// or the reason the mint failed.
-pub type MintAnswer = std::result::Result<String, String>;
-
-/// One Turnstile mint job registered through `request_turnstile` or
-/// the `/auth/turnstile/request` relay. `answer` stays readable after
-/// delivery until the job TTL sweeps it, so a relay client whose
-/// response was lost can re-fetch the same answer instead of seeing
-/// a spurious 404.
-pub struct TurnstileJob {
-    /// Sitekey the extension must mint against.
-    pub sitekey: String,
-    /// Delivered answer, once the extension responds.
-    pub answer: Option<MintAnswer>,
-    /// Registration time, unix ms — drives the job TTL sweep.
-    pub created_at_ms: u64,
-}
-
 /// A session delivered for one login trial: `(epoch, session)` plus
 /// the ack flag. The session stays re-readable until the client
 /// acks (or the trial TTL sweeps it), so a lost HTTP response can be
@@ -135,11 +109,6 @@ pub struct ImportSlot {
 pub struct Shared {
     /// Workspace this bridge serves; `/state` projects its `.atc/`.
     pub project: WorkspaceRoot,
-    /// Turnstile mint jobs keyed by request id. One map under one
-    /// lock so answer registration and pending checks are a single
-    /// synchronous boundary — no await/poll race can observe a job
-    /// that is neither pending nor answered.
-    pub turnstile_jobs: Mutex<HashMap<String, TurnstileJob>>,
     /// Session imported by the extension, epoch-scoped per attempt.
     pub imported: Mutex<ImportSlot>,
     /// Random per-`Bridge::start` instance id, surfaced on `/health`
@@ -219,7 +188,6 @@ impl Bridge {
         save_bridge(project, &info)?;
         let state = Arc::new(Shared {
             project: project.clone(),
-            turnstile_jobs: Mutex::new(HashMap::new()),
             imported: Mutex::new(ImportSlot::default()),
             instance: random_token()?,
         });
@@ -304,28 +272,6 @@ impl Bridge {
     /// re-read, after ack it is gone for good.
     pub fn ack_login(&self, trial: &str) {
         ack_login_state(&self.state, trial);
-    }
-
-    /// Registers a Turnstile mint request for `sitekey`; returns its id.
-    ///
-    /// # Errors
-    ///
-    /// Token generation failure or the job map being full.
-    pub fn request_turnstile(&self, sitekey: &str) -> Result<String> {
-        http::register_turnstile(&self.state, sitekey)
-    }
-
-    /// Reads the extension's answer for `id`, if any. Peek semantics:
-    /// the answer stays until the job TTL sweeps it, so a caller that
-    /// loses the result can re-read it; non-blocking.
-    pub fn take_turnstile(&self, id: &str) -> Option<MintAnswer> {
-        http::turnstile_answer(&self.state, id)
-    }
-
-    /// Cancels an unanswered job — call when the waiter gives up so
-    /// the extension never mints a token nobody will consume.
-    pub fn cancel_turnstile(&self, id: &str) {
-        http::cancel_turnstile(&self.state, id);
     }
 }
 

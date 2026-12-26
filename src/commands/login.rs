@@ -34,7 +34,10 @@ pub fn run(json: bool) -> Result<()> {
         &|url, port, extension_dir| {
             if !json {
                 println!("bridge: 127.0.0.1:{port}");
-                println!("pairing URL (open in your browser):\n{}", ui.link(url, url));
+                println!(
+                    "private pairing URL (open in your browser only; do not share):\n{}",
+                    ui.link(url, url)
+                );
                 println!("extension files: {}", extension_dir.display());
                 println!(
                     "if the atc extension is not loaded yet: chrome://extensions → Developer mode → Load unpacked → select the directory above"
@@ -80,21 +83,14 @@ pub(crate) fn login_flow(
     phase: &(dyn Fn(&str) + Sync),
 ) -> Result<Option<String>> {
     let writer = crate::activity::ActivityWriter::begin(project, "login", None);
-    let result = login_flow_inner(
-        project,
-        &|url, port, dir| {
-            writer.notice(&format!("login pairing URL: {url}"));
-            on_pairing(url, port, dir);
-        },
-        &|text| {
-            if let Some(rest) = text.strip_prefix("note: ") {
-                writer.notice(rest);
-            } else {
-                writer.phase(text);
-            }
-            phase(text);
-        },
-    );
+    let result = login_flow_inner(project, on_pairing, &|text| {
+        if let Some(rest) = text.strip_prefix("note: ") {
+            writer.notice(rest);
+        } else {
+            writer.phase(text);
+        }
+        phase(text);
+    });
     if let Err(err) = &result {
         writer.set_error(&err.to_string());
     }
