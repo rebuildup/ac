@@ -55,6 +55,11 @@ pub enum Command {
         #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
         timeout: u64,
     },
+    /// Official `AtCoder` Rust environment: sync status and refresh.
+    Env {
+        #[command(subcommand)]
+        command: EnvCommand,
+    },
     /// Submit a solution and wait for the judge result.
     Submit {
         /// Problem to submit (default: the only joined problem).
@@ -64,6 +69,25 @@ pub enum Command {
         #[arg(long)]
         language: Option<String>,
     },
+}
+
+/// `atc env` subcommands.
+#[derive(Debug, Subcommand)]
+pub enum EnvCommand {
+    /// Re-discover and re-verify the official Rust environment now.
+    Sync {
+        /// Contest whose rules page anchors discovery (default: the
+        /// most recent public contest).
+        #[arg(long)]
+        contest: Option<String>,
+        /// Explicit install-script TOML URL — recovery path when
+        /// normal discovery cannot reach the official list.
+        #[arg(long)]
+        url: Option<String>,
+    },
+    /// Show the effective official environment and its provenance
+    /// (fresh / stale / bundled).
+    Status,
 }
 
 #[cfg(test)]

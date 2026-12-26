@@ -14,6 +14,7 @@ mod http;
 mod json;
 mod parse;
 mod rating;
+mod rustenv;
 mod state;
 mod tui;
 mod ui;
@@ -44,6 +45,12 @@ fn main() {
         Command::Logout => commands::logout::run(json),
         Command::Join { target } => commands::join::run(&target, json),
         Command::Get { problem } => commands::get::run(problem.as_deref(), json),
+        Command::Env { command } => match command {
+            cli::EnvCommand::Sync { contest, url } => {
+                commands::env::sync(commands::env::SyncArgs { contest, url }, json)
+            }
+            cli::EnvCommand::Status => commands::env::status(json),
+        },
         Command::Test {
             problem,
             case,
