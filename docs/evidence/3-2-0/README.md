@@ -74,8 +74,10 @@ freeze SHA `d1f89cf`) + 実 Chrome (headless=new, CDP
   ペアリング確立**後**にのみ起動する(TUI bridge が安定した
   authority であることが前提)。
   実行後 workdir は自動削除される(`--keep` で保持)。
-  実測: 23/23 PASS(2026-12-27, debug binary + Chrome for
-  Testing)。
+  実測: 28/28 PASS(2026-12-27, debug binary + Chrome for
+  Testing)。live 主張を必須条件化した wait に修正(結果 chip が
+  live activity より先に render されるため any-chip match では
+  判定が早すぎた)。
 - `install-trace.mjs` — 通常導入経路の end-to-end 証跡。
   `node install-trace.mjs <atc-bin> <chrome-binary>
   [workdir] [--keep]`。実 `atc init` → `atc extension` export →
@@ -88,13 +90,33 @@ freeze SHA `d1f89cf`) + 実 Chrome (headless=new, CDP
   `atc extension` 再実行 + 同一 profile でのブラウザ再起動で
   検証する(`chrome.runtime.reload()` は --load-extension 拡張を
   Chrome for Testing 上で完全 unload するため代替不可)。
+  `waitBridgeServing` が `bridge.json` 出現ではなく認証付き
+  `/health` で bridge 起動を確認する — `atc test` の
+  `ensure_state` が起動途中の隙間に election を取ると、その
+  短命 process の終了で `/state` が死ぬため。
+  実測: 18/18 PASS(2026-12-27, debug binary + Chrome for
+  Testing headless)。
+
+  この trace が実不具合を 2 件炙り出した:
+  1. MV3 service worker cold wake で `loadStateCache()` 解決前に
+     `atc-state-query` が応答し、永続化 snapshot が一時的に
+     invisible になっていた(page 30s poll vs SW ~30s idle kill で
+     live chip が構造的に出ない)。`atc-state-query` が cache
+     readiness を await するよう修正 + 回帰 test 追加。
+  2. AtCoder は anonymous visitor にも `REVEL_SESSION` を発行する
+     ため、拡張機能が anonymous cookie を `/auth/import` へ配送し、
+     `atc login` が自身の credential 検証で失敗終了 → bridge ごと
+     死んでいた。配送前に `/settings` で session を検証する
+     `sessionCookieAuthenticated` gate を追加 + 正負契約 test 3 件。
 
 ## 契約テストの red/green
 
 - `tests/extension/state.test.mjs` + `run-status.test.mjs` の
   scoped-query/stale/ambiguity/live 分離ケースは、監査対象 SHA
   (`2a07eda` 系) の `background.js`/`run-status.js` では
-  **10 件 FAIL**、修正版では全 PASS(68 JS tests)を確認済み。
+  **10 件 FAIL**、修正版では全 PASS(76 JS tests)を確認済み。
+  cold-worker query race と anonymous session delivery gate の
+  回帰 test も修正前コードで FAIL・修正後 PASS を確認済み。
 
 ## 補足
 
