@@ -19,6 +19,7 @@ use super::cases;
 use super::run::run_case;
 
 pub(crate) use super::diff::diff;
+pub(crate) use super::report::CaseReport;
 
 /// One sample-case job: which binary, which input/expected pair.
 pub(crate) struct CaseJob {
@@ -30,8 +31,8 @@ pub(crate) struct CaseJob {
     pub exe: PathBuf,
     /// `.in` file.
     pub input: PathBuf,
-    /// `.out` file.
-    pub expected: PathBuf,
+    /// Expected output captured before execution.
+    pub expected: String,
 }
 
 /// Raw outcome of executing one case (before comparing outputs).
@@ -40,6 +41,8 @@ pub(crate) struct CaseRun {
     pub timed_out: bool,
     /// Process exit code when it exited on its own.
     pub exit_code: Option<i32>,
+    /// Input sent to the child, captured at execution time.
+    pub input: String,
     /// Captured stdout.
     pub stdout: String,
     /// Captured stderr.
@@ -140,7 +143,7 @@ pub(crate) fn execute(
                 case: only_case.unwrap_or(index + 1),
                 exe: exe.clone(),
                 input: input_path.clone(),
-                expected: expected_path.clone(),
+                expected: fs::read_to_string(expected_path).map_err(|e| io(expected_path, e))?,
             });
         }
     }
@@ -148,9 +151,8 @@ pub(crate) fn execute(
     let runs = run_cases(&jobs, timeout, workers, phase)?;
 
     let mut run_reports = Vec::with_capacity(jobs.len());
-    for (job, run) in jobs.iter().zip(runs.iter()) {
-        let expected = fs::read_to_string(&job.expected).map_err(|e| io(&job.expected, e))?;
-        let verdict = verdict_of(run, &expected, &run.stdout);
+    for (job, run) in jobs.into_iter().zip(runs) {
+        let verdict = verdict_of(&run, &job.expected, &run.stdout);
         run_reports.push(CaseReport {
             problem: job.problem.clone(),
             case: job.case,
@@ -159,10 +161,12 @@ pub(crate) fn execute(
             status: run.status_label(),
             exit_code: run.exit_code,
             elapsed_ms: u64::try_from(run.elapsed.as_millis()).unwrap_or(u64::MAX),
-            expected,
-            actual: run.stdout.clone(),
-            stderr: run.stderr.clone(),
-            cmd: format!("{} < {}", job.exe.display(), job.input.display()),
+            input_file: super::report::filename(&job.input),
+            input: Some(run.input),
+            expected: job.expected,
+            actual: run.stdout,
+            stderr: run.stderr,
+            cmd: super::report::rerun(&job.problem, job.case),
         });
     }
 
@@ -172,24 +176,24 @@ pub(crate) fn execute(
     let mut reports = Vec::new();
     for (problem, cases) in &case_sets {
         if let Some((_, detail)) = build_errors.iter().find(|(p, _)| p == problem) {
-            for (index, (_, expected_path)) in cases.iter().enumerate() {
+            for (index, (input_path, expected_path)) in cases.iter().enumerate() {
+                let case = only_case.unwrap_or(index + 1);
                 reports.push(CaseReport {
                     problem: problem.clone(),
                     // Same rule as run reports: `--case N` keeps the
                     // real sample index instead of renumbering to 1.
-                    case: only_case.unwrap_or(index + 1),
+                    case,
                     verdict: Verdict::Ce,
                     pass: false,
                     status: "error",
                     exit_code: None,
                     elapsed_ms: 0,
+                    input_file: super::report::filename(input_path),
+                    input: None,
                     expected: fs::read_to_string(expected_path).unwrap_or_default(),
                     actual: String::new(),
                     stderr: detail.clone(),
-                    cmd: format!(
-                        "cargo build --manifest-path {}/Cargo.toml --profile {profile}",
-                        contest_dir(problem).display()
-                    ),
+                    cmd: super::report::rerun(problem, case),
                 });
             }
         } else {
@@ -238,33 +242,6 @@ fn build_problem(problem: &ProblemRef, profile: &str) -> Result<(String, PathBuf
     let bin = resolve_bin(dir, &problem.label)?;
     let exe = build_bin(dir, profile, &bin)?;
     Ok((bin, exe))
-}
-
-/// One evaluated case: everything the CLI and TUI need to render it.
-#[derive(Debug)]
-pub(crate) struct CaseReport {
-    /// The problem under test.
-    pub problem: ProblemRef,
-    /// 1-based case index.
-    pub case: usize,
-    /// Display verdict.
-    pub verdict: Verdict,
-    /// `true` on `PASS`.
-    pub pass: bool,
-    /// Run status label (`ok`/`error`/`timeout`).
-    pub status: &'static str,
-    /// Process exit code.
-    pub exit_code: Option<i32>,
-    /// Wall-clock milliseconds.
-    pub elapsed_ms: u64,
-    /// Expected output text.
-    pub expected: String,
-    /// Actual stdout.
-    pub actual: String,
-    /// Captured stderr.
-    pub stderr: String,
-    /// Reproduction command.
-    pub cmd: String,
 }
 
 /// Runs every job with up to `workers` concurrent processes.
@@ -320,21 +297,19 @@ fn run_cases(
 /// `build.target-dir`, and custom target triples all resolve
 /// correctly — guessing `target/<profile>` would run a stale binary
 /// or fail outright. Child output never reaches the terminal; on
-/// failure the stderr tail is the error.
+/// failure compiler diagnostics include the original source spans.
 fn build_bin(dir: &Path, profile: &str, bin: &str) -> Result<PathBuf> {
     let output = Command::new("cargo")
         .args(["build", "--profile", profile, "--bin", bin])
         .arg("--message-format=json-render-diagnostics")
+        .env("CARGO_TERM_COLOR", "never")
         .current_dir(dir)
         .output()
         .map_err(|e| AppError::env(format!("cannot run cargo: {e}")))?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let tail: Vec<&str> = stderr.lines().rev().take(8).collect();
-        let tail: String = tail.into_iter().rev().collect::<Vec<_>>().join("\n");
+        let diagnostic = super::report::cargo_diagnostic(&output.stdout, &output.stderr);
         return Err(AppError::env(format!(
-            "cargo build failed for {}:\n{tail}",
-            dir.display()
+            "CE: cargo build failed for {bin}; cases were not run\n{diagnostic}"
         )));
     }
     artifact_exe(&output.stdout, bin).ok_or_else(|| {
@@ -397,6 +372,7 @@ mod tests {
         CaseRun {
             timed_out,
             exit_code: code,
+            input: String::new(),
             stdout: String::new(),
             stderr: String::new(),
             elapsed: Duration::from_millis(1),
