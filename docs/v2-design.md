@@ -718,6 +718,7 @@ release-3.2.0 での契約変更:
   `atc_dir` / `atc-*`、browser bridge/extension は `atc.*` storage
   key・`atc-*` runtime message・`#atc-login`/`#atc-service`
   fragment・`atc-*` DOM id/alarm/log/thread を使う。
+  `#atc-turnstile` fragment は v3.3.0 の提出契約変更で廃止する(§6)。
   crates.io package `atcoder-cli` は旧製品名ではないため継続する。
   単一 `[[bin]]` の改名は one-binary 不変条件(単一 crate・単一
   バイナリ)を維持する。CLI 呼出・workspace state・拡張 protocol を
@@ -753,7 +754,7 @@ release-3.2.0 での契約変更:
   `logout`/`doctor` は CLI と同じ `commands::*` コアを worker
   thread で実行し、進行は `.atc/activities/`・`.atc/results/` 経由で
   双方向に同期する。別ペインの CLI 実行も同じ契約で TUI に映る。
-- 常駐状態はファイルのみ。TUI・ファイル監視・Turnstile 待機は
+- 常駐状態はファイルのみ。TUI・ファイル監視は
   必要なプロセスの生存期間に限定し、daemon を持たない。
 
 ### 8.2 Solve 画面(唯一の静止画面)

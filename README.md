@@ -50,8 +50,8 @@ cargo install atcoder-cli --version 3.3.0 --locked
 
 ```sh
 # macOS / Linux の例(v3.3.0・Apple Silicon の場合)
-curl -LO https://github.com/rebuildup/atc/releases/download/v3.3.0/atc-v3.3.0-aarch64-apple-darwin.tar.gz
-curl -LO https://github.com/rebuildup/atc/releases/download/v3.3.0/SHA256SUMS.txt
+curl -fLO https://github.com/rebuildup/atc/releases/download/v3.3.0/atc-v3.3.0-aarch64-apple-darwin.tar.gz
+curl -fLO https://github.com/rebuildup/atc/releases/download/v3.3.0/SHA256SUMS.txt
 grep aarch64-apple-darwin SHA256SUMS.txt | shasum -a 256 -c   # OK と出ることを確認してから次へ
 tar -xzf atc-v3.3.0-aarch64-apple-darwin.tar.gz
 mkdir -p ~/.local/bin                                        # 配置先が存在することを確認
@@ -61,8 +61,10 @@ install -m 755 atc ~/.local/bin/atc                          # PATH の通った
 Windows では PowerShell で同じ契約を確認します。
 
 ```powershell
-curl.exe -LO https://github.com/rebuildup/atc/releases/download/v3.3.0/atc-v3.3.0-x86_64-pc-windows-msvc.zip
-curl.exe -LO https://github.com/rebuildup/atc/releases/download/v3.3.0/SHA256SUMS.txt
+curl.exe -fLO https://github.com/rebuildup/atc/releases/download/v3.3.0/atc-v3.3.0-x86_64-pc-windows-msvc.zip
+if ($LASTEXITCODE -ne 0) { throw "archive download failed" }
+curl.exe -fLO https://github.com/rebuildup/atc/releases/download/v3.3.0/SHA256SUMS.txt
+if ($LASTEXITCODE -ne 0) { throw "checksum download failed" }
 $line = (Get-Content SHA256SUMS.txt | Select-String 'x86_64-pc-windows-msvc' | Select-Object -First 1).Line
 $expected = ($line -split '\s+')[0]
 $actual = (Get-FileHash .\atc-v3.3.0-x86_64-pc-windows-msvc.zip -Algorithm SHA256).Hash.ToLower()
