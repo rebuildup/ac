@@ -105,6 +105,7 @@ pub(super) fn commit_joins(
             .collect();
     let needed_bins = validate_items(&contest_dir, &contest, &items, &claims)?;
     check_bins(&contest_dir, &needed_bins)?;
+    let template = crate::workspace::template::load(root)?;
 
     // Phase 2 — write: package skeleton, problem dirs, then one
     // atomic manifest update registering every needed `[[bin]]`.
@@ -113,7 +114,12 @@ pub(super) fn commit_joins(
     let mut bin_labels = Vec::new();
     for item in &items {
         let scaffold = !is_statement_only(&item.task);
-        let materialized = materialize_problem(&project, &item.statement, &item.label, scaffold)?;
+        let materialized = materialize_problem(
+            &project,
+            &item.statement,
+            &item.label,
+            scaffold.then_some(template.as_ref()),
+        )?;
         // A `[[bin]]` is registered only when a `src/<label>.rs`
         // actually exists — statement-only problems and deleted
         // solutions must never leave a broken target in the manifest.

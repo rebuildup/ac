@@ -294,6 +294,7 @@ contest project のファイル群から再構成できる)。
 ```text
 .atc/
   config.json         # 設定(チーム共有のため gitignore しない)
+  template.rs         # 新規解答の Rust 雛形(チーム共有のため gitignore しない)
   bridge.json         # loopback bridge の port/service token(0600)
   credentials/
     session.json      # REVEL_SESSION 等(0600)
@@ -311,7 +312,7 @@ contest project のファイル群から再構成できる)。
   ネイティブツールから常に利用できる。
 - `.atc/.gitignore` は `credentials/` `bridge.json` `activities/`
   `results/` `cache/` `workspace.lock` `submit/` を除外する。
-  `config.json` は除外しない。
+  `config.json` と `template.rs` は Git で共有できる。
 - `activities/<pid>-<seq>.json`・`results/<contest>/<task>.json`・
   submit ロックは `(contest, task)` の複合 identity でキー付けし、
   同名 label を持つ別コンテストと衝突しない(ファイル名は公式
@@ -331,6 +332,8 @@ contest project のファイル群から再構成できる)。
 - `atc init [dir]` は collection(または standalone contest)直下に
   `.atc/` を生成する。`Cargo.toml`・`src/`・`cases/` は生成しない。
   祖先に `.atc/` がある場合は既存 workspace 内とみなし拒否する。
+  既定の `.atc/template.rs` は欠落時だけ配置するため、既存 workspace
+  のルートでも `atc init` を再実行して追加できる。
 - `atc join <target>` は contest package を `<root>/<contest>/` に
   生成/更新する。全問題 join は tasks 表の公式識別子で label を
   決め、問題ごとに `src/<label>.rs`(解答雛形)と
@@ -340,6 +343,14 @@ contest project のファイル群から再構成できる)。
   ものに限り、表に無い task ID は推測で文面を取りに行かず明示的に
   失敗する。既存の `src/<label>.rs`・ユーザーケース・マニフェスト
   内容は上書きしない。
+- CLI の全問題・単問 join と TUI の join・Watch-Join は同一経路で、
+  書き込み前に workspace の `.atc/template.rs` を一度読み込む。
+  新規解答にその UTF-8 の内容をそのまま複製する。欠落時は組込みの
+  既定値を使い、読み取り不能・不正 UTF-8・非通常ファイル・リンクは
+  コンテストの書き込み前にエラーにする。
+  `nvim .atc/template.rs` → `atc join abc350` → `nvim abc350/src/a.rs`
+  の順で新しい解答に反映できる。空ファイルを含む既存解答を保持し、
+  生成後は contest 単体で Cargo を実行できる(§5.2)。
 - contest package は単一コンテストの容器である。既に他コンテスト
   の問題を保持する package への join、同一 `(contest, task)` を
   別 label ディレクトリが既に claim している状態での join は、
