@@ -67,7 +67,7 @@ pub(crate) fn prepare(
     let profile = cargo_profile(&config.build_profile);
     if !dependencies_only {
         let problem = select_problem(scope, selector)?;
-        build_problem(&problem, profile)?;
+        build_problem(&scope.root, &problem, profile)?;
         return Ok(Prepared {
             target: problem.display(),
             profile: Some(profile.to_owned()),
@@ -81,7 +81,7 @@ pub(crate) fn prepare(
     if selector.is_none() && matches!(scope.kind, ScopeKind::Collection) {
         scope.root.check_state_path(&template_manifest)?;
         if template_manifest.is_file() {
-            build_bin(&template, profile, "atc-prepare")?;
+            build_bin(&scope.root, &template, profile, "atc-prepare")?;
             return Ok(Prepared {
                 target: template.display().to_string(),
                 profile: Some(profile.to_owned()),

@@ -192,6 +192,7 @@ fn run_tests_inner(
         }
     };
     let result = execute(
+        root,
         targets,
         case,
         scaled,

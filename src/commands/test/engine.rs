@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 use crate::error::{AppError, Result, io};
+use crate::state::WorkspaceRoot;
 use crate::workspace::ProblemRef;
 
 use super::SkippedTarget;
@@ -129,6 +130,7 @@ pub(super) struct Progress<'a> {
 /// Build and run each target before building the next so a slow
 /// unrelated compile cannot hold up the first verdict.
 pub(super) fn execute(
+    root: &WorkspaceRoot,
     targets: Vec<ProblemRef>,
     only_case: Option<usize>,
     timeout: Duration,
@@ -148,10 +150,10 @@ pub(super) fn execute(
         (progress.started_target)(&problem);
         phase(&format!("building {}", problem.display()));
         let build_started = Instant::now();
-        let build = build_problem(&problem, profile);
+        let build = build_problem(root, &problem, profile);
         build_time += build_started.elapsed();
         let result = match build {
-            Ok(exe) => {
+            Ok((exe, _lock)) => {
                 let jobs = cases
                     .into_iter()
                     .enumerate()
