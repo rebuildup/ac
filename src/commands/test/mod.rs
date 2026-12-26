@@ -204,9 +204,10 @@ fn run_tests_inner(
             started,
             phase: events.phase,
             note: events.note,
-            started_target: &|problem| {
-                active.replace(Some(crate::activity::results::TestAttempt::begin(
-                    problem, case,
+            original_timeout: timeout,
+            started_target: &|problem, pairs| {
+                active.replace(Some(crate::activity::results::TestAttempt::begin_cases(
+                    problem, case, pairs,
                 )));
             },
             finished_target: &|cases| {

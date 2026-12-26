@@ -8,7 +8,7 @@ use std::time::SystemTime;
 use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
 
-use crate::commands::test::cases::collect_cases;
+use crate::commands::test::cases::{CasePair, collect_cases};
 use crate::error::{AppError, Result, io};
 use crate::state::WorkspaceRoot;
 use crate::workspace::ProblemRef;
@@ -49,6 +49,14 @@ fn hash_file(hash: &mut Context, path: &Path) -> Result<(Vec<u8>, SystemTime)> {
 fn snapshot(problem: &ProblemRef, expected_source: Option<&str>) -> Result<Snapshot> {
     problem.verify_files()?;
     let pairs = collect_cases(problem, None)?;
+    snapshot_pairs(problem, expected_source, &pairs)
+}
+
+fn snapshot_pairs(
+    problem: &ProblemRef,
+    expected_source: Option<&str>,
+    pairs: &[CasePair],
+) -> Result<Snapshot> {
     let mut hash = Context::new(&SHA256);
     hash_part(&mut hash, b"atc test inputs v1");
     hash_part(&mut hash, problem.key().as_bytes());
@@ -59,7 +67,7 @@ fn snapshot(problem: &ProblemRef, expected_source: Option<&str>) -> Result<Snaps
         ));
     }
     let mut times = vec![modified];
-    for (input, expected) in &pairs {
+    for (input, expected) in pairs {
         times.push(hash_file(&mut hash, input)?.1);
         times.push(hash_file(&mut hash, expected)?.1);
     }
@@ -82,11 +90,28 @@ pub(crate) struct TestAttempt {
 }
 
 impl TestAttempt {
+    #[cfg(test)]
     pub(crate) fn begin(problem: &ProblemRef, only_case: Option<usize>) -> Self {
+        let pairs = collect_cases(problem, only_case).unwrap_or_default();
+        Self::begin_cases(problem, only_case, &pairs)
+    }
+
+    pub(crate) fn begin_cases(
+        problem: &ProblemRef,
+        only_case: Option<usize>,
+        pairs: &[CasePair],
+    ) -> Self {
         let started_at_ms = crate::activity::now_ms();
         Self {
             problem: problem.clone(),
-            before: snapshot(problem, None).ok(),
+            before: if only_case.is_none() {
+                problem
+                    .verify_files()
+                    .and_then(|()| snapshot_pairs(problem, None, pairs))
+                    .ok()
+            } else {
+                snapshot(problem, None).ok()
+            },
             started_at_ms,
             only_case,
         }

@@ -110,6 +110,7 @@ fn explicit_rustup_override_must_match_the_contest_pin() {
     .unwrap();
     assert!(check_explicit_override(temp.path(), None).is_ok());
     assert!(check_explicit_override(temp.path(), Some("1.89.0-x86_64-pc-windows-msvc")).is_ok());
+    assert!(check_explicit_override(temp.path(), Some("missing-atc-test-alias")).is_err());
     let error = check_explicit_override(temp.path(), Some("1.100.0")).unwrap_err();
     assert!(
         error

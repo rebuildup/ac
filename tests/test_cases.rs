@@ -171,6 +171,7 @@ fn runtime_error_and_timeout_keep_their_own_diagnostics() {
             .contains("fixture panic")
     );
     assert_eq!(cases[1]["verdict"], "TLE");
+    assert!(cases[1]["cmd"].as_str().unwrap().ends_with("--timeout 2"));
     assert_eq!(cases[1]["reason"], "exceeded the 2s timeout");
     assert_eq!(cases[1]["actual"], "partial stdout\n");
 }
@@ -183,16 +184,26 @@ fn printed_rerun_works_in_powershell() {
     let output = atc(&contest, &["test", "b", "--case", "3", "--json"]);
     let value = json(&output);
     let rerun = value["cases"][0]["cmd"].as_str().unwrap();
-    let replayed = Command::new("pwsh")
-        .current_dir(&contest)
-        .env("ATC_FIXTURE_BIN", env!("CARGO_BIN_EXE_atc"))
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            &format!("Set-Alias atc $env:ATC_FIXTURE_BIN; {rerun}; exit $LASTEXITCODE"),
-        ])
-        .output()
+    let replay = |shell: &str| {
+        Command::new(shell)
+            .current_dir(&contest)
+            .env("ATC_FIXTURE_BIN", env!("CARGO_BIN_EXE_atc"))
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!("Set-Alias atc $env:ATC_FIXTURE_BIN; {rerun}; exit $LASTEXITCODE"),
+            ])
+            .output()
+    };
+    let replayed = replay("pwsh")
+        .or_else(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                replay("powershell.exe")
+            } else {
+                Err(err)
+            }
+        })
         .expect("run PowerShell");
     assert_eq!(replayed.status.code(), Some(1));
     let stdout = String::from_utf8(replayed.stdout).unwrap();

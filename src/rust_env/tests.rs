@@ -235,7 +235,7 @@ fn refresh_failure_retains_good_cache_and_distinguishes_first_offline_use() {
     let first = refresh(&root, None, offline).unwrap();
     assert_eq!(first.selected().1, "bundled");
     assert!(first.verified.is_none());
-    let good = refresh(&root, Some("abc490"), || Ok(bundled())).unwrap();
+    let mut good = refresh(&root, Some("abc490"), || Ok(bundled())).unwrap();
     assert!(good.failure.is_none());
     let checked = good.verified.as_ref().unwrap().checked_at;
     assert!(good.fresh(checked + REFRESH_AFTER_SECS - 1).is_some());
@@ -245,10 +245,12 @@ fn refresh_failure_retains_good_cache_and_distinguishes_first_offline_use() {
     assert!(failed.failure.is_some());
     assert!(failed.fresh(checked).is_none());
     let read_back = Cache::read(&root).unwrap();
-    assert_eq!(
-        read_back.verified.unwrap().checked_at,
-        good.verified.unwrap().checked_at
-    );
+    assert_eq!(read_back.verified.unwrap().checked_at, checked);
+    good.verified.as_mut().unwrap().checked_at = checked + 60;
+    good.save(&root).unwrap();
+    let raced = refresh(&root, Some("abc491"), offline).unwrap();
+    assert!(raced.failure.is_some());
+    assert!(Cache::read(&root).unwrap().failure.is_none());
 }
 
 #[test]

@@ -152,6 +152,20 @@ fn test_inputs(project: &WorkspaceRoot, contest: &str, task: &str, count: usize)
 }
 
 #[test]
+fn a_changed_pair_cannot_be_recorded_as_a_full_pass() {
+    let (_dir, project) = temp_project();
+    let a = test_inputs(&project, "abc351", "abc351_a", 1);
+    let old = a.cases_dir().join("old.out");
+    fs::write(&old, "old").unwrap();
+    let attempt = TestAttempt::begin_cases(&a, None, &[(a.cases_dir().join("sample_1.in"), old)]);
+    record_test(&project, &[case(&a, Verdict::Pass, true)], &[attempt]).unwrap();
+    assert_eq!(
+        submission_test_status(&project, &a, "fn main() {}"),
+        TestStatus::Stale
+    );
+}
+
+#[test]
 fn provenance_distinguishes_failures_partial_checks_fresh_passes_and_edits() {
     let (_dir, project) = temp_project();
     let a = test_inputs(&project, "abc351", "abc351_a", 2);

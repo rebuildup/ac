@@ -147,12 +147,18 @@ fn drain_messages(state: &mut AppState, rx: &mpsc::Receiver<UiMsg>) {
             UiMsg::DoctorDone(checks) => {
                 state.doctor_checks = Some(checks.iter().map(doctor_row).collect());
             }
-            UiMsg::RustUpdateDone { contest, result } => {
+            UiMsg::RustUpdateDone {
+                request,
+                contest,
+                result,
+            } => {
                 if let state::Overlay::RustUpdate {
+                    request: current,
                     contest: active,
                     result: shown,
                     scroll,
                 } = &mut state.overlay
+                    && *current == request
                     && *active == contest
                 {
                     *shown = Some(result);

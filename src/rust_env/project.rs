@@ -211,6 +211,15 @@ impl ContestEnv {
         match fs::symlink_metadata(dest) {
             Err(e) if e.kind() == ErrorKind::NotFound => (),
             Err(e) => return Err(io(dest, e)),
+            Ok(meta) if meta.is_dir() => {
+                // Windows cannot rename a directory over an empty one.
+                fs::remove_dir(dest).map_err(|e| io(dest, e))?;
+                if let Err(error) = fs::rename(dir, dest) {
+                    let _ = fs::create_dir(dest);
+                    return Err(io(dest, error));
+                }
+                return Ok(());
+            }
             Ok(_) => {
                 return Err(invalid(
                     "contest directory appeared while staging Rust files",

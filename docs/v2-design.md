@@ -471,9 +471,9 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
 - `atc login`: bridge を起動し、`.atc/bridge.json` に port と
   service token を保存。pairing fragment
   `atc-login=<port>.<token>.<expiresAt>` 付きの AtCoder ログイン URL を
-  **必ずテキスト表示**し、既定ブラウザが検出できた場合のみ開く。
-  検出できない・失敗した場合は Chrome 等への無断フォールバックをせず、
-  URL を提示して手動で開くよう案内する。拡張は `chrome.storage.session`
+  既定ブラウザで開く。URL の表示は `atc login --show-pairing-url` の
+  テキスト出力時に限る。ブラウザが開かない場合はこのコマンドを再実行し、
+  表示された URL を手動で開くよう案内する。拡張は `chrome.storage.session`
   の pairing で `REVEL_SESSION` を bridge(`/auth/import`)へ POST し、
   atc はそれを HTTP クライアントへ取り込んで AtCoder `/settings` で
   verify してから `.atc/credentials/` に保存する。
