@@ -140,6 +140,8 @@ nvim abc350/src/a.rs
 
 CLI と TUI のコンテスト全体・単問 join、Watch-Join は同じ雛形を使います。編集内容は新しく作る解答に適用されます。既存解答は空ファイルでも保全されます。
 
+`atc doctor --sync-rust --rust-contest abc490` で、公式 Rust 環境の出典と対象コンテストのルールを照合できます。[公式 Rust 同期の詳細](docs/rust-environment.md)
+
 ### Cargo だけで実行する
 
 `abc350/` に移動し、入力を渡して標準出力を確認します。親の `.atc/` や `atc` コマンドは不要です。
