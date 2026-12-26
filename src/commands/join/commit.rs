@@ -123,13 +123,10 @@ pub(super) fn commit_joins(
 
     // Phase 2 — write: package skeleton, problem dirs, then one
     // atomic manifest update registering every needed `[[bin]]`.
-    if let Some(contest_env) = contest_env {
-        if path_is_missing(&contest_dir) {
-            contest_env.create(
-                &contest_dir,
-                &crate::workspace::manifest::package_name(&contest),
-            )?;
-        }
+    if let Some(contest_env) = contest_env
+        && path_is_missing(&contest_dir)
+    {
+        contest_env.create(&contest_dir)?;
     }
     let project = ensure_package(&contest_dir, &contest)?;
     let mut results = Vec::new();

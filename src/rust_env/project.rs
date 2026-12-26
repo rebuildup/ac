@@ -1,31 +1,38 @@
 //! Workspace settings and the files for a new standalone contest.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::Path;
+use std::process::Command;
 
-use toml_edit::{DocumentMut, Item, value};
+use toml_edit::{DocumentMut, Item, Table, value};
 
 use crate::error::{Result, io};
 use crate::state::WorkspaceRoot;
 
-use super::{Snapshot, declaration, invalid};
+use super::selection::{DependencyOverride, Selection};
+use super::{Snapshot, declaration, invalid, lock};
 
 const SETTINGS: &str = "rust.toml";
 const SETTINGS_DEFAULT: &str = "# Follow the verified official Rust snapshot by default.\n\
     # snapshot = \"bundled\"   # Keep the snapshot shipped with atc.\n\
     # toolchain = \"1.89.0\"   # Require a specific Rust/Cargo release.\n\
     # edition = \"2024\"      # Override the edition.\n\
-    # dependencies = \"none\" # Use only the standard library (default: \"all\").\n\
-    # language-list = \"https://img.atcoder.jp/file/language-update/2025-10/language-list.html\"\n";
+    # dependencies = [\"proconio\", \"itertools\"] # Or \"all\" (default) or \"none\".\n\
+    # language-list = \"https://img.atcoder.jp/file/language-update/2025-10/language-list.html\"\n\
+    # [dependency-overrides.proconio]\n\
+    # version = \"0.5.0\"\n\
+    # features = [\"derive\"]\n";
 
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 pub(super) struct Settings {
     pub toolchain: Option<String>,
     pub edition: Option<String>,
     pub bundled: bool,
-    pub without_dependencies: bool,
     pub language_list: Option<String>,
+    selection: Selection,
+    overrides: BTreeMap<String, DependencyOverride>,
 }
 
 pub(crate) fn initialize(root: &WorkspaceRoot) -> Result<()> {
@@ -67,7 +74,7 @@ impl Settings {
         Self::parse(&fs::read_to_string(&path).map_err(|e| io(&path, e))?)
     }
 
-    fn parse(text: &str) -> Result<Self> {
+    pub(super) fn parse(text: &str) -> Result<Self> {
         let doc = declaration::document(text, ".atc/rust.toml")?;
         let mut settings = Self::default();
         for (key, item) in doc.iter() {
@@ -79,8 +86,16 @@ impl Settings {
                     settings.edition = Some(v.to_owned());
                 }
                 ("snapshot", Some("bundled")) => settings.bundled = true,
-                ("dependencies", Some("none")) => settings.without_dependencies = true,
-                ("snapshot", Some("official")) | ("dependencies", Some("all")) => (),
+                ("snapshot", Some("official")) => (),
+                ("dependencies", _) => settings.selection = Selection::parse(item)?,
+                ("dependency-overrides", _) => {
+                    settings.overrides = declaration::table(&doc, "dependency-overrides")?
+                        .iter()
+                        .map(|(name, item)| {
+                            Ok((name.to_owned(), DependencyOverride::parse(name, item)?))
+                        })
+                        .collect::<Result<_>>()?;
+                }
                 ("language-list", Some(url)) => {
                     settings.language_list =
                         Some(super::official::language_url(url, "html")?.to_string());
@@ -96,68 +111,92 @@ impl Settings {
     }
 }
 
-pub(crate) struct ContestEnv {
-    pub(super) snapshot: Snapshot,
-    pub(super) settings: Settings,
-}
+pub(crate) struct ContestEnv(pub(super) PackageFiles);
 
-struct PackageFiles {
-    manifest: DocumentMut,
-    lock: DocumentMut,
-    toolchain: String,
-    cargo_config: String,
+pub(super) struct PackageFiles {
+    pub manifest: DocumentMut,
+    pub lockfile: String,
+    pub toolchain: String,
+    pub cargo_config: String,
 }
 
 impl ContestEnv {
-    fn files(&self, name: &str) -> Result<PackageFiles> {
-        let manifest = declaration::document(&self.snapshot.manifest, "construction manifest")?;
+    pub(super) fn new(
+        root: &WorkspaceRoot,
+        snapshot: &Snapshot,
+        settings: &Settings,
+        name: &str,
+    ) -> Result<Self> {
+        Self::resolve(snapshot, settings, name, |files| resolve_lock(root, files))
+    }
+
+    pub(super) fn resolve(
+        snapshot: &Snapshot,
+        settings: &Settings,
+        name: &str,
+        update_lock: impl FnOnce(&PackageFiles) -> Result<String>,
+    ) -> Result<Self> {
+        let manifest = declaration::document(&snapshot.manifest, "construction manifest")?;
         let package = declaration::table(&manifest, "package")?;
-        let edition = self
-            .settings
+        let edition = settings
             .edition
             .as_deref()
             .or_else(|| package.get("edition").and_then(Item::as_str))
             .ok_or_else(|| invalid("snapshot has no edition"))?;
-        let toolchain = self
-            .settings
-            .toolchain
-            .as_deref()
-            .unwrap_or(&self.snapshot.version);
+        let toolchain = settings.toolchain.as_deref().unwrap_or(&snapshot.version);
         let mut contest = DocumentMut::new();
+        contest["package"] = Item::Table(Table::new());
         contest["package"]["name"] = value(name);
         contest["package"]["version"] = value("0.1.0");
         contest["package"]["edition"] = value(edition);
-        contest["workspace"] = Item::Table(toml_edit::Table::new());
-        let lock = if self.settings.without_dependencies {
-            declaration::document(
-                &format!("version = 4\n\n[[package]]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
-                "standalone lockfile",
-            )?
+        contest["workspace"] = Item::Table(Table::new());
+        let dependencies = settings
+            .selection
+            .manifest(&manifest["dependencies"], &settings.overrides)?;
+        let direct = declaration::dependency_versions(
+            dependencies
+                .as_table_like()
+                .expect("selected dependencies table"),
+        )?;
+        let custom =
+            !direct.is_empty() && dependencies.to_string() != manifest["dependencies"].to_string();
+        let lockfile = if direct.is_empty() {
+            let mut lock = DocumentMut::new();
+            lock["version"] = value(4);
+            let mut package = Table::new();
+            package["name"] = value(name);
+            package["version"] = value("0.1.0");
+            let mut packages = toml_edit::ArrayOfTables::new();
+            packages.push(package);
+            lock["package"] = Item::ArrayOfTables(packages);
+            lock.to_string()
         } else {
-            contest["dependencies"] = manifest["dependencies"].clone();
-            let mut lock = declaration::document(&self.snapshot.lockfile, "construction lockfile")?;
+            contest["dependencies"] = dependencies;
+            let mut lock = declaration::document(&snapshot.lockfile, "construction lockfile")?;
             let root = lock["package"]
                 .as_array_of_tables_mut()
                 .and_then(|packages| packages.iter_mut().find(|p| !p.contains_key("source")))
                 .ok_or_else(|| invalid("construction lockfile is missing its root package"))?;
             root["name"] = value(name);
             root["version"] = value("0.1.0");
-            lock
+            lock.to_string()
         };
-        Ok(PackageFiles {
+        let mut files = PackageFiles {
             manifest: contest,
-            lock,
+            lockfile,
             toolchain: format!("[toolchain]\nchannel = \"{toolchain}\"\nprofile = \"minimal\"\n"),
-            cargo_config: format!(
-                "[build]\nrustflags = [\"--cfg\", \"{}\"]\n",
-                self.snapshot.cfg
-            ),
-        })
+            cargo_config: format!("[build]\nrustflags = [\"--cfg\", \"{}\"]\n", snapshot.cfg),
+        };
+        if custom {
+            files.lockfile = update_lock(&files)?;
+        }
+        lock::validate(&files.lockfile, (name, "0.1.0"), &direct)?;
+        super::update::stamp(&mut files)?;
+        Ok(Self(files))
     }
 
     /// Stages the four Cargo/Rust files together before publishing a new directory.
-    pub(crate) fn create(&self, dest: &Path, name: &str) -> Result<()> {
-        let files = self.files(name)?;
+    pub(crate) fn create(&self, dest: &Path) -> Result<()> {
         let parent = dest
             .parent()
             .ok_or_else(|| invalid("contest has no parent directory"))?;
@@ -166,16 +205,7 @@ impl ContestEnv {
             .tempdir_in(parent)
             .map_err(|e| io(parent, e))?;
         let dir = staging.path();
-        let config_dir = dir.join(".cargo");
-        fs::create_dir(&config_dir).map_err(|e| io(&config_dir, e))?;
-        for (path, bytes) in [
-            (dir.join("Cargo.toml"), files.manifest.to_string()),
-            (dir.join("Cargo.lock"), files.lock.to_string()),
-            (dir.join("rust-toolchain.toml"), files.toolchain),
-            (config_dir.join("config.toml"), files.cargo_config),
-        ] {
-            fs::write(&path, bytes).map_err(|e| io(&path, e))?;
-        }
+        self.0.write(dir)?;
         match fs::symlink_metadata(dest) {
             Err(e) if e.kind() == ErrorKind::NotFound => (),
             Err(e) => return Err(io(dest, e)),
@@ -187,4 +217,53 @@ impl ContestEnv {
         }
         fs::rename(dir, dest).map_err(|e| io(dest, e))
     }
+}
+
+impl PackageFiles {
+    fn write(&self, dir: &Path) -> Result<()> {
+        let config_dir = dir.join(".cargo");
+        fs::create_dir(&config_dir).map_err(|e| io(&config_dir, e))?;
+        let manifest = self.manifest.to_string();
+        for (path, bytes) in [
+            (dir.join("Cargo.toml"), manifest.as_str()),
+            (dir.join("Cargo.lock"), self.lockfile.as_str()),
+            (dir.join("rust-toolchain.toml"), self.toolchain.as_str()),
+            (config_dir.join("config.toml"), self.cargo_config.as_str()),
+        ] {
+            fs::write(&path, bytes).map_err(|e| io(&path, e))?;
+        }
+        Ok(())
+    }
+}
+
+fn resolve_lock(root: &WorkspaceRoot, files: &PackageFiles) -> Result<String> {
+    root.check_state_path(&root.atc_dir)?;
+    let staging = tempfile::Builder::new()
+        .prefix("rust-resolution-")
+        .tempdir_in(&root.atc_dir)
+        .map_err(|e| io(&root.atc_dir, e))?;
+    let dir = staging.path();
+    files.write(dir)?;
+    let src = dir.join("src");
+    fs::create_dir(&src).map_err(|e| io(&src, e))?;
+    let main = src.join("main.rs");
+    fs::write(&main, b"fn main() {}\n").map_err(|e| io(&main, e))?;
+    let output = Command::new("cargo")
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .args(["update", "--workspace"])
+        .current_dir(dir)
+        .output()
+        .map_err(|e| {
+            invalid(format!(
+                "could not run Cargo for the dependency selection: {e}"
+            ))
+        })?;
+    if !output.status.success() {
+        return Err(invalid(format!(
+            "could not resolve the dependency selection:\n{}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    let lockfile = dir.join("Cargo.lock");
+    fs::read_to_string(&lockfile).map_err(|e| io(&lockfile, e))
 }

@@ -40,6 +40,12 @@ pub enum Overlay {
     },
     /// Doctor diagnostics modal (`d` / palette).
     Doctor,
+    /// Preview and confirm changes to one contest's generated Rust files.
+    RustUpdate {
+        contest: String,
+        result: Option<Result<crate::rust_env::update::Report, String>>,
+        scroll: u16,
+    },
     /// Keybindings help overlay (`?`).
     Help,
     /// Contests overlay (`c` / header chip / palette): workspace

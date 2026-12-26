@@ -124,7 +124,7 @@ fn fetch_official(root: &crate::state::WorkspaceRoot, started: Instant) -> Resul
         .tempdir_in(&cache)
         .map_err(|error| io(&cache, error))?;
     let dir = staging.path().join("package");
-    env.create(&dir, "atc-preparation")?;
+    env.create(&dir)?;
     let src = dir.join("src");
     fs::create_dir(&src).map_err(|error| io(&src, error))?;
     let main = src.join("main.rs");

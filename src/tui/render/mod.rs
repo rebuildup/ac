@@ -74,6 +74,9 @@ pub(crate) fn render(frame: &mut Frame, state: &AppState) -> Rects {
             );
         }
         Overlay::Doctor => modals::render_doctor(frame, area, state, &theme),
+        Overlay::RustUpdate { result, scroll, .. } => {
+            modals::render_rust_update(frame, area, state, &theme, result.as_ref(), *scroll);
+        }
         Overlay::Help => modals::render_help(frame, area, state, &theme),
         Overlay::None => {}
     }

@@ -16,6 +16,8 @@ mod declaration;
 mod lock;
 mod official;
 mod project;
+mod selection;
+pub(crate) mod update;
 
 pub(crate) use project::{ContestEnv, initialize};
 
@@ -30,7 +32,7 @@ const CACHE_PATH: &str = "cache/rust-environment.json";
 const CACHE_LIMIT: u64 = 5 * 1024 * 1024;
 const REFRESH_AFTER_SECS: u64 = 24 * 60 * 60;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Sources {
     list_url: String,
     definition_url: String,
@@ -39,7 +41,7 @@ struct Sources {
     lock_digest: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Snapshot {
     version: String,
     manifest: String,
@@ -200,7 +202,12 @@ pub(crate) fn for_join(
         snapshot
     };
     snapshot.validate()?;
-    Ok(ContestEnv { snapshot, settings })
+    ContestEnv::new(
+        root,
+        &snapshot,
+        &settings,
+        &crate::workspace::manifest::package_name(contest),
+    )
 }
 
 /// Selects a package for an explicit dependency preparation before join.
@@ -228,7 +235,10 @@ pub(crate) fn for_preparation(root: &WorkspaceRoot) -> Result<(ContestEnv, Strin
     snapshot.validate()?;
     let version = settings.toolchain.as_deref().unwrap_or(&snapshot.version);
     let description = format!("Rust {version} ({status})");
-    Ok((ContestEnv { snapshot, settings }, description))
+    Ok((
+        ContestEnv::new(root, &snapshot, &settings, "atc-preparation")?,
+        description,
+    ))
 }
 
 fn refresh(

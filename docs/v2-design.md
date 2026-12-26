@@ -365,7 +365,9 @@ contest project のファイル群から再構成できる)。
 - 新規コンテストは [公式 Rust 環境](rust-environment.md) を解決し、
   `rust-toolchain.toml`、`Cargo.toml`、`Cargo.lock`、`.cargo/config.toml` を
   揃える。公式検証結果は `.atc/cache/rust-environment.json` に置き、
-  明示設定は `.atc/rust.toml` に置く。既存コンテストの解答と環境ファイルを保全する。
+  明示設定は `.atc/rust.toml` に置く。既存コンテストの Rust 環境は、
+  生成記録と一致する場合に限り、CLI・TUI 共通の差分確認と明示適用で更新できる。
+  解答と `[[bin]]` は保持する。
 - contest package は単一コンテストの容器である。既に他コンテスト
   の問題を保持する package への join、同一 `(contest, task)` を
   別 label ディレクトリが既に claim している状態での join は、
