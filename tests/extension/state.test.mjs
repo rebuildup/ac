@@ -24,29 +24,37 @@ const SRC = readFileSync(
 );
 
 const PAIRING = { port: 41000, token: 'a'.repeat(48) };
-const PROJECT_STATE = {
-    version: 1,
-    project: { id: '0123456789abcdef' },
-    generated_at_ms: 1700000000000,
-    activities: [
-        {
-            pid: 1,
-            seq: 0,
-            kind: 'test',
-            problem: 'abc350/abc350_a',
-            phase: 'running cases',
-            active: true,
-            live: true,
-            started_at_ms: 1700000000000,
-            updated_at_ms: 1700000000000,
-            source: 'cli',
-            route: null,
-            notice: null,
-            error: null,
-        },
-    ],
-    results: [],
-};
+// generated_at_ms must be ~now: stateProjectionUsable rejects
+// projections older than STATE_PROJECTION_MAX_AGE_MS.
+function projectState(overrides = {}) {
+    return {
+        version: 1,
+        project: { id: '0123456789abcdef' },
+        generated_at_ms: Date.now(),
+        activities: [
+            {
+                pid: 1,
+                seq: 0,
+                kind: 'test',
+                problem: 'abc350/abc350_a',
+                stage: 'running_cases',
+                progress: { done: 1, total: 3 },
+                active: true,
+                live: true,
+                started_at_ms: Date.now(),
+                updated_at_ms: Date.now(),
+                source: 'cli',
+                route: null,
+                submission_id: null,
+                failed: false,
+            },
+        ],
+        results: [],
+        ...overrides,
+    };
+}
+
+const PROJECT_STATE = projectState();
 
 function flush() {
     // Let the pairing -> store -> poll promise chain run its first
@@ -135,7 +143,13 @@ function makeHarness(fetchImpl, initialLocal = {}) {
     vm.runInContext(SRC, sandbox, { filename: 'background.js' });
     assert.ok(listener, 'background.js must register onMessage');
 
-    function send(message, sender = {}) {
+    // Default sender is an extension page (popup/options): the only
+    // caller allowed the all-projects `projects` payload. Content
+    // scripts must pass their own `url` to exercise the scoped path.
+    const EXTENSION_SENDER = {
+        url: 'chrome-extension://test-extension/popup.html',
+    };
+    function send(message, sender = EXTENSION_SENDER) {
         return new Promise((resolve) => {
             const keepOpen = listener(message, sender, resolve);
             if (keepOpen !== true) resolve(undefined);
@@ -340,10 +354,13 @@ test('in-flight response from a rotated-out pairing cannot overwrite the snapsho
     assert.equal(res.projects[0].projectId, 'bbbbbbbbbbbbbbbb');
 });
 
-test('non-v1 or future-dated projections are rejected as unreachable', async () => {
+test('non-v1, stale, or future-dated projections are rejected as unreachable', async () => {
     for (const bad of [
         { ...PROJECT_STATE, version: 2 },
         { ...PROJECT_STATE, generated_at_ms: Date.now() + 3600_000 },
+        // Older than STATE_PROJECTION_MAX_AGE_MS (5min): a responder
+        // replaying a cached snapshot must not be stamped reachable.
+        { ...PROJECT_STATE, generated_at_ms: Date.now() - 3600_000 },
         { ...PROJECT_STATE, project: { id: '' } },
         { version: 1 },
     ]) {
@@ -356,4 +373,172 @@ test('non-v1 or future-dated projections are rejected as unreachable', async () 
             `malformed projection must not be cached: ${JSON.stringify(bad).slice(0, 60)}`
         );
     }
+});
+
+// --- scoped atc-state-query (content-script senders) -----------------
+//
+// A content script must never receive the all-projects projection:
+// the service worker derives scope from the SENDER's tab URL, not
+// from message fields, and returns per-problem entries for the
+// sender's own contest/task only.
+
+const SCOPED_STATE = projectState({
+    project: { id: '0123456789abcdef', account: 'atcoder_user' },
+    activities: [
+        {
+            pid: 1,
+            seq: 0,
+            kind: 'test',
+            problem: 'abc350/abc350_a',
+            stage: 'running_cases',
+            progress: { done: 2, total: 4 },
+            active: true,
+            live: true,
+            started_at_ms: Date.now(),
+            updated_at_ms: Date.now(),
+            source: 'cli',
+            route: null,
+            submission_id: null,
+            failed: false,
+        },
+        {
+            pid: 2,
+            seq: 0,
+            kind: 'submit',
+            problem: 'otherc/otherc_a',
+            stage: 'judging',
+            progress: null,
+            active: true,
+            live: true,
+            started_at_ms: Date.now(),
+            updated_at_ms: Date.now(),
+            source: 'tui',
+            route: null,
+            submission_id: '999',
+            failed: false,
+        },
+    ],
+    results: [
+        {
+            problem: 'abc350/abc350_a',
+            contest: 'abc350',
+            task: 'abc350_a',
+            updated_at_ms: Date.now(),
+            test: { all_pass: true, updated_at_ms: Date.now(), cases: [] },
+            submits: [
+                {
+                    submission_id: '12345',
+                    verdict: 'AC',
+                    exec_ms: 12,
+                    route: 'extension_turnstile',
+                    language: 'Rust',
+                    url: 'https://atcoder.jp/contests/abc350/submissions/12345',
+                    elapsed_ms: 5,
+                    at_ms: Date.now(),
+                },
+            ],
+        },
+        {
+            problem: 'abc350/abc350_b',
+            contest: 'abc350',
+            task: 'abc350_b',
+            updated_at_ms: Date.now(),
+            test: null,
+            submits: [],
+        },
+        {
+            problem: 'otherc/otherc_a',
+            contest: 'otherc',
+            task: 'otherc_a',
+            updated_at_ms: Date.now(),
+            test: null,
+            submits: [],
+        },
+    ],
+});
+
+function contentSender(path) {
+    return { url: `https://atcoder.jp${path}`, tab: { id: 7 } };
+}
+
+test('content script on a task page gets only its own problem entries', async () => {
+    const h = makeHarness(stateFetch(200, SCOPED_STATE));
+    await pair(h);
+    const res = await h.send(
+        { type: 'atc-state-query' },
+        contentSender('/contests/abc350/tasks/abc350_a')
+    );
+    assert.equal(res.ok, true);
+    // No all-projects payload may leak to a content script.
+    assert.equal(res.projects, undefined);
+    assert.equal(res.scope.contest, 'abc350');
+    assert.equal(res.scope.task, 'abc350_a');
+    assert.equal(res.entries.length, 1);
+    const e = res.entries[0];
+    assert.equal(e.projectId, '0123456789abcdef');
+    assert.equal(e.account, 'atcoder_user');
+    assert.equal(e.reachable, true);
+    assert.equal(e.problems.length, 1);
+    assert.equal(e.problems[0].problem, 'abc350/abc350_a');
+    assert.equal(e.problems[0].submits[0].verdict, 'AC');
+    // Only the in-scope live activity survives; the other contest's
+    // TUI submit never leaves the service worker.
+    assert.equal(e.activities.length, 1);
+    assert.equal(e.activities[0].problem, 'abc350/abc350_a');
+    assert.ok(!JSON.stringify(res).includes('otherc'));
+    assert.ok(!JSON.stringify(res).includes(PAIRING.token));
+});
+
+test('content script on the task list sees the whole contest, not other contests', async () => {
+    const h = makeHarness(stateFetch(200, SCOPED_STATE));
+    await pair(h);
+    const res = await h.send(
+        { type: 'atc-state-query' },
+        contentSender('/contests/abc350/tasks')
+    );
+    assert.equal(res.scope.contest, 'abc350');
+    assert.equal(res.scope.task, null);
+    assert.equal(res.entries.length, 1);
+    const problems = res.entries[0].problems.map((p) => p.problem).sort();
+    assert.deepEqual([...problems], ['abc350/abc350_a', 'abc350/abc350_b']);
+    // The other contest's live activity is filtered out too.
+    assert.equal(res.entries[0].activities.length, 1);
+    assert.ok(!JSON.stringify(res).includes('otherc'));
+});
+
+test('non-contest and foreign-origin senders get an empty scope', async () => {
+    const h = makeHarness(stateFetch(200, SCOPED_STATE));
+    await pair(h);
+    for (const sender of [
+        contentSender('/contests'),
+        contentSender('/login'),
+        contentSender('/users/tourist'),
+        { url: 'https://evil.example/contests/abc350/tasks/abc350_a' },
+        { url: 'https://atcoder.jp.evil.example/contests/abc350' },
+        {},
+    ]) {
+        const res = await h.send({ type: 'atc-state-query' }, sender);
+        assert.equal(res.ok, true);
+        assert.equal(res.scope, null);
+        assert.equal(res.entries.length, 0);
+        assert.equal(res.projects, undefined);
+    }
+});
+
+test('message-body fields cannot widen a content script scope', async () => {
+    const h = makeHarness(stateFetch(200, SCOPED_STATE));
+    await pair(h);
+    const res = await h.send(
+        {
+            type: 'atc-state-query',
+            projectId: '0123456789abcdef',
+            contest: 'otherc',
+            task: 'otherc_a',
+        },
+        contentSender('/contests/abc350/tasks/abc350_a')
+    );
+    assert.equal(res.scope.contest, 'abc350');
+    assert.equal(res.scope.task, 'abc350_a');
+    assert.equal(res.entries.length, 1);
+    assert.ok(!JSON.stringify(res).includes('otherc'));
 });

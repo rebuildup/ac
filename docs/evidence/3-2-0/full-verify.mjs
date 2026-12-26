@@ -1,5 +1,15 @@
-const PORT = '9250';
-const FRAG = 'atc-state=41000.56426d9e8b50eeb38e64c8be96ba9bc8027cfb67d5585db5';
+// One-off live verification driver (kept for evidence reproducibility).
+// Usage: ATC_DEBUG_PORT=9250 ATC_STATE_FRAG='atc-state=<port>.<token>' \
+//        node full-verify.mjs
+// The pairing fragment is a live credential — always pass it at
+// runtime, never commit it.
+
+const PORT = process.env.ATC_DEBUG_PORT || '9250';
+const FRAG = process.env.ATC_STATE_FRAG;
+if (!FRAG) {
+    console.error('ATC_STATE_FRAG is required (e.g. atc-state=41000.<token>)');
+    process.exit(2);
+}
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 const j = (u, o) => fetch(u, o).then(r => r.json());
 
@@ -26,12 +36,14 @@ for (const ctx of contexts) {
 }
 console.log('iso ctx:', iso);
 if (iso) {
-  const d = await send('Runtime.evaluate', { expression: `(async()=>{const q=await new Promise(r=>chrome.runtime.sendMessage({type:'atc-state-query'},r));return {projects:(q&&q.projects||[]).map(p=>({id:p.projectId,reach:p.reachable,dataAt:p.dataAt,results:(p.state&&p.state.results||[]).length}))};})()`, contextId: iso, returnByValue: true, awaitPromise: true });
+  // Content scripts get the scoped `entries` payload, never `projects`.
+  const d = await send('Runtime.evaluate', { expression: `(async()=>{const q=await new Promise(r=>chrome.runtime.sendMessage({type:'atc-state-query'},r));return {scope:q&&q.scope, entries:(q&&q.entries||[]).map(e=>({id:e.projectId,reach:e.reachable,problems:(e.problems||[]).length,activities:(e.activities||[]).length}))};})()`, contextId: iso, returnByValue: true, awaitPromise: true });
   console.log('query:', JSON.stringify(d.result && d.result.value));
 }
 const main = await send('Runtime.evaluate', { expression: `JSON.stringify({vis:document.visibilityState, chips:[...document.querySelectorAll('.atc-rs')].map(x=>x.querySelector('.atc-rs-chip')?.textContent||'?')})`, returnByValue: true });
 console.log('page:', main.result.value);
 const shot = await send('Page.captureScreenshot', { format: 'png' });
-const { writeFileSync } = await import('node:fs');
+const { writeFileSync, mkdirSync } = await import('node:fs');
+mkdirSync('/tmp/atc-verify/shots', { recursive: true });
 writeFileSync('/tmp/atc-verify/shots/10-after-taskpage.png', Buffer.from(shot.data, 'base64'));
 ws.close();

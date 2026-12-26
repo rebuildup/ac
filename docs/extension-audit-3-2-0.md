@@ -108,3 +108,41 @@ bridge の視覚的ステータスだが、現行は**全 atcoder.jp ページ�
   独自 SSOT を作らない。
 - #597: login 壁 NOT_RUN 項目（submissions 色分け・standings 系・
   言語ボタン・結果通知の実通知）は実アカウント受入で検証。
+
+## 3.2.0 での解消状況（最終監査対応）
+
+上表の実測値・NOT_RUN 区分は計測時点の記録としてそのまま保持する。
+以下は本監査の指摘が出荷コードでどう解消されたかの対応表であり、
+未実測項目を PASS とは記録しない。
+
+- **pill 撤去（補足・#857）**: `#atc-status-pill` は削除済み。
+  常時面は toolbar badge（cookie 状態 + auth 操作の
+  counterpart タブ限定）と action popup。ページ常設の atc 状態は
+  `run-status` module の `<details>` chip のみで、live project が
+  ある間・対象 contest/task の範囲でのみ描画する。
+- **スコープ過剰（横断所見・#859）**: 全 module の catalog
+  `urlPrefixes` を関連パスへ限定済み（contract test で空 prefix
+  を禁止）。contests index・login 画面では module DOM を注入
+  しないことを実ページで確認。
+- **問題ナビ統合（#859）**: dropdown-tasks + all-open は
+  `problem-nav` 1 module に統合（`mode: list|list-open`、
+  legacy settings は `normalize` で一度だけ移行）。明示クリック
+  のみ複数タブ・20 件 cap・部分失敗ラベル・OFF→ON stale guard
+  の契約は contract/race test で維持。
+- **editorials 明示操作（#859）**: viewport 自動取得を撤去し、
+  per-link「解説を表示」明示クリック時のみ fetch/展開。
+  `scripts/extension/modules.mjs` の live probe も明示クリック
+  駆動に更新済み。
+- **状態 projection scope（#860）**: `/state` は read-only
+  `state_token`（`/auth/*` には不届）と service token を分離。
+  `atc-state-query` は sender の origin/contest/task に scope
+  した entries のみを返し、popup は全 project の明示選択面。
+  `generated_at_ms` の鮮度下限・schema 検査・ambiguous 抑止を
+  contract test で固定。実ブラウザ遷移は
+  [evidence/3-2-0/state-trace.mjs](evidence/3-2-0/state-trace.mjs)
+  の 16 項 machine-judged check（正負両方、失敗時 nonzero）で
+  実測。
+- **通知 identity（#859/#860）**: result-notifier の確定通知は
+  `(contest, submission_id, verdict)` を page `localStorage`
+  ledger で claim し、複数タブの二重 toast を防止
+  （`navigator.locks` 直列化）。

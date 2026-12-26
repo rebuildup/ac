@@ -696,6 +696,11 @@ async function statePairingCurrent(pairing) {
 // the future means a bogus or misbound responder — reject it like a
 // malformed body rather than stamping it "reachable".
 const STATE_CLOCK_SKEW_MS = 60 * 1000;
+// Lower bound for `generated_at_ms`: the bridge computes the
+// projection per request, so a legit timestamp is ~now. A responder
+// replaying an old snapshot must not be stamped reachable — the
+// upper-bound skew check alone let arbitrarily stale projections in.
+const STATE_PROJECTION_MAX_AGE_MS = 5 * 60 * 1000;
 
 function stateProjectionUsable(state) {
     if (!state || typeof state !== 'object') return false;
@@ -705,9 +710,11 @@ function stateProjectionUsable(state) {
         return false;
     }
     const generated = state.generated_at_ms;
+    const now = Date.now();
     if (
         !Number.isFinite(generated) ||
-        generated > Date.now() + STATE_CLOCK_SKEW_MS
+        generated > now + STATE_CLOCK_SKEW_MS ||
+        generated < now - STATE_PROJECTION_MAX_AGE_MS
     ) {
         return false;
     }
@@ -858,12 +865,9 @@ async function stateLoop(pairing) {
     }
 }
 
-// `atc-state-query` → latest snapshots, deduplicated by projectId
-// (several pairings can front the same project; freshest wins).
-// Optional `projectId` scopes the answer to one project. Never
-// includes tokens, ports, or paths — only what /state itself
-// already exposes plus reachability metadata.
-function stateQuery(sendResponse, projectId) {
+// Dedupes cached snapshots by projectId (several pairings can front
+// the same project; freshest dataAt wins).
+function dedupeStateProjects(projectId) {
     const byProject = new Map();
     for (const entry of stateCache.values()) {
         if (!entry.projectId) continue;
@@ -885,7 +889,83 @@ function stateQuery(sendResponse, projectId) {
             });
         }
     }
-    sendResponse({ ok: true, projects: [...byProject.values()] });
+    return byProject;
+}
+
+// `atc-state-query` from an extension page (popup/options) → latest
+// snapshots, deduplicated by projectId. This is the ONLY caller that
+// sees every paired project — it is the explicit project-selection
+// surface. Never includes tokens, ports, or paths.
+function stateQuery(sendResponse, projectId) {
+    sendResponse({
+        ok: true,
+        projects: [...dedupeStateProjects(projectId).values()],
+    });
+}
+
+// `atc-state-query` from a content script → scoped projection only.
+// The scope is derived from the SENDER's tab URL (never from the
+// message body, which a compromised content context could lie
+// about): only problems inside the sender's own contest — and, on a
+// task page, only that task — are returned, as per-problem entries
+// carrying account/reachability/dataAt plus live activities. Other
+// projects' unrelated work never leaves the service worker.
+function scopedStateQuery(sendResponse, scope) {
+    const entries = [];
+    for (const p of dedupeStateProjects(null).values()) {
+        const state = p.state;
+        if (!state || typeof state !== 'object') continue;
+        const account =
+            state.project && typeof state.project.account === 'string'
+                ? state.project.account
+                : null;
+        const problems = [];
+        const results = Array.isArray(state.results) ? state.results : [];
+        for (const r of results) {
+            if (!r || r.contest !== scope.contest) continue;
+            if (scope.task && r.task !== scope.task) continue;
+            problems.push(r);
+        }
+        const taskKey = scope.task ? `${scope.contest}/${scope.task}` : null;
+        const activities = (Array.isArray(state.activities) ? state.activities : [])
+            .filter(
+                (a) =>
+                    a &&
+                    typeof a.problem === 'string' &&
+                    a.problem.startsWith(`${scope.contest}/`) &&
+                    (!taskKey || a.problem === taskKey)
+            );
+        if (problems.length === 0 && activities.length === 0) continue;
+        entries.push({
+            projectId: p.projectId,
+            account,
+            reachable: p.reachable,
+            dataAt: p.dataAt ?? null,
+            problems,
+            activities,
+        });
+    }
+    sendResponse({ ok: true, scope, entries });
+}
+
+// Extracts the contest/task scope a sender is allowed to see, from
+// its own URL. Returns null for non-AtCoder or non-contest pages.
+function senderScope(senderUrl) {
+    let u;
+    try {
+        u = new URL(senderUrl);
+    } catch {
+        return null;
+    }
+    if (u.origin !== 'https://atcoder.jp') {
+        return null;
+    }
+    const cm = /^\/contests\/([^/]+)/.exec(u.pathname);
+    if (!cm) {
+        return null;
+    }
+    const tm = /^\/contests\/[^/]+\/tasks\/([^/?#]+)/.exec(u.pathname);
+    return { contest: cm[1], task: tm ? tm[1] : null };
 }
 
 async function atcoderTabId() {
@@ -1525,9 +1605,25 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         return false;
     }
     if (message.type === 'atc-state-query') {
-        const projectId =
-            typeof message.projectId === 'string' ? message.projectId : null;
-        stateQuery(sendResponse, projectId);
+        const senderUrl =
+            (_sender && (_sender.url || (_sender.tab && _sender.tab.url))) ||
+            '';
+        if (senderUrl.startsWith('chrome-extension://')) {
+            // Extension pages (popup/options) are the explicit
+            // all-projects selection surface.
+            const projectId =
+                typeof message.projectId === 'string' ? message.projectId : null;
+            stateQuery(sendResponse, projectId);
+        } else {
+            const scope = senderScope(senderUrl);
+            if (!scope) {
+                // Non-contest AtCoder pages (or non-AtCoder senders)
+                // get an empty scope — never the full projection.
+                sendResponse({ ok: true, scope: null, entries: [] });
+            } else {
+                scopedStateQuery(sendResponse, scope);
+            }
+        }
         return false;
     }
     return false;

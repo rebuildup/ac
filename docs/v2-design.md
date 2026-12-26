@@ -463,10 +463,15 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
   制限を行う。
 - **拡張機能側の視覚的ステータス**: 常時の状態面は toolbar
   badge と action popup(セッション連携・submit pairing・
-  module 有効数・設定への導線)に置く。AtCoder ページ上には
-  bridge 動作中(Turnstile mint)だけ一時的な toast を出し、
-  「待機」「未連携」をページへ常設しない。atc 側の CLI/TUI
-  出力だけに状態を依存させない。
+  module 有効数・設定への導線)に置く。bridge の認証操作
+  (Turnstile mint・session import)の進行は操作を始めた
+  counterpart タブの toolbar badge で示し、ページへ常設の
+  待機表示は置かない。AtCoder ページ上の atc 実行状態は
+  `run-status` module のコンパクト chip(タスクページは題名
+  セル内、タスク一覧は問題行)として、bridge に live な
+  project が存在する間だけ描画する。「待機」「未連携」を
+  ページへ常設しない。atc 側の CLI/TUI 出力だけに状態を
+  依存させない。
 - **MV3 Service Worker スリープ対策**: `http://127.0.0.1:<port>` への
   `fetch` は `host_permissions` が効く **Service Worker
   (`background.js`)** が担う(content script からのクロスオリジン
@@ -485,9 +490,13 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
 `.atc/activities/`・`.atc/results/` が唯一の SSOT であり、
 ブラウザ側に独自の状態を書き込む経路は作らない。
 
-- **提供経路**: 既存の loopback bridge に `GET /state` を追加する
-  (service token 認証、`/health` 以外の全 endpoint と同じ
-  Host/Origin/Bearer 検査)。応答は whitelist 投影
+- **提供経路**: 既存の loopback bridge に `GET /state` を追加する。
+  認証は service token とは別の read-only `state_token`
+  (`bridge.json` に併記、同じく bridge 再起動を跨いで再利用)
+  で、`GET /state` は state token または service token を
+  受け、`/auth/*` は service token のみを要求する
+  (state-view credential 単独では auth route に届かない)。
+  応答は whitelist 投影
   (`activity::projection`)で、`project.id`(workspace root の
   canonical path への FNV-1a/64、不透明・安定)、
   `generated_at_ms`、`activities[]`(kind/problem/phase/active/
@@ -517,6 +526,23 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
   対応不能時は unknown/選択提示に留める(推測で結合しない)。
   ローカル sample PASS は公式判定ではなく、公式 verdict は
   `submits[].submission_id` を持つ記録にのみ対応する。
+- **consumer 側の scope**: content script は URL fragment の
+  `#atc-state=<port>.<state_token>` で read-only pairing を
+  登録する(SW が `/state` を poll して snapshot を保持)。
+  `atc-state-query` への応答は sender の URL から導出した
+  scope に限定する: `https://atcoder.jp/contests/<id>` 以降の
+  ページのみ contest(+task)を指定でき、popup/options などの
+  extension page は全 project の選択面として全件を受け取る。
+  content script には `{projectId, account, reachable, dataAt,
+  problems, activities}` の per-problem entries のみを返し、
+  他 project の無関係な作業は SW の外に出さない。同一 problem
+  を複数 reachable project が claim する場合は ambiguous とし
+  chip を出さない(推測で結合しない)。`generated_at_ms` が
+  許容鮮度(5 分)を外れる projection は live state として
+  使わない。`run-status` module は live job・サンプル・
+  公式判定を別セクションで表示し、`submission_id` を判定と
+  混同しない。popup は開いている間 4 秒間隔で再 query し、
+  明示的な project 選択を必須とする(自動推測しない)。
 - **通知 identity**: `result-notifier` の確定通知は
   `(contest, submission_id, verdict)` を共通 event identity とし、
   `chrome.storage.local` ではなくページ `localStorage` の共有

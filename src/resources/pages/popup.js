@@ -197,10 +197,53 @@ function currentTask(url) {
 
 let runStateProjects = [];
 let selectedProjectId = null;
+let runStateProjectsSig = null;
 
 function selectedProject() {
     if (runStateProjects.length === 1) return runStateProjects[0];
     return runStateProjects.find((p) => p.projectId === selectedProjectId) || null;
+}
+
+// Rebuilds the project <select> only when the paired-project set
+// actually changed — a periodic refresh must not steal focus or
+// reset an open dropdown while the user is picking.
+function renderProjectSelect() {
+    const row = document.getElementById('project-row');
+    const select = document.getElementById('project-select');
+    if (!row || !select) return;
+    const sig = runStateProjects.map((p) => p.projectId).join(',');
+    if (sig === runStateProjectsSig) return;
+    runStateProjectsSig = sig;
+    if (runStateProjects.length > 1) {
+        row.hidden = false;
+        select.textContent = '';
+        for (const p of runStateProjects) {
+            const opt = document.createElement('option');
+            opt.value = p.projectId;
+            const account =
+                p.state && p.state.project && p.state.project.account;
+            opt.textContent = account
+                ? `${account} (${p.projectId.slice(0, 6)})`
+                : `project ${p.projectId.slice(0, 6)}`;
+            select.appendChild(opt);
+        }
+        if (!runStateProjects.some((p) => p.projectId === selectedProjectId)) {
+            // Multiple projects: require an explicit pick — never
+            // guess which workspace the user means.
+            selectedProjectId = null;
+            const placeholder = document.createElement('option');
+            placeholder.value = '';
+            placeholder.textContent = '選択してください';
+            select.insertBefore(placeholder, select.firstChild);
+            select.value = '';
+        } else {
+            select.value = selectedProjectId;
+        }
+    } else {
+        row.hidden = true;
+        selectedProjectId =
+            runStateProjects.length === 1 ? runStateProjects[0].projectId : null;
+    }
 }
 
 function renderRunStateBody() {
@@ -305,39 +348,7 @@ async function renderRunState() {
     const res = await sendRuntime({ type: 'atc-state-query' });
     runStateProjects =
         res && res.ok && Array.isArray(res.projects) ? res.projects : [];
-
-    const row = document.getElementById('project-row');
-    const select = document.getElementById('project-select');
-    if (runStateProjects.length > 1 && row && select) {
-        row.hidden = false;
-        select.textContent = '';
-        for (const p of runStateProjects) {
-            const opt = document.createElement('option');
-            opt.value = p.projectId;
-            const account =
-                p.state && p.state.project && p.state.project.account;
-            opt.textContent = account
-                ? `${account} (${p.projectId.slice(0, 6)})`
-                : `project ${p.projectId.slice(0, 6)}`;
-            select.appendChild(opt);
-        }
-        if (!runStateProjects.some((p) => p.projectId === selectedProjectId)) {
-            // Multiple projects: require an explicit pick — never
-            // guess which workspace the user means.
-            selectedProjectId = null;
-            const placeholder = document.createElement('option');
-            placeholder.value = '';
-            placeholder.textContent = '選択してください';
-            select.insertBefore(placeholder, select.firstChild);
-            select.value = '';
-        } else {
-            select.value = selectedProjectId;
-        }
-    } else if (row) {
-        row.hidden = true;
-        selectedProjectId =
-            runStateProjects.length === 1 ? runStateProjects[0].projectId : null;
-    }
+    renderProjectSelect();
     renderRunStateBody();
 }
 
@@ -346,6 +357,13 @@ document.addEventListener('DOMContentLoaded', () => {
     renderRunState().catch((error) =>
         console.warn('[atc-popup] runstate render failed', error)
     );
+    // The popup is a live view, not a snapshot: refresh while open so
+    // a run starting/finishing or a bridge disconnecting shows up
+    // without reopening. 4s tracks the SW's 3s /state poll.
+    const runStateTimer = setInterval(() => {
+        renderRunState().catch(() => {});
+    }, 4000);
+    window.addEventListener('pagehide', () => clearInterval(runStateTimer));
     const select = document.getElementById('project-select');
     if (select) {
         select.addEventListener('change', () => {
