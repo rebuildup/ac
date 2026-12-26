@@ -90,7 +90,13 @@ nvim abc350/src/a.rs
 ```sh
 atc test abc350_a
 atc test abc350_a --case 1
+atc test abc350_a --verbose
+atc test abc350_a --list
 ```
+
+失敗した各ケースには入力・期待出力・実際の出力と再実行コマンドが表示されます。
+`--case 1` は成功時も `dbg!` などの標準エラーを表示し、`--verbose` は全ケースを詳しく表示します。
+`--list` はビルドや実行をせず入出力例を確認します。表示が省略された場合は、表示されたコマンドに従って `--json` で全文を取得できます。
 
 コンテスト全体を準備するには `atc join abc350` を使います。次のコンテストも同じ場所で `atc join abc351` と実行できます。
 

@@ -11,6 +11,7 @@ use std::fmt;
 pub struct AppError {
     code: i32,
     message: String,
+    browser_url: Option<String>,
 }
 
 impl AppError {
@@ -20,6 +21,7 @@ impl AppError {
         Self {
             code: 1,
             message: message.into(),
+            browser_url: None,
         }
     }
 
@@ -29,7 +31,22 @@ impl AppError {
         Self {
             code: 2,
             message: message.into(),
+            browser_url: None,
         }
+    }
+
+    pub(crate) fn context(mut self, prefix: &str) -> Self {
+        self.message = format!("{prefix}: {}", self.message);
+        self
+    }
+
+    pub(crate) fn with_browser_url(mut self, url: String) -> Self {
+        self.browser_url = Some(url);
+        self
+    }
+
+    pub(crate) fn browser_url(&self) -> Option<&str> {
+        self.browser_url.as_deref()
     }
 
     /// Exit code carried by this error.
@@ -41,7 +58,11 @@ impl AppError {
 
 impl fmt::Display for AppError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)
+        f.write_str(&self.message)?;
+        if let Some(url) = &self.browser_url {
+            write!(f, "\n{url}")?;
+        }
+        Ok(())
     }
 }
 

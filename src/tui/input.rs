@@ -243,6 +243,17 @@ fn handle_overlay_key(state: &mut AppState, project: &WorkspaceRoot, key: KeyEve
         } => contests::handle(state, key, section, item, input),
         Overlay::Profile { tab, item, input } => profile::handle(state, key, tab, item, input),
         Overlay::SubmitConfirm => submit_key(state, key),
+        Overlay::SubmitFeedback { browser_url, .. } => match key.code {
+            KeyCode::Esc => state.overlay = Overlay::None,
+            KeyCode::Char('o') => {
+                if let Some(url) = browser_url {
+                    if let Err(err) = crate::browser::open_url(&url) {
+                        state.push_toast(ToastKind::Error, err.to_string());
+                    }
+                }
+            }
+            _ => {}
+        },
         Overlay::Doctor | Overlay::Help => {
             if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
                 state.overlay = Overlay::None;

@@ -25,6 +25,8 @@ pub enum UiMsg {
         /// Message text.
         text: String,
     },
+    /// Submission stopped or needs an official-page check.
+    SubmitFailed(crate::error::AppError),
     /// `atc doctor` rows for the diagnostics modal.
     DoctorDone(Vec<commands::doctor::Check>),
 }
@@ -145,6 +147,9 @@ pub fn spawn(project: WorkspaceRoot, job: Job, tx: Sender<UiMsg>) {
                         text: format!("{label} finished"),
                     },
                 ),
+                Ok(Err(err)) if matches!(job, Job::Submit { .. }) => {
+                    send(&tx, UiMsg::SubmitFailed(err));
+                }
                 Ok(Err(err)) => send(
                     &tx,
                     UiMsg::Toast {
@@ -168,10 +173,7 @@ fn send(tx: &Sender<UiMsg>, msg: UiMsg) {
     let _ = tx.send(msg);
 }
 
-/// Routes a command-core notice to the UI: route explanations and
-/// the `#atc-turnstile=` wake URL also land in the activity notice,
-/// which clears on finish — surface pairing URLs and warnings as
-/// toasts so the TUI user actually sees them.
+/// Routes command-core notices and warnings to the UI.
 fn forward_note(tx: &Sender<UiMsg>, note: &str) {
     if note.contains("http") || note.starts_with("warning") {
         send(
@@ -234,7 +236,7 @@ fn run_job(project: &WorkspaceRoot, job: &Job, tx: &Sender<UiMsg>) -> crate::err
                         tx,
                         UiMsg::Toast {
                             kind: ToastKind::Info,
-                            text: format!("login pairing URL: {url}"),
+                            text: format!("private login pairing URL (do not share): {url}"),
                         },
                     );
                 },

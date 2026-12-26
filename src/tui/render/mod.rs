@@ -50,6 +50,19 @@ pub(crate) fn render(frame: &mut Frame, state: &AppState) -> Rects {
         Overlay::Contests { .. } => contests::render(frame, area, &mut rects, state, &theme),
         Overlay::Profile { .. } => profile::render(frame, area, &mut rects, state, &theme),
         Overlay::SubmitConfirm => modals::render_submit(frame, area, state, &theme),
+        Overlay::SubmitFeedback {
+            message,
+            browser_url,
+        } => {
+            modals::render_submit_feedback(
+                frame,
+                area,
+                state,
+                &theme,
+                message,
+                browser_url.is_some(),
+            );
+        }
         Overlay::Doctor => modals::render_doctor(frame, area, state, &theme),
         Overlay::Help => modals::render_help(frame, area, state, &theme),
         Overlay::None => {}

@@ -31,13 +31,16 @@ pub fn run(dir: Option<PathBuf>, json: bool) -> Result<()> {
     emit(json, &value, || {
         if outcome.created {
             println!("initialized atc workspace at {}", outcome.root.display());
-            println!("next: atc doctor && atc login");
         } else {
             println!(
                 "atc workspace already present at {}",
                 outcome.root.display()
             );
         }
+        println!("from the workspace directory:");
+        println!("  atc doctor          check your setup");
+        println!("  atc join abc350_a   start a practice problem without signing in");
+        println!("  atc extension      export the browser extension for login");
     });
     Ok(())
 }

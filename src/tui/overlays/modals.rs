@@ -170,6 +170,34 @@ pub(crate) fn render_submit(frame: &mut Frame, area: Rect, state: &AppState, the
     );
 }
 
+/// Keeps the recovery instructions visible until dismissed.
+pub(crate) fn render_submit_feedback(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    theme: &Theme,
+    message: &str,
+    can_open: bool,
+) {
+    let inner = panel(frame, area, state, theme, "submit", 80, 15);
+    let rows = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
+    frame.render_widget(
+        Paragraph::new(message)
+            .style(theme.primary())
+            .wrap(Wrap { trim: true }),
+        rows[0],
+    );
+    let actions = if can_open {
+        "o: open official page · Esc: close"
+    } else {
+        "Esc: close"
+    };
+    frame.render_widget(
+        Paragraph::new(actions).alignment(Alignment::Center),
+        rows[1],
+    );
+}
+
 /// Doctor diagnostics modal: rows pushed by the `Job::Doctor`
 /// worker via `UiMsg::DoctorDone`.
 pub(crate) fn render_doctor(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
