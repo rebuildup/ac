@@ -234,6 +234,49 @@ fn serve_script(statuses: Vec<u16>) -> (String, std::sync::mpsc::Receiver<usize>
     (format!("http://{addr}/"), rx)
 }
 
+#[test]
+fn authentication_without_a_saved_session_prompts_first_login_without_a_request() {
+    let (_dir, project) = temp_project();
+    let (url, requests) = serve_script(vec![200]);
+    let client = Client::with_settings_url(project, url);
+    let error = client.ensure_authenticated().expect_err("no saved session");
+    assert_eq!(error.code(), 1);
+    assert_eq!(
+        error.to_string(),
+        "not logged in to AtCoder; run `atc login` first"
+    );
+    assert!(matches!(
+        requests.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty)
+    ));
+    client.check_session().expect("fixture remains available");
+}
+
+#[test]
+fn authentication_distinguishes_a_valid_saved_session_from_an_expired_one() {
+    let (_dir, project) = temp_project();
+    crate::state::save_new_session(
+        &project,
+        "stored-cookie",
+        &CredentialBase {
+            had_session: false,
+            generation: None,
+        },
+    )
+    .expect("seed")
+    .expect("commit");
+    let valid = Client::with_settings_url(project.clone(), serve_once(200, None, None));
+    valid.ensure_authenticated().expect("valid session");
+
+    let expired = Client::with_settings_url(project, serve_once(302, None, Some("/login")));
+    let error = expired.ensure_authenticated().expect_err("expired session");
+    assert_eq!(error.code(), 1);
+    assert_eq!(
+        error.to_string(),
+        "AtCoder session expired; run `atc login` again"
+    );
+}
+
 /// A `GET` that hits 429/5xx retries with backoff and returns the
 /// first healthy response.
 #[test]

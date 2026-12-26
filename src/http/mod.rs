@@ -245,23 +245,27 @@ impl Client {
         Ok((state, response))
     }
 
-    /// Ensures an authenticated session; `Anonymous` maps to a
-    /// user-fixable "run atc login" error.
+    /// Ensures an authenticated session, checking the server only
+    /// when the workspace has a saved credential.
     ///
     /// # Errors
     ///
     /// [`AppError::usage`] when not authenticated.
     pub fn ensure_authenticated(&self) -> Result<()> {
-        match self.auth_state() {
-            AuthState::Authenticated => Ok(()),
-            AuthState::Unknown | AuthState::Anonymous => match self.check_session() {
-                Ok((AuthState::Authenticated, _)) => Ok(()),
-                Ok(_) => Err(AppError::usage(
-                    "not logged in to AtCoder; run `atc login` first",
-                )),
-                Err(err) => Err(err),
-            },
+        if self.auth_state() == AuthState::Authenticated {
+            return Ok(());
         }
+        let had_session = self
+            .base
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .had_session;
+        if had_session && self.check_session()?.0 == AuthState::Authenticated {
+            return Ok(());
+        }
+        Err(AppError::usage(
+            "not logged in to AtCoder; run `atc login` first",
+        ))
     }
 
     /// Verifies a `REVEL_SESSION` candidate against `/settings` and,
