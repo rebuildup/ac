@@ -400,32 +400,31 @@ impl AppState {
             let mut inputs: Vec<std::path::PathBuf> = paths
                 .iter()
                 .filter(|p| {
-                    p.file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.to_ascii_lowercase().ends_with(".in"))
+                    p.is_file()
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.to_ascii_lowercase().ends_with(".in"))
                 })
                 .cloned()
                 .collect();
             inputs.sort_by(|a, b| compare_case_inputs(a, b));
-            let test_cases = self
-                .results
-                .get(&key)
-                .and_then(|r| r.test.as_ref())
-                .map(|t| &t.cases);
             for (index, input) in inputs.iter().enumerate() {
                 let n = index + 1;
                 let expected = crate::commands::test::cases::expected_for(input, &paths)
                     .unwrap_or_else(|| input.with_extension("out"));
-                let result = test_cases.and_then(|cs| cs.iter().find(|c| c.case == n));
                 cases.push(CaseIo {
                     case: n,
+                    input_file: input
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned(),
                     input: fs::read_to_string(input)
                         .map(|t| preview(&t))
                         .unwrap_or_default(),
                     expected: fs::read_to_string(&expected)
                         .map(|t| preview(&t))
                         .unwrap_or_default(),
-                    actual: result.map_or_else(String::new, |c| preview(&c.actual)),
                 });
             }
         }
