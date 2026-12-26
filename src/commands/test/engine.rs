@@ -16,7 +16,7 @@ use crate::state::WorkspaceRoot;
 use crate::workspace::ProblemRef;
 
 use super::SkippedTarget;
-use super::build::build_problem;
+use super::build::{BuiltBin, DependencyArtifacts, build_problem};
 use super::run::{CaseTiming, run_case};
 use super::{cases, report};
 
@@ -123,8 +123,24 @@ pub(super) fn millis(duration: Duration) -> u64 {
 pub(super) struct Progress<'a> {
     pub started: Instant,
     pub phase: &'a (dyn Fn(&str) + Sync),
+    pub note: &'a dyn Fn(&str),
     pub started_target: &'a dyn Fn(&ProblemRef),
     pub finished_target: &'a dyn Fn(&[CaseReport]),
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct DependencyBuild {
+    problem: String,
+    #[serde(flatten)]
+    artifacts: DependencyArtifacts,
+    preparation_note: Option<String>,
+}
+
+pub(super) struct Execution {
+    pub cases: Vec<CaseReport>,
+    pub skipped: Vec<SkippedTarget>,
+    pub timing: TestTiming,
+    pub dependencies: Vec<DependencyBuild>,
 }
 
 /// Build and run each target before building the next so a slow
@@ -137,11 +153,12 @@ pub(super) fn execute(
     workers: usize,
     profile: &str,
     progress: &Progress<'_>,
-) -> Result<(Vec<CaseReport>, Vec<SkippedTarget>, TestTiming)> {
+) -> Result<Execution> {
     let phase = progress.phase;
     let multi = targets.len() > 1;
     let (case_sets, skipped) = cases::collect_all_cases(&targets, only_case, multi, phase)?;
     let mut reports = Vec::new();
+    let mut dependencies = Vec::new();
     let mut build_time = Duration::ZERO;
     let mut run_time = Duration::ZERO;
     let first_verdict = OnceLock::new();
@@ -153,7 +170,20 @@ pub(super) fn execute(
         let build = build_problem(root, &problem, profile);
         build_time += build_started.elapsed();
         let result = match build {
-            Ok((exe, _lock)) => {
+            Ok(BuiltBin {
+                executable,
+                lock: _lock,
+                dependencies: artifacts,
+                preparation_note,
+            }) => {
+                if let Some(note) = &preparation_note {
+                    (progress.note)(&format!("warning: {}: {note}", problem.display()));
+                }
+                dependencies.push(DependencyBuild {
+                    problem: problem.key(),
+                    artifacts,
+                    preparation_note,
+                });
                 let jobs = cases
                     .into_iter()
                     .enumerate()
@@ -161,7 +191,7 @@ pub(super) fn execute(
                         Ok(CaseJob {
                             problem: problem.clone(),
                             case: only_case.unwrap_or(index + 1),
-                            exe: exe.clone(),
+                            exe: executable.clone(),
                             input,
                             expected: fs::read_to_string(&expected)
                                 .map_err(|e| io(&expected, e))?,
@@ -183,10 +213,11 @@ pub(super) fn execute(
         reports.extend(result);
     }
 
-    Ok((
-        reports,
+    Ok(Execution {
+        cases: reports,
         skipped,
-        TestTiming {
+        dependencies,
+        timing: TestTiming {
             build_ms: millis(build_time),
             run_ms: millis(run_time),
             total_ms: millis(progress.started.elapsed()),
@@ -194,7 +225,7 @@ pub(super) fn execute(
                 .get()
                 .map(|first| millis(*first - progress.started)),
         },
-    ))
+    })
 }
 
 fn compile_errors(

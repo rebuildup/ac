@@ -12,8 +12,9 @@ use crate::error::{AppError, Result, io};
 use crate::workspace::scope::{require_root, scope_here, select_problem};
 use crate::workspace::{Scope, ScopeKind};
 
-use super::build::{build_bin, build_problem, cargo_output};
+use super::build::{DependencyArtifacts, build_bin, build_problem, cargo_output};
 use super::engine::millis;
+use super::preparation_cache::{Destination, Preparation};
 
 #[derive(Debug, Serialize)]
 pub(crate) struct Prepared {
@@ -21,28 +22,37 @@ pub(crate) struct Prepared {
     pub profile: Option<String>,
     pub dependencies_only: bool,
     pub elapsed_ms: u64,
+    artifacts: Option<DependencyArtifacts>,
+    note: Option<String>,
 }
 
 impl std::fmt::Display for Prepared {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if let Some(profile) = &self.profile {
-            let target = if self.dependencies_only {
-                "competition dependencies"
+            if let Some(artifacts) = self.artifacts {
+                write!(
+                    out,
+                    "prepared {} ({profile}) in {} ms · Cargo fresh {} · rebuilt {}",
+                    self.target, self.elapsed_ms, artifacts.fresh, artifacts.rebuilt
+                )?;
             } else {
-                &self.target
-            };
-            write!(
-                out,
-                "prepared {} ({profile}) in {} ms",
-                target, self.elapsed_ms
-            )
+                write!(
+                    out,
+                    "prepared {} ({profile}) in {} ms",
+                    self.target, self.elapsed_ms
+                )?;
+            }
         } else {
             write!(
                 out,
                 "fetched dependencies for {} in {} ms",
                 self.target, self.elapsed_ms
-            )
+            )?;
         }
+        if let Some(note) = &self.note {
+            write!(out, " · {note}")?;
+        }
+        Ok(())
     }
 }
 
@@ -69,52 +79,44 @@ pub(crate) fn prepare(
     let profile = cargo_profile(&config.build_profile);
     if !dependencies_only {
         let problem = select_problem(scope, selector)?;
-        build_problem(&scope.root, &problem, profile)?;
+        let built = build_problem(&scope.root, &problem, profile)?;
         return Ok(Prepared {
             target: problem.display(),
             profile: Some(profile.to_owned()),
             dependencies_only,
             elapsed_ms: millis(started.elapsed()),
+            artifacts: None,
+            note: built.preparation_note,
         });
     }
 
-    let template = scope.root.atc_dir().join("prepare");
-    let template_manifest = template.join("Cargo.toml");
     if selector.is_none() && matches!(scope.kind, ScopeKind::Collection) {
-        scope.root.check_state_path(&template_manifest)?;
-        if template_manifest.is_file() {
-            build_bin(&scope.root, &template, profile, "atc-prepare")?;
-            return Ok(Prepared {
-                target: template.display().to_string(),
-                profile: Some(profile.to_owned()),
-                dependencies_only,
-                elapsed_ms: millis(started.elapsed()),
-            });
-        }
+        return prepare_collection(&scope.root, profile, started);
     }
 
     let dir = if let Some(selector) = selector {
         select_problem(scope, Some(selector))?.package
     } else {
         match &scope.kind {
-            ScopeKind::Collection => scope.root.root.clone(),
+            ScopeKind::Collection => unreachable!("handled collection preparation"),
             ScopeKind::Contest(contest) | ScopeKind::Problem { contest, .. } => contest.dir.clone(),
         }
     };
     let manifest = dir.join("Cargo.toml");
     scope.root.check_state_path(&manifest)?;
     if !manifest.is_file() {
-        if selector.is_none() && matches!(scope.kind, ScopeKind::Collection) {
-            return fetch_official(&scope.root, started);
-        }
         return Err(AppError::usage(
             "no Cargo.toml here; specify a joined problem or run dependency preparation from the workspace root",
         ));
     }
-    fetch(&dir, dir.display().to_string(), false, started)
+    fetch(&dir, dir.display().to_string(), false, started, None)
 }
 
-fn fetch_official(root: &crate::state::WorkspaceRoot, started: Instant) -> Result<Prepared> {
+fn prepare_collection(
+    root: &crate::state::WorkspaceRoot,
+    profile: &str,
+    started: Instant,
+) -> Result<Prepared> {
     let (env, description) = crate::rust_env::for_preparation(root)?;
     let cache = root.atc_dir().join("cache");
     root.check_state_path(&cache)?;
@@ -129,10 +131,43 @@ fn fetch_official(root: &crate::state::WorkspaceRoot, started: Instant) -> Resul
     fs::create_dir(&src).map_err(|error| io(&src, error))?;
     let main = src.join("main.rs");
     fs::write(&main, b"fn main() {}\n").map_err(|error| io(&main, error))?;
-    fetch(&dir, description, true, started)
+    crate::commands::doctor::check_rust_override(&dir)?;
+    let destination = Destination::inspect(root, &dir, true)?;
+    if destination.outputs_into(staging.path()) {
+        return fetch(
+            &dir,
+            description,
+            true,
+            started,
+            Some("Cargo output is inside the temporary package; compilation would not survive preparation".to_owned()),
+        );
+    }
+    let built = build_bin(
+        root,
+        &dir,
+        profile,
+        "atc-preparation",
+        destination.target_override(),
+        true,
+    )?;
+    Preparation::save(root, &dir, profile, destination)?;
+    Ok(Prepared {
+        target: format!("competition dependencies for {description}"),
+        profile: Some(profile.to_owned()),
+        dependencies_only: true,
+        elapsed_ms: millis(started.elapsed()),
+        artifacts: Some(built.dependencies),
+        note: None,
+    })
 }
 
-fn fetch(dir: &Path, target: String, locked: bool, started: Instant) -> Result<Prepared> {
+fn fetch(
+    dir: &Path,
+    target: String,
+    locked: bool,
+    started: Instant,
+    note: Option<String>,
+) -> Result<Prepared> {
     let mut command = Command::new("cargo");
     command.arg("fetch").current_dir(dir);
     if locked {
@@ -151,5 +186,7 @@ fn fetch(dir: &Path, target: String, locked: bool, started: Instant) -> Result<P
         profile: None,
         dependencies_only: true,
         elapsed_ms: millis(started.elapsed()),
+        artifacts: None,
+        note,
     })
 }

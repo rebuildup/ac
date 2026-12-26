@@ -106,7 +106,7 @@ help を表示する。
 | `atc join <target>` | 問題準備 | target はコンテスト ID(`abc350`)・問題参照(`abc350_a`)・task URL・問題 URL。collection cwd で実行し `<root>/<contest>/` の独立パッケージを生成/更新(§5)。コンテスト指定で配下全問題を一括準備。終了済みコンテストは `/register` POST を投げず practice として扱う(§5)。次は `atc test` と案内 |
 | `atc get [problem]` | 再取得 | `cases/` サンプルと `problem.json` 制約の更新。`src/<label>.rs`・ユーザーケースは保持。差分があれば変更ファイル一覧 |
 | `atc test [problem] [--case N] [--timeout SEC] [--verbose\|--list]` | ローカルテスト | ファイル名つきの判定一覧と全失敗の入力・期待出力・stdout・stderr・再実行コマンド。単独ケースまたは `--verbose` は成功分も表示し、`--list` は実行・結果更新なしで入出力を表示。contest project 内で `cargo build --bin <label>`。既定 timeout 30 秒 |
-| `atc test [problem] --prepare [--dependencies-only]` | 競技前のビルド準備 | 選択した 1 問題をテストと同じ Cargo 設定でビルド。依存のみの準備は `.atc/prepare/` の `atc-prepare` ターゲットをビルドするか、指定コンテスト内で `cargo fetch` を実行 |
+| `atc test [problem] --prepare [--dependencies-only]` | 競技前のビルド準備 | 選択した 1 問題をテストと同じ Cargo 設定でビルド。依存のみを指定した collection では選択済み Rust 環境から生成した一時パッケージをビルド。問題指定時とコンテスト内では `cargo fetch` を実行 |
 | `atc submit [problem] [--language PATTERN]` | 提出と結果確認 | `src/<label>.rs` を提出 → Turnstile が必要なら未送信で停止し公式フォームを案内 → 判定結果(AC/WA/…と実行時間)と結果ページ URL を表示。`--language` 省略時は `.atc/config.json` の `language`、既定 `rust` |
 
 - `atc submit` の提出 ID 特定契約(#768): baseline 取得 → POST →
@@ -368,6 +368,13 @@ contest project のファイル群から再構成できる)。
   明示設定は `.atc/rust.toml` に置く。既存コンテストの Rust 環境は、
   生成記録と一致する場合に限り、CLI・TUI 共通の差分確認と明示適用で更新できる。
   解答と `[[bin]]` は保持する。
+- collection の明示的な依存準備は、選択済み依存と lock を持つ
+  独立した一時 Cargo package を atc が生成してビルドする。Cargo の
+  出力先が既定の場合、準備成功以降の `atc test` と準備は collection の
+  `.atc/cache/dependency-target/` を共有する。明示的な Cargo 出力先を
+  優先し、Cargo の artifact freshness をテスト結果に記録する。
+  同じ bin 名・プロファイルの atc 実行は、ビルドから全ケースの終了まで
+  排他する。各コンテストの Cargo 操作は独立したまま維持する。
 - contest package は単一コンテストの容器である。既に他コンテスト
   の問題を保持する package への join、同一 `(contest, task)` を
   別 label ディレクトリが既に claim している状態での join は、

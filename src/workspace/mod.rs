@@ -17,6 +17,7 @@ use crate::error::{AppError, Result, io};
 use crate::state::WorkspaceRoot;
 
 pub mod boundary;
+pub(crate) mod cargo_config;
 pub mod manifest;
 pub mod materialize;
 pub mod order;

@@ -319,6 +319,11 @@ fn run_job(project: &WorkspaceRoot, job: &Job, tx: &Sender<UiMsg>) -> crate::err
             dependencies_only,
             quiet,
         } => {
+            let scope = if *dependencies_only && problem.is_none() {
+                crate::workspace::scope::resolve_scope(&scope.root, &scope.root.root)?
+            } else {
+                scope
+            };
             let result =
                 commands::test::prepare::prepare(&scope, problem.as_deref(), *dependencies_only)?;
             if !quiet {

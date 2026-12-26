@@ -5,10 +5,28 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
 use crate::error::{AppError, Result, io};
 use crate::state::{FileLock, WorkspaceRoot, acquire_file_lock};
 use crate::workspace::ProblemRef;
 use crate::workspace::manifest::resolve_bin;
+
+use super::preparation_cache::Preparation;
+
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub(super) struct DependencyArtifacts {
+    pub fresh: usize,
+    pub rebuilt: usize,
+}
+
+#[derive(Debug)]
+pub(super) struct BuiltBin {
+    pub executable: PathBuf,
+    pub lock: FileLock,
+    pub dependencies: DependencyArtifacts,
+    pub preparation_note: Option<String>,
+}
 
 /// Builds the problem's `[[bin]]` target inside its contest package
 /// and returns its executable path. The bin name resolves
@@ -20,7 +38,7 @@ pub(super) fn build_problem(
     root: &WorkspaceRoot,
     problem: &ProblemRef,
     profile: &str,
-) -> Result<(PathBuf, FileLock)> {
+) -> Result<BuiltBin> {
     // Boundary check before `cargo` is spawned: no linked
     // package/manifest/source/case entry may feed the build or the
     // executed binary's inputs (design doc §5.6).
@@ -41,7 +59,28 @@ pub(super) fn build_problem(
     }
     crate::commands::doctor::check_rust_override(dir)?;
     let bin = resolve_bin(dir, &problem.label)?;
-    build_bin(root, dir, profile, &bin)
+    let preparation = match Preparation::read(root) {
+        Ok(preparation) => preparation,
+        Err(err) => {
+            let mut built = build_bin(root, dir, profile, &bin, None, false)?;
+            built.preparation_note = Some(format!("cannot use dependency preparation: {err}"));
+            return Ok(built);
+        }
+    };
+    let Some(preparation) = preparation else {
+        return build_bin(root, dir, profile, &bin, None, false);
+    };
+    let destination = preparation.for_test(root, dir)?;
+    let mut built = build_bin(
+        root,
+        dir,
+        profile,
+        &bin,
+        destination.target_override(),
+        false,
+    )?;
+    built.preparation_note = preparation.mismatch(dir, profile, &destination, built.dependencies);
+    Ok(built)
 }
 
 /// Cargo releases its build lock before we run the artifact. With a
@@ -82,7 +121,9 @@ pub(super) fn build_bin(
     dir: &Path,
     profile: &str,
     bin: &str,
-) -> Result<(PathBuf, FileLock)> {
+    target_override: Option<&Path>,
+    locked: bool,
+) -> Result<BuiltBin> {
     let lock = lock_executable(root, bin, profile)?;
     let command = &mut Command::new("cargo");
     command
@@ -90,6 +131,12 @@ pub(super) fn build_bin(
         .arg("--message-format=json-render-diagnostics")
         .env("CARGO_TERM_COLOR", "never")
         .current_dir(dir);
+    if let Some(target) = target_override {
+        command.arg("--target-dir").arg(target);
+    }
+    if locked {
+        command.arg("--locked");
+    }
     let output = cargo_output(command)?;
     if !output.status.success() {
         let diagnostic = super::report::cargo_diagnostic(&output.stdout, &output.stderr);
@@ -97,12 +144,17 @@ pub(super) fn build_bin(
             "CE: cargo build failed for {bin}; cases were not run\n{diagnostic}"
         )));
     }
-    let exe = artifact_exe(&output.stdout, bin).ok_or_else(|| {
+    let (executable, dependencies) = artifacts(&output.stdout, bin).ok_or_else(|| {
         AppError::env(format!(
             "cargo build succeeded for {bin} but reported no executable"
         ))
     })?;
-    Ok((exe, lock))
+    Ok(BuiltBin {
+        executable,
+        lock,
+        dependencies,
+        preparation_note: None,
+    })
 }
 
 pub(super) fn cargo_output(command: &mut Command) -> Result<Output> {
@@ -111,22 +163,52 @@ pub(super) fn cargo_output(command: &mut Command) -> Result<Output> {
         .map_err(|e| AppError::env(format!("cannot run cargo: {e}")))
 }
 
-/// Finds the `executable` path of `bin`'s bin artifact in cargo's
-/// JSON message stream.
-fn artifact_exe(stdout: &[u8], bin: &str) -> Option<PathBuf> {
-    stdout.split(|b| *b == b'\n').find_map(|line| {
-        let msg = serde_json::from_slice::<serde_json::Value>(line).ok()?;
-        if msg["reason"] != "compiler-artifact" {
-            return None;
+#[derive(Deserialize)]
+struct CargoArtifact {
+    package_id: String,
+    target: CargoTarget,
+    executable: Option<PathBuf>,
+    fresh: bool,
+}
+
+#[derive(Deserialize)]
+struct CargoTarget {
+    kind: Vec<String>,
+    name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "reason")]
+enum CargoMessage {
+    #[serde(rename = "compiler-artifact")]
+    Artifact(CargoArtifact),
+}
+
+/// Counts Cargo build units rather than crate names. A crate built as
+/// a host dependency and a target dependency can report two artifacts.
+fn artifacts(stdout: &[u8], bin: &str) -> Option<(PathBuf, DependencyArtifacts)> {
+    let messages: Vec<_> = stdout
+        .split(|b| *b == b'\n')
+        .filter_map(|line| serde_json::from_slice::<CargoMessage>(line).ok())
+        .map(|CargoMessage::Artifact(artifact)| artifact)
+        .collect();
+    let primary = messages.iter().find(|artifact| {
+        artifact.executable.is_some()
+            && artifact.target.name == bin
+            && artifact.target.kind.iter().any(|kind| kind == "bin")
+    })?;
+    let mut dependencies = DependencyArtifacts::default();
+    for artifact in messages
+        .iter()
+        .filter(|artifact| artifact.package_id != primary.package_id)
+    {
+        if artifact.fresh {
+            dependencies.fresh += 1;
+        } else {
+            dependencies.rebuilt += 1;
         }
-        let is_bin = msg["target"]["kind"]
-            .as_array()
-            .is_some_and(|k| k.iter().any(|v| v == "bin"));
-        if !is_bin || msg["target"]["name"].as_str() != Some(bin) {
-            return None;
-        }
-        msg["executable"].as_str().map(PathBuf::from)
-    })
+    }
+    Some((primary.executable.clone()?, dependencies))
 }
 
 #[cfg(test)]
@@ -156,21 +238,21 @@ mod tests {
     }
 
     #[test]
-    fn artifact_exe_picks_the_matching_bin() {
+    fn artifacts_pick_the_matching_executable_and_count_only_dependencies() {
         let stdout = concat!(
-            r#"{"reason":"compiler-artifact","target":{"kind":["custom-build"],"name":"build-script-build"},"executable":"/x/build_script_build"}"#,
+            r#"{"reason":"compiler-artifact","package_id":"dep","fresh":true,"target":{"kind":["custom-build"],"name":"build-script-build"},"executable":"/x/build_script_build"}"#,
             "\n",
             r#"{"reason":"compiler-artifact","target":{"kind":["lib"],"name":"atc"}}"#,
             "\n",
-            r#"{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"a-2"},"executable":"/custom/dir/debug/a-2"}"#,
+            r#"{"reason":"compiler-artifact","package_id":"contest","fresh":false,"target":{"kind":["bin"],"name":"a-2"},"executable":"/custom/dir/debug/a-2"}"#,
             "\n",
             "not json\n",
         );
-        assert_eq!(
-            artifact_exe(stdout.as_bytes(), "a-2"),
-            Some(PathBuf::from("/custom/dir/debug/a-2"))
-        );
-        assert_eq!(artifact_exe(stdout.as_bytes(), "a-3"), None);
+        let (executable, dependencies) = artifacts(stdout.as_bytes(), "a-2").expect("binary");
+        assert_eq!(executable, PathBuf::from("/custom/dir/debug/a-2"));
+        assert_eq!(dependencies.fresh, 1);
+        assert_eq!(dependencies.rebuilt, 0);
+        assert!(artifacts(stdout.as_bytes(), "a-3").is_none());
     }
 
     #[cfg(unix)]

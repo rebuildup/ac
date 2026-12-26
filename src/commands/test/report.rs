@@ -58,6 +58,7 @@ pub(super) fn render(ui: Ui, report: &TestReport, detail: bool, timeout: Duratio
             &json!({
                 "pass": report.all_pass,
                 "timing": report.timing,
+                "dependencies": report.dependencies,
                 "skipped": skipped_json(&report.skipped),
                 "cases": cases,
             }),

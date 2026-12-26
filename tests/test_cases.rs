@@ -201,3 +201,130 @@ fn printed_rerun_works_in_powershell() {
         "{stdout}"
     );
 }
+
+fn write_test_contest(root: &Path, contest: &str, answer: u8) {
+    let pkg = root.join(contest);
+    let cases = pkg.join("cases/b");
+    fs::create_dir_all(&cases).unwrap();
+    fs::create_dir_all(pkg.join("src")).unwrap();
+    fs::write(
+        pkg.join("rust-toolchain.toml"),
+        "[toolchain]\nchannel = \"1.100.0\"\nprofile = \"minimal\"\n",
+    )
+    .unwrap();
+    fs::write(
+        pkg.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"{contest}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\n[[bin]]\nname = \"b\"\npath = \"src/b.rs\"\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        pkg.join("src/b.rs"),
+        format!("fn main() {{ std::thread::sleep(std::time::Duration::from_millis(200)); println!(\"{answer}\"); }}"),
+    )
+    .unwrap();
+    fs::write(
+        cases.join("problem.json"),
+        format!(
+            r#"{{"contest":"{contest}","task":"{contest}_b","url":"https://atcoder.jp/contests/{contest}/tasks/{contest}_b","samples":1}}"#
+        ),
+    )
+    .unwrap();
+    fs::write(cases.join("sample_1.in"), "").unwrap();
+    fs::write(cases.join("sample_1.out"), format!("{answer}\n")).unwrap();
+}
+
+#[test]
+fn collection_preparation_ignores_parent_code_and_shares_a_safe_target_after_join() {
+    let dir = tempfile::tempdir().expect("collection");
+    let root = dir.path();
+    let command = |args: &[&str]| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_atc"));
+        child
+            .current_dir(root)
+            .env("CARGO_HOME", root.join("cargo-home"))
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_TARGET_DIR")
+            .env_remove("CARGO_BUILD_BUILD_DIR")
+            .args(args);
+        child
+    };
+    assert!(command(&["init"]).output().unwrap().status.success());
+    fs::write(
+        root.join(".atc/rust.toml"),
+        "snapshot = \"bundled\"\ntoolchain = \"1.100.0\"\ndependencies = \"none\"\n",
+    )
+    .unwrap();
+    let parent_manifest = root.join("Cargo.toml");
+    let manual = root.join(".atc/prepare");
+    fs::create_dir(&manual).unwrap();
+    for path in [&parent_manifest, &manual.join("Cargo.toml")] {
+        fs::write(path, "invalid Cargo manifest").unwrap();
+    }
+    let prepare = ["--json", "test", "--prepare", "--dependencies-only"];
+    let incompatible = command(&prepare)
+        .env("RUSTUP_TOOLCHAIN", "1.89.0")
+        .output()
+        .unwrap();
+    assert!(!incompatible.status.success(), "{incompatible:?}");
+    assert!(
+        String::from_utf8_lossy(&incompatible.stderr).contains("requires Rust 1.100.0"),
+        "{incompatible:?}"
+    );
+    let receipt = root.join(".atc/cache/dependency-preparation.json");
+    assert!(!receipt.exists());
+
+    let output = command(&prepare).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(json(&output)["profile"], "dev");
+    assert_eq!(json(&output)["artifacts"]["rebuilt"], 0);
+    assert!(receipt.is_file());
+    assert_eq!(
+        fs::read_to_string(parent_manifest).unwrap(),
+        "invalid Cargo manifest"
+    );
+    assert_eq!(
+        fs::read_to_string(manual.join("Cargo.toml")).unwrap(),
+        "invalid Cargo manifest"
+    );
+
+    write_test_contest(root, "abc081", 1);
+    write_test_contest(root, "abc082", 2);
+    let spawn = |selector: &str| {
+        command(&["--json", "test", selector])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let first = spawn("abc081/abc081_b");
+    let second = spawn("abc082/abc082_b");
+    for child in [first, second] {
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(json(&output)["cases"][0]["pass"], true);
+        assert_eq!(
+            json(&output)["dependencies"][0]["preparation_note"],
+            Value::Null
+        );
+    }
+    assert!(!root.join("abc081/target").exists());
+    assert!(!root.join("abc082/target").exists());
+
+    fs::create_dir(root.join("abc081/.cargo")).unwrap();
+    fs::write(
+        root.join("abc081/.cargo/config.toml"),
+        "[build]\ntarget-dir = \"target\"\n",
+    )
+    .unwrap();
+    let output = command(&["--json", "test", "abc081/abc081_b"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        json(&output)["dependencies"][0]["preparation_note"],
+        "Cargo selected a different target or build directory than preparation"
+    );
+    assert!(root.join("abc081/target").exists());
+}

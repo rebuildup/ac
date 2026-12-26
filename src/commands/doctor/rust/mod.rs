@@ -12,7 +12,7 @@ use toml_edit::{DocumentMut, Item};
 
 use crate::error::{AppError, Result, io};
 use crate::workspace::scope::{ScopeKind, resolve_scope};
-use crate::workspace::{boundary, find_root};
+use crate::workspace::{boundary, cargo_config, find_root};
 
 mod dependencies;
 
@@ -373,53 +373,25 @@ struct BuildConfig {
 
 fn cargo_build_config(dir: &Path) -> Result<BuildConfig> {
     let mut config = BuildConfig::default();
-    let home = env::var_os("CARGO_HOME")
-        .map(|path| dir.join(path))
-        .or_else(|| {
-            env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-                .map(|home| PathBuf::from(home).join(".cargo"))
-        });
-    for cargo_dir in dir.ancestors().map(|path| path.join(".cargo")).chain(home) {
-        let base = cargo_dir.parent().unwrap_or(dir);
-        for file in ["config", "config.toml"] {
-            let path = cargo_dir.join(file);
-            match fs::metadata(&path) {
-                Ok(meta) if meta.is_file() => (),
-                Ok(_) => {
-                    return Err(AppError::usage(format!(
-                        "Cargo config `{}` must be a regular file",
-                        path.display()
-                    )));
-                }
-                Err(e) if e.kind() == ErrorKind::NotFound => continue,
-                Err(e) => return Err(io(&path, e)),
-            }
-            let text = fs::read_to_string(&path).map_err(|e| io(&path, e))?;
-            let doc: DocumentMut = text.parse().map_err(|_| {
-                AppError::usage(format!(
-                    "cannot read Cargo compiler settings from `{}`",
-                    path.display()
-                ))
-            })?;
-            if let Some(build) = doc.get("build").and_then(Item::as_table_like) {
-                for (key, value) in [
-                    ("rustc", &mut config.rustc),
-                    ("rustc-wrapper", &mut config.wrapper),
-                    ("rustc-workspace-wrapper", &mut config.workspace_wrapper),
-                ] {
-                    if value.is_none() {
-                        if let Some(item) = build.get(key) {
-                            let executable = item.as_str().ok_or_else(|| {
-                                AppError::usage(format!("unsupported Cargo build.{key} setting"))
-                            })?;
-                            *value = Some(resolve_executable(OsString::from(executable), base));
-                        }
-                    }
+    cargo_config::visit(dir, |base, doc| {
+        if let Some(build) = doc.get("build").and_then(Item::as_table_like) {
+            for (key, value) in [
+                ("rustc", &mut config.rustc),
+                ("rustc-wrapper", &mut config.wrapper),
+                ("rustc-workspace-wrapper", &mut config.workspace_wrapper),
+            ] {
+                if value.is_none()
+                    && let Some(item) = build.get(key)
+                {
+                    let executable = item.as_str().ok_or_else(|| {
+                        AppError::usage(format!("unsupported Cargo build.{key} setting"))
+                    })?;
+                    *value = Some(resolve_executable(OsString::from(executable), base));
                 }
             }
-            break;
         }
-    }
+        Ok(())
+    })?;
     Ok(config)
 }
 
