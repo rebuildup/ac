@@ -19,7 +19,7 @@ pub struct LanguageOption {
 }
 
 /// Parsed submit form.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SubmitForm {
     /// `csrf_token` hidden input.
     pub csrf_token: String,
@@ -27,78 +27,119 @@ pub struct SubmitForm {
     pub languages: Vec<LanguageOption>,
     /// Task screen names the form accepts.
     pub tasks: Vec<String>,
+    /// An explicitly bound task on a task-page form.
+    pub fixed_task: Option<String>,
+    /// Form action from the official response.
+    pub action: String,
     /// The official page asks the browser to complete Turnstile.
     pub requires_browser: bool,
 }
 
-/// Parses the submit form from a task page or `/contests/{c}/submit`.
+/// Parses a submit form from a task page or `/contests/{c}/submit`.
 ///
-/// # Errors
-///
-/// When no form carrying `csrf_token` is found.
-pub fn parse_submit_form(html: &str) -> Result<SubmitForm> {
+/// A task page can omit its form. A malformed or ambiguous form
+/// returns an error so callers cannot mistake it for an absent form.
+pub fn parse_submit_form(html: &str) -> Result<Option<SubmitForm>> {
     let document = document(html);
     let form_selector = selector("form", "submit form")?;
-    let csrf_selector = selector("input[name=\"csrf_token\"]", "submit form")?;
-    let lang_selector = selector("select[name=\"data.LanguageId\"]", "submit form")?;
-    let option_selector = selector("option", "submit form")?;
-    let task_select_selector = selector("select[name=\"data.TaskScreenName\"]", "submit form")?;
-    let task_input_selector = selector("input[name=\"data.TaskScreenName\"]", "submit form")?;
+    let csrf_selector = selector("input[name=csrf_token]:not([disabled])", "submit form")?;
+    let lang_selector = selector(
+        "select[name='data.LanguageId']:not([disabled])",
+        "submit form",
+    )?;
+    let option_selector = selector(
+        "option:not([disabled]):not(optgroup[disabled] option)",
+        "submit form",
+    )?;
+    let task_select = selector(
+        "select[name='data.TaskScreenName']:not([disabled])",
+        "submit form",
+    )?;
+    let task_input = selector(
+        "input[name='data.TaskScreenName']:not([disabled])",
+        "submit form",
+    )?;
+    let mut parsed = None;
 
     for form in document.select(&form_selector) {
-        let Some(csrf_token) = form
-            .select(&csrf_selector)
-            .find_map(|input| input.value().attr("value"))
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .map(str::to_owned)
-        else {
-            continue;
-        };
-        let languages: Vec<LanguageOption> = form
-            .select(&lang_selector)
-            .flat_map(|select| select.select(&option_selector))
-            .filter_map(|option| {
-                let id = option.value().attr("value")?.trim().to_owned();
-                if id.is_empty() {
-                    return None;
-                }
-                let name = option.text().collect::<String>().trim().to_owned();
-                (!name.is_empty()).then_some(LanguageOption { id, name })
-            })
-            .collect();
-        let mut tasks: Vec<String> = form
-            .select(&task_select_selector)
-            .flat_map(|select| select.select(&option_selector))
-            .filter_map(|option| {
-                option
-                    .value()
-                    .attr("value")
-                    .map(str::trim)
-                    .filter(|v| !v.is_empty())
-                    .map(str::to_owned)
-            })
-            .collect();
-        tasks.extend(
-            form.select(&task_input_selector)
-                .filter_map(|input| input.value().attr("value"))
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .map(str::to_owned),
-        );
-        tasks.sort();
-        tasks.dedup();
-        if languages.is_empty() && tasks.is_empty() {
+        let mut languages = form.select(&lang_selector);
+        let mut task_selects = form.select(&task_select);
+        let mut task_inputs = form.select(&task_input);
+        let (language, task_options, fixed_task) =
+            (languages.next(), task_selects.next(), task_inputs.next());
+        if language.is_none() && task_options.is_none() && fixed_task.is_none() {
             continue;
         }
-        return Ok(SubmitForm {
+        if parsed.is_some()
+            || languages.next().is_some()
+            || task_selects.next().is_some()
+            || task_inputs.next().is_some()
+        {
+            return Err(parse_err(
+                "submit form",
+                "multiple submission forms or controls",
+            ));
+        }
+        let action = form.value().attr("action").unwrap_or_default();
+        if !form
+            .value()
+            .attr("method")
+            .is_some_and(|method| method.eq_ignore_ascii_case("post"))
+        {
+            return Err(parse_err("submit form", "missing POST method"));
+        }
+        let mut csrf_inputs = form.select(&csrf_selector);
+        let csrf_token = csrf_inputs
+            .next()
+            .and_then(option_value)
+            .ok_or_else(|| parse_err("submit form", "missing CSRF control"))?;
+        if csrf_inputs.next().is_some() {
+            return Err(parse_err("submit form", "multiple CSRF controls"));
+        }
+        let languages = language
+            .into_iter()
+            .flat_map(|select| select.select(&option_selector))
+            .filter_map(|option| {
+                let id = option_value(option)?;
+                let name = option
+                    .text()
+                    .collect::<String>()
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                Some(LanguageOption { id, name })
+            })
+            .collect();
+        let tasks = task_options
+            .into_iter()
+            .flat_map(|select| select.select(&option_selector))
+            .filter_map(option_value)
+            .collect();
+        parsed = Some(SubmitForm {
             csrf_token,
             languages,
             tasks,
+            fixed_task: fixed_task.map(|input| option_value(input).unwrap_or_default()),
+            action: action.to_owned(),
             requires_browser: requires_browser(&document),
         });
     }
-    Err(parse_err("submit form", "no form with csrf_token found"))
+    if parsed.is_none() && requires_browser(&document) {
+        return Err(parse_err(
+            "submit form",
+            "page requires browser authentication",
+        ));
+    }
+    Ok(parsed)
+}
+
+fn option_value(element: ElementRef<'_>) -> Option<String> {
+    element
+        .value()
+        .attr("value")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
 }
 
 /// Recognize the widget or its loader without reading any token or sitekey.
@@ -134,7 +175,10 @@ pub enum PostOutcome {
 #[must_use]
 pub fn classify_post_response(response: &Response, contest: &str) -> PostOutcome {
     if (300..400).contains(&response.status) {
-        if let Some(location) = response.location() {
+        if let Some(location) = response
+            .location()
+            .filter(|_| matches!(response.status, 302 | 303))
+        {
             let path = location
                 .strip_prefix("https://atcoder.jp")
                 .unwrap_or(location);
@@ -152,12 +196,22 @@ pub fn classify_post_response(response: &Response, contest: &str) -> PostOutcome
             ),
         };
     }
-    if (400..500).contains(&response.status) {
+    if matches!(
+        response.status,
+        400 | 401 | 403 | 404 | 405 | 413 | 415 | 422 | 429
+    ) {
         return PostOutcome::Rejected {
             reason: format!("http {}", response.status),
         };
     }
-    if response.status == 200 && response.text().contains("alert-danger") {
+    if response.status == 200
+        && Selector::parse(".alert-danger").is_ok_and(|selector| {
+            document(&response.text())
+                .select(&selector)
+                .next()
+                .is_some()
+        })
+    {
         return PostOutcome::Rejected {
             reason: "the submission form displayed an error".to_owned(),
         };

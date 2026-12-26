@@ -26,9 +26,23 @@ pub enum Command {
     },
     /// Diagnose the environment: binary path, PATH conflicts, tools,
     /// browser, project state.
-    Doctor,
+    Doctor {
+        /// Revalidate the official Rust environment for this workspace.
+        #[arg(long)]
+        sync_rust: bool,
+        /// Official language list URL to use if announcement discovery fails.
+        #[arg(long, requires = "sync_rust")]
+        rust_language_list: Option<String>,
+        /// Include the contest's rules in the official Rust cross-check.
+        #[arg(long, requires = "sync_rust")]
+        rust_contest: Option<String>,
+    },
     /// Log in to `AtCoder` via the browser bridge extension.
-    Login,
+    Login {
+        /// Display a private pairing URL for manual browser recovery.
+        #[arg(long)]
+        show_pairing_url: bool,
+    },
     /// Export the bundled browser extension (no login required).
     Extension,
     /// Discard the stored `AtCoder` session.

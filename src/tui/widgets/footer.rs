@@ -66,11 +66,13 @@ fn hints(state: &AppState) -> &'static [(&'static str, &'static str, FooterActio
                 ("Esc", "close", A::CloseOverlay),
             ],
         },
-        Overlay::SubmitConfirm => &[
+        Overlay::SubmitConfirm(_) => &[
             ("Enter", "submit", A::None),
             ("Esc", "cancel", A::CloseOverlay),
         ],
-        Overlay::SubmitFeedback { .. } | Overlay::Doctor => &[("Esc", "close", A::CloseOverlay)],
+        Overlay::SubmitPreparing { .. } | Overlay::SubmitFeedback { .. } | Overlay::Doctor => {
+            &[("Esc", "close", A::CloseOverlay)]
+        }
         Overlay::Help => &[("Esc/q", "close", A::CloseOverlay)],
         Overlay::None => {
             if state.problems.is_empty() {

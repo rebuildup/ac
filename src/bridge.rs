@@ -366,10 +366,20 @@ pub(super) fn ack_login_state(state: &Shared, trial: &str) {
         .remove(trial);
 }
 
+/// Bound the TCP connection separately: Windows can take seconds
+/// to report that a previously used loopback port has closed.
+pub(super) fn loopback_probe_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_millis(150))
+        .redirects(0)
+        .build()
+}
+
 /// `true` when `port` answers the bridge `/health` probe — i.e. a
 /// live `atc` process owns it. Any failure counts as dead.
 pub(super) fn bridge_alive(port: u16) -> bool {
-    ureq::get(&format!("http://127.0.0.1:{port}/health"))
+    loopback_probe_agent()
+        .get(&format!("http://127.0.0.1:{port}/health"))
         .timeout(Duration::from_secs(2))
         .call()
         .is_ok_and(|resp| resp.status() == 200)

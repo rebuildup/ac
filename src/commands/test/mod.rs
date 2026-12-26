@@ -140,20 +140,22 @@ pub(crate) fn run_tests(
     // extension while this command runs; never fatal.
     crate::bridge::ensure_state(root);
     let writer = crate::activity::ActivityWriter::begin(root, "test", problem_key.as_deref());
-    let progress = Progress {
+    let result = run_tests_inner(
+        root,
+        scope,
+        problem,
+        case,
+        timeout,
         started,
-        phase: &|text| {
-            writer.phase(text);
-            (events.phase)(text);
+        &TestEvents {
+            phase: &|text| {
+                writer.phase(text);
+                (events.phase)(text);
+            },
+            note: events.note,
+            finished_target: events.finished_target,
         },
-        finished_target: &|cases| {
-            (events.finished_target)(cases);
-            if let Err(err) = crate::activity::record_test(root, cases) {
-                (events.note)(&format!("warning: could not record test results: {err}"));
-            }
-        },
-    };
-    let result = run_tests_inner(root, scope, problem, case, timeout, &progress);
+    );
     if let Err(err) = &result {
         writer.set_error(&err.to_string());
     }
@@ -168,9 +170,10 @@ fn run_tests_inner(
     problem: Option<&str>,
     case: Option<usize>,
     timeout: Duration,
-    progress: &Progress<'_>,
+    started: Instant,
+    events: &TestEvents<'_>,
 ) -> Result<TestReport> {
-    let (targets, mut skipped) = select_targets(scope, problem, progress.phase)?;
+    let (targets, mut skipped) = select_targets(scope, problem, events.phase)?;
     if targets.is_empty() {
         return Err(AppError::usage(if select_problems(scope, None).is_err() {
             "no joined problems; run `atc join <contest-or-task>` first".to_owned()
@@ -180,14 +183,43 @@ fn run_tests_inner(
     }
     let config = crate::config::load_config(root);
     let scaled = timeout.mul_f64(config.timeout_scale.clamp(0.1, 100.0));
-    let (cases, exec_skipped, timing) = execute(
+    // Only the target about to build is tracked. Slow unrelated targets
+    // cannot hold up the first verdict or overwrite a completed attempt.
+    let active = std::cell::RefCell::new(None);
+    let record = |cases: &[CaseReport], attempt| {
+        if let Err(err) = crate::activity::record_test(root, cases, &[attempt]) {
+            (events.note)(&format!("warning: could not record test results: {err}"));
+        }
+    };
+    let result = execute(
+        root,
         targets,
         case,
         scaled,
         config.test_parallelism,
         crate::config::cargo_profile(&config.build_profile),
-        progress,
-    )?;
+        &Progress {
+            started,
+            phase: events.phase,
+            started_target: &|problem| {
+                active.replace(Some(crate::activity::results::TestAttempt::begin(
+                    problem, case,
+                )));
+            },
+            finished_target: &|cases| {
+                (events.finished_target)(cases);
+                if let Some(attempt) = active.take() {
+                    record(cases, attempt);
+                }
+            },
+        },
+    );
+    // A single-target build error and any case I/O error exit before
+    // finished_target. Record that attempt so an old PASS cannot survive.
+    if let Some(attempt) = active.take() {
+        record(&[], attempt);
+    }
+    let (cases, exec_skipped, timing) = result?;
     skipped.extend(exec_skipped);
     if cases.is_empty() {
         return Err(AppError::usage(match case {
