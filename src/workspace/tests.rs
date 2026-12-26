@@ -78,10 +78,39 @@ fn init_creates_only_atc_dir() {
     let outcome = init_project(&target).expect("init");
     assert!(outcome.created);
     assert!(target.join(".atc/.gitignore").is_file());
+    assert_eq!(
+        fs::read(target.join(".atc/template.rs")).expect("default template"),
+        template::DEFAULT.as_bytes()
+    );
     assert!(!target.join("Cargo.toml").exists());
     assert!(!target.join("src").exists());
     // Idempotent.
     assert!(!init_project(&target).expect("re-init").created);
+}
+
+#[test]
+fn init_backfills_missing_template_and_preserves_preexisting_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let atc_dir = dir.path().join(".atc");
+    fs::create_dir(&atc_dir).expect("preexisting state dir");
+    let path = atc_dir.join("template.rs");
+    let custom = "fn main() { /* 日本語 */ }\r\n";
+    fs::write(&path, custom).expect("preexisting template");
+    let outcome = init_project(dir.path()).expect("init");
+    assert!(!outcome.created);
+    assert_eq!(fs::read(&path).expect("custom template"), custom.as_bytes());
+    assert!(
+        !fs::read_to_string(atc_dir.join(".gitignore"))
+            .expect("ignore file")
+            .contains("template.rs")
+    );
+
+    fs::remove_file(&path).expect("simulate older workspace");
+    assert!(!init_project(dir.path()).expect("re-init").created);
+    assert_eq!(
+        fs::read(path).expect("default template"),
+        template::DEFAULT.as_bytes()
+    );
 }
 
 #[test]
