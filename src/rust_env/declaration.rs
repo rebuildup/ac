@@ -107,7 +107,13 @@ pub(super) fn manifest_versions(doc: &DocumentMut) -> Result<BTreeMap<String, St
     {
         return Err(invalid("unexpected package keys or edition"));
     }
-    table(doc, "dependencies")?
+    dependency_versions(table(doc, "dependencies")?)
+}
+
+pub(super) fn dependency_versions(
+    dependencies: &dyn TableLike,
+) -> Result<BTreeMap<String, String>> {
+    dependencies
         .iter()
         .map(|(name, item)| {
             if !name

@@ -237,6 +237,38 @@ pub(crate) fn render_doctor(frame: &mut Frame, area: Rect, state: &AppState, the
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
+/// Preview the selected contest's Rust settings before confirmation.
+pub(crate) fn render_rust_update(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    theme: &Theme,
+    result: Option<&Result<crate::rust_env::update::Report, String>>,
+    scroll: u16,
+) {
+    let inner = panel(
+        frame,
+        area,
+        state,
+        theme,
+        "contest Rust environment",
+        80,
+        21,
+    );
+    let text = match result {
+        Some(Ok(report)) => report.lines().join("\n"),
+        Some(Err(error)) => error.clone(),
+        None => "Checking contest Rust files…".to_owned(),
+    };
+    let max_scroll = text.lines().count().saturating_sub(1);
+    let visible = text
+        .lines()
+        .skip(usize::from(scroll).min(max_scroll))
+        .map(Line::from)
+        .collect::<Vec<_>>();
+    frame.render_widget(Paragraph::new(visible).wrap(Wrap { trim: false }), inner);
+}
+
 /// Keybinding help overlay (`?`).
 pub(crate) fn render_help(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let inner = panel(frame, area, state, theme, "keys", 60, 20);

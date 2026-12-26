@@ -10,6 +10,7 @@
 mod contests;
 mod mouse;
 mod profile;
+mod rust_update;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
@@ -266,6 +267,7 @@ fn handle_overlay_key(state: &mut AppState, project: &WorkspaceRoot, key: KeyEve
                 state.overlay = Overlay::None;
             }
         }
+        Overlay::RustUpdate { .. } => rust_update::handle(state, key),
         Overlay::None => {}
     }
 }
@@ -357,6 +359,7 @@ fn run_palette_action(state: &mut AppState, action: palette::Action) {
         palette::Action::Logout => push(state, Job::Logout),
         palette::Action::Doctor => open_doctor(state),
         palette::Action::SyncRust => push(state, Job::SyncRust),
+        palette::Action::InspectRust => rust_update::open(state),
         palette::Action::Settings => {
             state.overlay = Overlay::Settings {
                 section: 0,
