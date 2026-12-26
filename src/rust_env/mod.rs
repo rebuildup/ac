@@ -203,6 +203,34 @@ pub(crate) fn for_join(
     Ok(ContestEnv { snapshot, settings })
 }
 
+/// Selects a package for an explicit dependency preparation before join.
+pub(crate) fn for_preparation(root: &WorkspaceRoot) -> Result<(ContestEnv, String)> {
+    let settings = project::Settings::read(root)?;
+    let (snapshot, status) = if settings.bundled {
+        (bundled(), "workspace-pinned snapshot".to_owned())
+    } else {
+        let cache = Cache::read(root)?;
+        let cache = if cache.fresh(now()?).is_some() {
+            cache
+        } else {
+            refresh(root, None, || {
+                official::fetch_snapshot(settings.language_list.as_deref(), None)
+            })?
+        };
+        let (snapshot, source) = cache.selected();
+        let status = if let Some(failure) = cache.failure {
+            format!("{source}; refresh failed: {}", failure.reason)
+        } else {
+            format!("verified {source}")
+        };
+        (snapshot, status)
+    };
+    snapshot.validate()?;
+    let version = settings.toolchain.as_deref().unwrap_or(&snapshot.version);
+    let description = format!("Rust {version} ({status})");
+    Ok((ContestEnv { snapshot, settings }, description))
+}
+
 fn refresh(
     root: &WorkspaceRoot,
     contest: Option<&str>,

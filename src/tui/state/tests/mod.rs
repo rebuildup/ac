@@ -167,6 +167,7 @@ fn auto_test_on_save_debounces_into_pending_job() {
     seed_problem(&project, "abc351", "a");
     let mut s = fixture_state(&[]);
     s.config.auto_test_on_save = true;
+    s.save_jobs.toggle();
     s.sync(&project); // baseline: no save detected
     // Silent cache-fetch jobs may be queued; only Test matters here.
     assert!(!s.pending_jobs.iter().any(|j| matches!(j, Job::Test { .. })));
@@ -180,8 +181,9 @@ fn auto_test_on_save_debounces_into_pending_job() {
     .expect("rewrite a");
     s.sync(&project);
     assert!(!s.pending_jobs.iter().any(|j| matches!(j, Job::Test { .. }))); // still inside debounce
-    std::thread::sleep(std::time::Duration::from_millis(AUTO_TEST_DEBOUNCE_MS + 50));
+    std::thread::sleep(std::time::Duration::from_millis(450));
     s.sync(&project);
+    s.queue_saved_source();
     assert!(
         s.pending_jobs
             .iter()
@@ -190,14 +192,16 @@ fn auto_test_on_save_debounces_into_pending_job() {
     // A second sync does not double-enqueue (due entry consumed).
     s.pending_jobs.clear();
     s.sync(&project);
+    s.queue_saved_source();
     assert!(s.pending_jobs.is_empty());
 }
 
 #[test]
-fn auto_test_disabled_arms_nothing() {
+fn project_setting_alone_cannot_start_automatic_cargo_work() {
     let (_dir, project) = temp_project();
     seed_problem(&project, "abc351", "a");
     let mut s = fixture_state(&[]);
+    s.config.auto_test_on_save = true;
     s.sync(&project);
     std::thread::sleep(std::time::Duration::from_millis(30));
     fs::write(
@@ -206,7 +210,9 @@ fn auto_test_disabled_arms_nothing() {
     )
     .expect("rewrite a");
     s.sync(&project);
-    assert!(s.auto_test_due.is_empty());
+    std::thread::sleep(std::time::Duration::from_millis(450));
+    s.queue_saved_source();
+    assert!(!s.pending_jobs.iter().any(Job::builds));
 }
 
 #[test]

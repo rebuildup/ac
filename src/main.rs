@@ -57,10 +57,17 @@ fn main() {
         Command::Get { problem } => commands::get::run(problem.as_deref(), json),
         Command::Test {
             problem,
+            prepare: true,
+            dependencies_only,
+            ..
+        } => commands::test::prepare::run(problem.as_deref(), dependencies_only, json),
+        Command::Test {
+            problem,
             case,
             timeout,
             verbose,
             list,
+            ..
         } => {
             if list {
                 commands::test::list(problem.as_deref(), case, json)

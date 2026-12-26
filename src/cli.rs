@@ -54,10 +54,16 @@ pub enum Command {
         /// Problem to refresh (default: all joined problems).
         problem: Option<String>,
     },
-    /// Build and run local test cases.
+    /// Build and run local test cases, or prepare a build.
     Test {
         /// Problem to test (default: all joined problems).
         problem: Option<String>,
+        /// Build one selected solution without running cases.
+        #[arg(long, conflicts_with_all = ["case", "timeout", "list", "verbose"])]
+        prepare: bool,
+        /// Prepare a workspace dependency template or fetch contest dependencies.
+        #[arg(long, requires = "prepare")]
+        dependencies_only: bool,
         /// Select case N (1-based, in natural filename order).
         #[arg(long)]
         case: Option<usize>,

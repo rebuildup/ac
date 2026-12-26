@@ -97,6 +97,13 @@ atc test abc350_a --list
 失敗した各ケースには入力・期待出力・実際の出力と再実行コマンドが表示されます。
 `--case 1` は成功時も `dbg!` などの標準エラーを表示し、`--verbose` は全ケースを詳しく表示します。
 `--list` はビルドや実行をせず入出力例を確認します。表示が省略された場合は、表示されたコマンドに従って `--json` で全文を取得できます。
+テスト結果にはビルド・ケース実行・全体の経過時間が付きます。並列ケースの実行時間は実際にかかった時間を表示します。
+
+競技前に `atc test abc350_a --prepare` を実行すると、その問題をテストと同じ Cargo プロファイルでビルドします。
+`atc test abc350_a --prepare --dependencies-only` はそのコンテストの依存を取得します。
+参加前に依存のコンパイルも済ませる場合は、対象の toolchain・依存・ロックファイルを持つ Cargo パッケージを `.atc/prepare/` に置き、空の `atc-prepare` バイナリターゲットを用意します。
+ワークスペースのルートで `atc test --prepare --dependencies-only` を実行します。
+準備と競技で同じ絶対パスの `CARGO_TARGET_DIR` を使うと、同じ toolchain・ビルド設定の依存成果を再利用できます。
 
 コンテスト全体を準備するには `atc join abc350` を使います。次のコンテストも同じ場所で `atc join abc351` と実行できます。
 
@@ -168,6 +175,10 @@ Get-Content -Raw cases/a/sample_1.in | cargo run --quiet --bin a
 | `Ctrl+P` または `:` | コマンドパレット |
 | `,` / `?` | 設定 / ヘルプ |
 | `q` / `Ctrl+C` | 終了 |
+
+パレットの **prepare selected solution** と **prepare dependencies** は CLI と同じ準備操作です。
+信頼したワークスペースで **allow automatic builds and tests this session** を選ぶと、エディタで保存した選択問題を先行ビルドします。
+`auto_test_on_save` が有効なら、保存後にサンプルテストまで実行します。同じ保存をまとめ、待機中の自動処理より手動テストを優先します。
 
 ## ログインと提出
 

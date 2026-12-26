@@ -112,6 +112,8 @@ fn handle_dashboard_key(
 enum JobKind {
     /// `test`.
     Test,
+    /// `test --prepare`.
+    Prepare,
     /// `get`.
     Get,
 }
@@ -129,6 +131,11 @@ fn spawn_selected(state: &mut AppState, kind: JobKind) {
     let job = match kind {
         JobKind::Test => Job::Test {
             problem: Some(selector),
+        },
+        JobKind::Prepare => Job::Prepare {
+            problem: Some(selector),
+            dependencies_only: false,
+            quiet: false,
         },
         JobKind::Get => Job::Get {
             problem: Some(selector),
@@ -311,6 +318,24 @@ fn run_palette_action(state: &mut AppState, action: palette::Action) {
     match action {
         palette::Action::Goto(i) => state.select(i),
         palette::Action::Test => spawn_selected(state, JobKind::Test),
+        palette::Action::Prepare => spawn_selected(state, JobKind::Prepare),
+        palette::Action::PrepareDependencies => push(
+            state,
+            Job::Prepare {
+                problem: state.selected_entry().map(ProblemRef::key),
+                dependencies_only: true,
+                quiet: false,
+            },
+        ),
+        palette::Action::ToggleSaveBuilds => {
+            state.save_jobs.toggle();
+            let message = if state.save_jobs.allowed() {
+                "automatic builds and tests allowed in this workspace for this session"
+            } else {
+                "automatic builds and tests disabled"
+            };
+            state.push_toast(ToastKind::Info, message.to_owned());
+        }
         palette::Action::Submit => {
             if state.selected_entry().is_some() {
                 state.overlay = Overlay::SubmitConfirm;

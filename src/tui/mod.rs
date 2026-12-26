@@ -92,10 +92,6 @@ pub fn run() -> Result<()> {
     loop {
         drain_messages(&mut state, &rx);
         state.sync(&project);
-        for job in state.pending_jobs.drain(..) {
-            worker::spawn(project.clone(), job, tx.clone());
-        }
-
         if crossterm::event::poll(TICK)
             .map_err(|e| AppError::env(format!("terminal poll failed: {e}")))?
         {
@@ -109,6 +105,16 @@ pub fn run() -> Result<()> {
                 _ => {}
             }
         }
+        if state.quit {
+            break;
+        }
+        state.queue_saved_source();
+        for job in state.pending_jobs.drain(..) {
+            if job.builds() {
+                state.save_jobs.started();
+            }
+            worker::spawn(project.clone(), job, tx.clone());
+        }
         // Selection/filter changes outside the arrow keys (contest
         // switch, palette goto, auto-follow, watch-join) leave the
         // rail window stale; re-anchor it now that `rects` is known.
@@ -118,9 +124,6 @@ pub fn run() -> Result<()> {
         }
         state.tick += 1;
         rects = draw::render_frame(&mut terminal, &state)?;
-        if state.quit {
-            break;
-        }
     }
     drop(guard);
     Ok(())
@@ -140,6 +143,7 @@ fn drain_messages(state: &mut AppState, rx: &mpsc::Receiver<UiMsg>) {
             UiMsg::DoctorDone(checks) => {
                 state.doctor_checks = Some(checks.iter().map(doctor_row).collect());
             }
+            UiMsg::CargoDone => state.save_jobs.finished(),
         }
     }
 }

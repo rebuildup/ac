@@ -24,7 +24,7 @@ dependencies = "none"
 
 `dependencies = "all"` は公式の全直接依存を選ぶ。`dependencies = "none"` は標準ライブラリのみで始める。公式一覧の明示指定は `language-list` に保存できる。既存コンテストは現在の標準ファイルと解答をそのまま使う。
 
-新規コンテストには `rust-toolchain.toml`、`Cargo.toml`、`Cargo.lock`、`.cargo/config.toml` が揃う。コンテストに移動して `cargo fetch --locked` でクレートを取得できる。取得済みの環境なら `cargo build --locked --offline --bin a` でビルドできる。公式の全依存を選ぶ場合は、取得に加えて最初のビルドにも時間がかかる。取得前にオフラインで使う場合は `dependencies = "none"` を選び、指定版の Rust/Cargo を用意する。
+新規コンテストには `rust-toolchain.toml`、`Cargo.toml`、`Cargo.lock`、`.cargo/config.toml` が揃う。コンテストに移動して `cargo fetch --locked` でクレートを取得できる。コンテスト開始前は、collection のルートから `atc test --prepare --dependencies-only` で公式 lock のクレートを取得できる。Cargo の取得キャッシュが後続のコンテストでも使われる。選択済みの問題は `atc test <problem> --prepare` でテストと同じ設定で事前ビルドする。取得済みの環境なら `cargo build --locked --offline --bin a` でビルドできる。公式の全依存を選ぶ場合は、取得に加えて最初のビルドにも時間がかかる。取得前にオフラインで使う場合は `dependencies = "none"` を選び、指定版の Rust/Cargo を用意する。
 
 ## 同期と照合
 
