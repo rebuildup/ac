@@ -99,7 +99,7 @@ help を表示する。
 | コマンド | 役割 | 主な出力/次の一手 |
 | --- | --- | --- |
 | `atc init [dir]` | collection/contest の atc 状態初期化 | `.atc/`(config/credentials/activities/results/cache/locks)のみ生成。`Cargo.toml`・`src/`・`cases/` は作らない。祖先に `.atc/` があれば拒否。次は `atc join` と案内 |
-| `atc doctor` | 環境診断 | 実行中バイナリのフルパスと PATH 上の解決結果、同名 `atc*` 実行ファイルの競合(PATHEXT sibling を含む)、ブラウザ検出、`.atc/` 書込可否、拡張状態を一覧 |
+| `atc doctor` | 環境診断 | 実行中バイナリのフルパスと PATH 上の解決結果、同名 `atc*` 実行ファイルの競合(PATHEXT sibling を含む)、ブラウザ検出、`.atc/` 書込可否、拡張状態、競技用 Rust/Cargo の要求版・実測版を一覧 |
 | `atc login` | AtCoder ログイン | ペアリング URL を必ず表示。ブラウザを開けた場合も同 URL を表示。未検出時は URL のみ提示し待機。完了時はアカウント名を表示 |
 | `atc extension` | 拡張 export | 同梱 MV3 拡張を `.atc/browser-extension/` へ書き出しパスを表示。login・ネットワーク不要。`atc login` と同一の export 処理。`--json` は `{path, files}` |
 | `atc logout` | 資格情報破棄 | 削除した credential の種別のみ表示 |

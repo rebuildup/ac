@@ -152,7 +152,7 @@ pub(super) fn display_version(display: &str) -> Option<&str> {
         .filter(|s| exact_version(s))
 }
 
-pub(super) fn exact_version(version: &str) -> bool {
+pub(crate) fn exact_version(version: &str) -> bool {
     let mut parts = version.split('.');
     (0..3).all(|_| {
         parts

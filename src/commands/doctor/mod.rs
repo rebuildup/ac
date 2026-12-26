@@ -12,6 +12,7 @@ use crate::commands::emit;
 use crate::error::Result;
 use crate::http::ATCODER_BASE;
 mod project;
+mod rust;
 use crate::ui::Ui;
 
 #[derive(Clone, Debug)]
@@ -24,6 +25,8 @@ pub(crate) struct Check {
     pub warn: bool,
     /// Human-readable detail.
     pub detail: String,
+    /// Structured evidence for checks with explicit requested and observed values.
+    pub data: Option<Value>,
 }
 
 impl Check {
@@ -33,6 +36,7 @@ impl Check {
             ok: true,
             warn: false,
             detail,
+            data: None,
         }
     }
     fn warn(name: &'static str, detail: String) -> Self {
@@ -41,6 +45,7 @@ impl Check {
             ok: false,
             warn: true,
             detail,
+            data: None,
         }
     }
     fn fail(name: &'static str, detail: String) -> Self {
@@ -49,7 +54,13 @@ impl Check {
             ok: false,
             warn: false,
             detail,
+            data: None,
         }
+    }
+
+    fn with_data(mut self, data: Value) -> Self {
+        self.data = Some(data);
+        self
     }
 }
 
@@ -65,6 +76,9 @@ impl Check {
 pub(crate) fn diagnose() -> Vec<Check> {
     let mut checks = env_checks();
     checks.extend(project::project_checks());
+    if let Ok(cwd) = std::env::current_dir() {
+        checks.extend(rust::checks(&cwd));
+    }
     checks.push(network_check());
     checks
 }
@@ -81,11 +95,17 @@ pub fn run(json: bool) -> Result<()> {
 
     let failed = checks.iter().filter(|c| !c.ok && !c.warn).count();
     let value = json!({
-        "checks": checks.iter().map(|c| json!({
-            "name": c.name,
-            "status": if c.ok { "ok" } else if c.warn { "warn" } else { "fail" },
-            "detail": c.detail,
-        })).collect::<Vec<Value>>(),
+        "checks": checks.iter().map(|c| {
+            let mut value = json!({
+                "name": c.name,
+                "status": if c.ok { "ok" } else if c.warn { "warn" } else { "fail" },
+                "detail": c.detail,
+            });
+            if let Some(data) = &c.data {
+                value["data"] = data.clone();
+            }
+            value
+        }).collect::<Vec<Value>>(),
     });
     emit(json, &value, || {
         for c in &checks {
@@ -281,7 +301,10 @@ fn output_bounded(cmd: &mut Command, cap: Duration) -> std::io::Result<Option<Ou
 }
 
 fn tool_check(name: &'static str, args: &[&str]) -> Check {
-    match output_bounded(Command::new(name).args(args), PROBE_TIMEOUT) {
+    match output_bounded(
+        without_tool_install(Command::new(name).args(args)),
+        PROBE_TIMEOUT,
+    ) {
         Ok(Some(out)) if out.status.success() => {
             let first = String::from_utf8_lossy(&out.stdout)
                 .lines()
@@ -298,6 +321,12 @@ fn tool_check(name: &'static str, args: &[&str]) -> Check {
         ),
         Err(e) => Check::warn(name, format!("not found ({e})")),
     }
+}
+
+fn without_tool_install(cmd: &mut Command) -> &mut Command {
+    cmd.env("RUSTUP_AUTO_INSTALL", "0")
+        .env("MISE_AUTO_INSTALL", "false")
+        .env("CARGO_NET_OFFLINE", "true")
 }
 
 #[cfg(test)]

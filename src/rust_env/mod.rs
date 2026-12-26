@@ -17,6 +17,7 @@ mod lock;
 mod official;
 mod project;
 
+pub(crate) use declaration::exact_version;
 pub(crate) use project::{ContestEnv, initialize};
 
 const BUNDLED_LIST_URL: &str =
@@ -158,6 +159,42 @@ impl Cache {
                     .is_some_and(|age| age < REFRESH_AFTER_SECS)
         })
     }
+}
+
+pub(crate) struct DoctorExpectation {
+    pub official: String,
+    pub collection: String,
+    pub confirmed: bool,
+    pub source: String,
+}
+
+pub(crate) fn doctor_expectation(root: &WorkspaceRoot) -> Result<DoctorExpectation> {
+    let settings = project::Settings::read(root)?;
+    let cache = Cache::read(root)?;
+    let (known, _) = cache.selected();
+    let confirmed = cache.fresh(now()?).is_some();
+    let source = cache.verified.as_ref().map_or_else(
+        || format!("bundled snapshot, {}", known.sources.definition_url),
+        |verified| {
+            format!(
+                "{} (checked at Unix {})",
+                known.sources.definition_url, verified.checked_at
+            )
+        },
+    );
+    let collection = settings.toolchain.unwrap_or_else(|| {
+        if settings.bundled {
+            bundled().version
+        } else {
+            known.version.clone()
+        }
+    });
+    Ok(DoctorExpectation {
+        official: known.version,
+        collection,
+        confirmed,
+        source,
+    })
 }
 
 /// Selects the environment for a new contest. All upstream work runs before
