@@ -7,6 +7,7 @@ use std::fs;
 
 use crate::error::{AppError, Result};
 use crate::parse::problem::ProblemStatement;
+use crate::rust_env::ContestEnv;
 use crate::state::{WorkspaceRoot, lock_state};
 use crate::workspace::manifest::{check_bins, ensure_adoptable, ensure_bins, ensure_package};
 use crate::workspace::materialize::{Materialized, is_statement_only, materialize_problem};
@@ -46,6 +47,18 @@ pub(super) enum PendingJoin {
     },
 }
 
+impl PendingJoin {
+    pub(super) fn contest(&self) -> &str {
+        match self {
+            Self::Contest { contest, .. } | Self::Problem { contest, .. } => contest,
+        }
+    }
+
+    pub(super) fn needs_new_package(&self, root: &WorkspaceRoot) -> bool {
+        path_is_missing(&contest_dir_for(root, self.contest()))
+    }
+}
+
 /// Applies a fetched join under the workspace lock. Everything that
 /// can collide is validated *before* the first write: duplicate or
 /// case-folded labels, existing problem directories claiming a
@@ -55,6 +68,7 @@ pub(super) enum PendingJoin {
 pub(super) fn commit_joins(
     root: &WorkspaceRoot,
     pending: PendingJoin,
+    contest_env: Option<&ContestEnv>,
 ) -> Result<Vec<JoinedProblem>> {
     // A pre-#774 flat-layout root is detected and refused, never
     // migrated or mixed with new-layout contest packages; its bytes
@@ -109,6 +123,14 @@ pub(super) fn commit_joins(
 
     // Phase 2 — write: package skeleton, problem dirs, then one
     // atomic manifest update registering every needed `[[bin]]`.
+    if let Some(contest_env) = contest_env {
+        if path_is_missing(&contest_dir) {
+            contest_env.create(
+                &contest_dir,
+                &crate::workspace::manifest::package_name(&contest),
+            )?;
+        }
+    }
     let project = ensure_package(&contest_dir, &contest)?;
     let mut results = Vec::new();
     let mut bin_labels = Vec::new();
@@ -141,6 +163,10 @@ pub(super) fn commit_joins(
     }
     ensure_bins(&project.dir, &bin_labels)?;
     Ok(results)
+}
+
+fn path_is_missing(path: &std::path::Path) -> bool {
+    fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Phase-1 collision checks for [`commit_joins`]: label uniqueness

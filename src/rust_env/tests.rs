@@ -150,9 +150,13 @@ fn refresh_failure_retains_good_cache_and_distinguishes_first_offline_use() {
     assert!(first.verified.is_none());
     let good = refresh(&root, Some("abc490"), || Ok(bundled())).unwrap();
     assert!(good.failure.is_none());
+    let checked = good.verified.as_ref().unwrap().checked_at;
+    assert!(good.fresh(checked + REFRESH_AFTER_SECS - 1).is_some());
+    assert!(good.fresh(checked + REFRESH_AFTER_SECS).is_none());
     let failed = refresh(&root, None, offline).unwrap();
     assert_eq!(failed.selected().1, "cache");
     assert!(failed.failure.is_some());
+    assert!(failed.fresh(checked).is_none());
     let read_back = Cache::read(&root).unwrap();
     assert_eq!(
         read_back.verified.unwrap().checked_at,

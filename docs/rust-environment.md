@@ -10,11 +10,31 @@
 
 同梱スナップショットには edition 2024、直接依存 68 件、各版と明示 feature、`--cfg atcoder`、Cargo.lock の解決結果を収録する。`proconio` は `=0.5.0` に `derive` を指定する。Cargo.lock の SHA-256 は `048cc72a33e7ad848794bfbd0e8044ce18a2fe57bd2ec34143febff26727075e`。本体用 Rust と競技用 Rust は別に管理する。
 
+## ワークスペース設定
+
+`atc init` は `.atc/rust.toml` がない場合に設定例を配置する。省略時は公式追従になる。新規コンテスト生成時に初回または前回成功から 24 時間経過後に再同期し、期限内でも新しいコンテストの rules と保存済みの Rust 版を照合する。版が異なる場合は再同期する。TUI の join・Watch-Join も同じ処理を使う。
+
+```toml
+# 固定する場合の例
+snapshot = "bundled"
+toolchain = "1.89.0"
+edition = "2024"
+dependencies = "none"
+```
+
+`dependencies = "all"` は公式の全直接依存を選ぶ。`dependencies = "none"` は標準ライブラリのみで始める。公式一覧の明示指定は `language-list` に保存できる。既存コンテストは現在の標準ファイルと解答をそのまま使う。
+
+新規コンテストには `rust-toolchain.toml`、`Cargo.toml`、`Cargo.lock`、`.cargo/config.toml` が揃う。コンテストに移動して `cargo fetch --locked` でクレートを取得できる。取得済みの環境なら `cargo build --locked --offline --bin a` でビルドできる。公式の全依存を選ぶ場合は、取得に加えて最初のビルドにも時間がかかる。取得前にオフラインで使う場合は `dependencies = "none"` を選び、指定版の Rust/Cargo を用意する。
+
+## 同期と照合
+
 ```sh
 atc doctor --sync-rust --rust-contest abc490
 atc --json doctor --sync-rust --rust-language-list https://img.atcoder.jp/file/language-update/2025-10/language-list.html
 ```
 
 恒久的な機械可読インデックスは確認できなかった。同期は重要な告知から一覧を探し、一覧の Rust 欄から構築定義へのリンクを辿る。告知から発見できない場合は `--rust-language-list` で公式一覧 URL を指定できる。上流の HTML や構築定義の形式が変わった場合は未確認として扱う。
+
+TUI のコマンドパレットでは `sync Rust environment` から再同期できる。
 
 同期は構築定義から宣言部分を抽出し、シェルを実行せずに検証する。取得元を `atcoder.jp`、`img.atcoder.jp` の言語更新ディレクトリ、固定コミットの公式 Cargo.lock 参照に制限する。同期に失敗した時刻は前回の成功時刻と別に記録する。失敗時は前回検証済みのキャッシュを優先し、初回オフライン時は同梱値を表示する。明示同期が失敗した場合の終了コードは非ゼロになる。

@@ -129,6 +129,8 @@ CLI と TUI のコンテスト全体・単問 join、Watch-Join は同じ雛形�
 
 `atc doctor --sync-rust --rust-contest abc490` で、公式 Rust 環境の出典と対象コンテストのルールを照合できます。[公式 Rust 同期の詳細](docs/rust-environment.md)
 
+新規コンテストは公式 Rust 環境で生成されます。ワークスペースの `.atc/rust.toml` で版や edition、依存の利用を設定できます。[設定と取得手順](docs/rust-environment.md#ワークスペース設定)
+
 ### Cargo だけで実行する
 
 `abc350/` に移動し、入力を渡して標準出力を確認します。親の `.atc/` や `atc` コマンドは不要です。

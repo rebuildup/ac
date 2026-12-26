@@ -15,6 +15,9 @@ use crate::state::{WorkspaceRoot, atomic_write, lock_state};
 mod declaration;
 mod lock;
 mod official;
+mod project;
+
+pub(crate) use project::{ContestEnv, initialize};
 
 const BUNDLED_LIST_URL: &str =
     "https://img.atcoder.jp/file/language-update/2025-10/language-list.html";
@@ -25,6 +28,7 @@ const BUNDLED_LOCK_DIGEST: &str =
     "048cc72a33e7ad848794bfbd0e8044ce18a2fe57bd2ec34143febff26727075e";
 const CACHE_PATH: &str = "cache/rust-environment.json";
 const CACHE_LIMIT: u64 = 5 * 1024 * 1024;
+const REFRESH_AFTER_SECS: u64 = 24 * 60 * 60;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Sources {
@@ -145,6 +149,58 @@ impl Cache {
             |source| (source.snapshot.clone(), "cache"),
         )
     }
+
+    fn fresh(&self, time: u64) -> Option<&Verified> {
+        self.verified.as_ref().filter(|entry| {
+            self.failure.is_none()
+                && time
+                    .checked_sub(entry.checked_at)
+                    .is_some_and(|age| age < REFRESH_AFTER_SECS)
+        })
+    }
+}
+
+/// Selects the environment for a new contest. All upstream work runs before
+/// join takes the workspace lock and before any contest files are written.
+pub(crate) fn for_join(
+    root: &WorkspaceRoot,
+    contest: &str,
+    note: &(dyn Fn(&str) + Sync),
+) -> Result<ContestEnv> {
+    let settings = project::Settings::read(root)?;
+    let snapshot = if settings.bundled {
+        note("using the bundled Rust environment pinned in .atc/rust.toml");
+        bundled()
+    } else {
+        let cache = Cache::read(root)?;
+        let matches = cache.fresh(now()?).is_some_and(|entry| {
+            entry.contest.as_deref() == Some(contest)
+                || official::contest_version(contest)
+                    .is_ok_and(|actual| actual == entry.snapshot.version)
+        });
+        let cache = if matches {
+            cache
+        } else {
+            refresh(root, Some(contest), || {
+                official::fetch_snapshot(settings.language_list.as_deref(), Some(contest))
+            })?
+        };
+        let (snapshot, source) = cache.selected();
+        if let Some(failure) = cache.failure {
+            note(&format!(
+                "warning: {contest} Rust unverified; using Rust {} from {source}: {}",
+                snapshot.version, failure.reason
+            ));
+        } else {
+            note(&format!(
+                "official Rust {} verified for {contest}: {}",
+                snapshot.version, snapshot.sources.definition_url
+            ));
+        }
+        snapshot
+    };
+    snapshot.validate()?;
+    Ok(ContestEnv { snapshot, settings })
 }
 
 fn refresh(
@@ -198,9 +254,7 @@ pub(crate) fn run_sync(
     json: bool,
 ) -> Result<()> {
     let root = crate::workspace::require_root()?;
-    let cache = refresh(&root, contest, || {
-        official::fetch_snapshot(list_override, contest)
-    })?;
+    let cache = sync(&root, list_override, contest)?;
     let (snapshot, fallback) = cache.selected();
     let status = if cache.failure.is_some() {
         "unverified"
@@ -230,6 +284,28 @@ pub(crate) fn run_sync(
         return Err(invalid("could not revalidate official Rust"));
     }
     Ok(())
+}
+
+pub(crate) fn sync_from_tui(root: &WorkspaceRoot) -> Result<String> {
+    let cache = sync(root, None, None)?;
+    let (selected, source) = cache.selected();
+    if let Some(failure) = cache.failure {
+        return Err(invalid(format!(
+            "{}; using Rust {} from {source}",
+            failure.reason, selected.version
+        )));
+    }
+    Ok(format!(
+        "official Rust {} verified: {}",
+        selected.version, selected.sources.definition_url
+    ))
+}
+
+fn sync(root: &WorkspaceRoot, list_override: Option<&str>, contest: Option<&str>) -> Result<Cache> {
+    let settings = project::Settings::read(root)?;
+    refresh(root, contest, || {
+        official::fetch_snapshot(list_override.or(settings.language_list.as_deref()), contest)
+    })
 }
 
 fn invalid(detail: impl std::fmt::Display) -> AppError {

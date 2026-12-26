@@ -55,6 +55,8 @@ pub enum Action {
     Logout,
     /// Open the doctor modal.
     Doctor,
+    /// Revalidate the official Rust environment.
+    SyncRust,
     /// Open settings.
     Settings,
     /// Open keybindings help.
@@ -95,6 +97,7 @@ pub fn items(state: &AppState) -> Vec<Item> {
         ("login to atcoder", "System", "l", Action::Login),
         ("logout", "System", "L", Action::Logout),
         ("doctor diagnostics", "System", "d", Action::Doctor),
+        ("sync Rust environment", "System", "-", Action::SyncRust),
         ("settings", "System", ",", Action::Settings),
         ("keybindings help", "System", "?", Action::Help),
         ("toggle auto-follow", "System", "a", Action::ToggleFollow),

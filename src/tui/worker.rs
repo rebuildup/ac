@@ -62,6 +62,8 @@ pub enum Job {
     Logout,
     /// `atc doctor` diagnostics.
     Doctor,
+    /// Revalidate the official Rust environment.
+    SyncRust,
     /// Refresh `.atc/cache/contests.json` from atcoder.jp (silent).
     FetchContests,
     /// Refresh `.atc/cache/diffs.json` from kenkoooo (silent).
@@ -97,6 +99,7 @@ impl Job {
             Self::Login => "login".to_owned(),
             Self::Logout => "logout".to_owned(),
             Self::Doctor => "doctor".to_owned(),
+            Self::SyncRust => "sync Rust environment".to_owned(),
             Self::FetchContests => "fetch contests".to_owned(),
             Self::FetchDiffs => "fetch diffs".to_owned(),
             Self::FetchHistory { handle } => format!("fetch history {handle}"),
@@ -218,7 +221,7 @@ fn run_job(project: &WorkspaceRoot, job: &Job, tx: &Sender<UiMsg>) -> crate::err
             )?;
         }
         Job::Join { target } => {
-            commands::join::join_target(project, target, noop, noop)?;
+            commands::join::join_target(project, target, noop, &|note| forward_note(tx, note))?;
         }
         Job::Get { problem } => {
             commands::get::refresh_targets(project, &scope, problem.as_deref(), noop)?;
@@ -254,6 +257,7 @@ fn run_job(project: &WorkspaceRoot, job: &Job, tx: &Sender<UiMsg>) -> crate::err
             let checks = commands::doctor::diagnose();
             send(tx, UiMsg::DoctorDone(checks));
         }
+        Job::SyncRust => forward_note(tx, &crate::rust_env::sync_from_tui(project)?),
         Job::FetchContests => {
             let _ = crate::cache::refresh_contests(project);
         }

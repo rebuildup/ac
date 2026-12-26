@@ -295,6 +295,7 @@ contest project のファイル群から再構成できる)。
 .atc/
   config.json         # 設定(チーム共有のため gitignore しない)
   template.rs         # 新規解答の Rust 雛形(チーム共有のため gitignore しない)
+  rust.toml           # 競技用 Rust の利用者設定
   bridge.json         # loopback bridge の port/service token(0600)
   credentials/
     session.json      # REVEL_SESSION 等(0600)
@@ -312,7 +313,7 @@ contest project のファイル群から再構成できる)。
   ネイティブツールから常に利用できる。
 - `.atc/.gitignore` は `credentials/` `bridge.json` `activities/`
   `results/` `cache/` `workspace.lock` `submit/` を除外する。
-  `config.json` と `template.rs` は Git で共有できる。
+  `config.json`、`template.rs`、`rust.toml` は Git で共有できる。
 - `activities/<pid>-<seq>.json`・`results/<contest>/<task>.json`・
   submit ロックは `(contest, task)` の複合 identity でキー付けし、
   同名 label を持つ別コンテストと衝突しない(ファイル名は公式
@@ -351,6 +352,10 @@ contest project のファイル群から再構成できる)。
   `nvim .atc/template.rs` → `atc join abc350` → `nvim abc350/src/a.rs`
   の順で新しい解答に反映できる。空ファイルを含む既存解答を保持し、
   生成後は contest 単体で Cargo を実行できる(§5.2)。
+- 新規コンテストは [公式 Rust 環境](rust-environment.md) を解決し、
+  `rust-toolchain.toml`、`Cargo.toml`、`Cargo.lock`、`.cargo/config.toml` を
+  揃える。公式検証結果は `.atc/cache/rust-environment.json` に置き、
+  明示設定は `.atc/rust.toml` に置く。既存コンテストの解答と環境ファイルを保全する。
 - contest package は単一コンテストの容器である。既に他コンテスト
   の問題を保持する package への join、同一 `(contest, task)` を
   別 label ディレクトリが既に claim している状態での join は、

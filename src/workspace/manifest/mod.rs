@@ -89,7 +89,7 @@ pub fn ensure_package(dir: &Path, contest: &str) -> Result<ContestProject> {
 
 /// Cargo package name for a contest id: `[a-z0-9_-]` kept, anything
 /// else folded to `-`, leading non-letter prefixed with `contest-`.
-fn package_name(contest: &str) -> String {
+pub(crate) fn package_name(contest: &str) -> String {
     let mut out = String::with_capacity(contest.len() + 8);
     for c in contest.trim().chars().flat_map(char::to_lowercase) {
         if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-' {

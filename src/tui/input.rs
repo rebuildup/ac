@@ -320,6 +320,7 @@ fn run_palette_action(state: &mut AppState, action: palette::Action) {
         palette::Action::Login => push(state, Job::Login),
         palette::Action::Logout => push(state, Job::Logout),
         palette::Action::Doctor => open_doctor(state),
+        palette::Action::SyncRust => push(state, Job::SyncRust),
         palette::Action::Settings => {
             state.overlay = Overlay::Settings {
                 section: 0,
