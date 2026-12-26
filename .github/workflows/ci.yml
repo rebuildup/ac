@@ -1,168 +1,74 @@
-name: ci
+name: Windows competition evidence
 
 on:
-  pull_request:
-    branches: [v2, main, 'release-*']
-  push:
-    branches: [main]
   workflow_dispatch:
     inputs:
-      candidate:
-        description: "Also build downloadable candidate binaries as artifacts (no tag, no release)"
-        type: boolean
-        default: false
+      candidate_sha:
+        description: Source commit immediately before the proof-only workflow and scripts
+        required: true
 
 permissions:
   contents: read
-
-concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  actions: read
 
 jobs:
-  # Lane routing per aude-skills ADR-0038 / quality-profile.yaml.
-  # scripts/ci-classify.sh is the interim repo-local classifier; it is
-  # replaced by the common CI router once upstream ships
-  # (rebuildup/aude-skills#349, waiver in quality-profile.yaml).
-  route:
-    name: route
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      lane: ${{ steps.classify.outputs.lane }}
-      matrix: ${{ steps.classify.outputs.matrix }}
+  competition:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+      BASELINE_SHA: 76b30ace24cb6fd1aa680e2634a019b2d3b56fc7
+      BASELINE_RUN: '51939961975'
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 0
-      - name: classify lane
-        id: classify
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          GIT_REF: ${{ github.ref }}
-          BASE_REF: ${{ github.base_ref }}
-          HEAD_REF: ${{ github.head_ref }}
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.sha }}
-          BEFORE_SHA: ${{ github.event.before }}
-        run: scripts/ci-classify.sh >> "$GITHUB_OUTPUT"
-
-  check:
-    name: check (${{ matrix.os }})
-    needs: route
-    if: needs.route.outputs.lane != 'skip'
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJson(needs.route.outputs.matrix) }}
-    env:
-      LANE: ${{ needs.route.outputs.lane }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: install Rust toolchain
-        if: needs.route.outputs.lane != 'docs'
-        shell: bash
-        run: |
-          channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
-          rustup toolchain install "$channel" --component rustfmt --component clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        if: needs.route.outputs.lane != 'docs'
-      - name: validate (${{ env.LANE }})
-        shell: bash
-        run: |
-          case "$LANE" in
-            integration) exec scripts/validate-matrix.sh ;;
-            *) exec "scripts/validate-$LANE.sh" ;;
-          esac
-
-  # Candidate binaries for real-machine trials before the §11
-  # promotion: same targets and archive layout as release.yml, but
-  # uploaded as workflow artifacts only — no tag, no GitHub Release.
-  # Dispatch with `-f candidate=true`; artifacts carry the resolved
-  # commit SHA in their name.
-  candidate:
-    name: candidate ${{ matrix.target }}
-    needs: route
-    if: github.event_name == 'workflow_dispatch' && inputs.candidate
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            kind: tar.gz
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            kind: tar.gz
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            kind: tar.gz
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            kind: zip
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: resolve candidate identity
-        id: id
-        shell: bash
-        run: |
-          sha="$(git rev-parse HEAD)"
-          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
-          echo "candidate ${sha}"
-      - name: install Rust toolchain
-        shell: bash
-        run: |
-          channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
-          rustup toolchain install "$channel"
-          rustup target add "${{ matrix.target }}"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: ${{ matrix.target }}
-      - name: build
-        run: cargo build --release --locked --target ${{ matrix.target }}
-      - name: smoke
-        shell: bash
-        run: |
-          if [ "${{ matrix.kind }}" = "zip" ]; then
-            ./target/${{ matrix.target }}/release/atc.exe --version
-          else
-            ./target/${{ matrix.target }}/release/atc --version
-          fi
-      - name: package (unix)
-        if: matrix.kind == 'tar.gz'
-        shell: bash
-        run: |
-          mkdir -p stage
-          cp "target/${{ matrix.target }}/release/atc" stage/atc
-          chmod +x stage/atc
-          cp src/resources/THIRD_PARTY_LICENSES.txt stage/
-          tar -czf "atc-${{ steps.id.outputs.sha }}-${{ matrix.target }}.tar.gz" \
-            -C stage atc THIRD_PARTY_LICENSES.txt
-      - name: package (windows)
-        if: matrix.kind == 'zip'
+      - name: Verify candidate source and build Windows binary
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force stage | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/atc.exe" stage/atc.exe
-          Copy-Item src/resources/THIRD_PARTY_LICENSES.txt stage/
-          Compress-Archive -Path stage/atc.exe, stage/THIRD_PARTY_LICENSES.txt `
-            -DestinationPath "atc-${{ steps.id.outputs.sha }}-${{ matrix.target }}.zip"
-      - name: checksums
-        shell: bash
+          if ($env:CANDIDATE_SHA -notmatch '^[0-9a-f]{40}$') { throw 'Invalid candidate SHA.' }
+          git diff --exit-code $env:CANDIDATE_SHA HEAD -- src Cargo.toml Cargo.lock rust-toolchain.toml
+          if ($LASTEXITCODE -ne 0) { throw 'The proof branch changes candidate source.' }
+          rustup toolchain install 1.89.0 --profile minimal
+          if ($LASTEXITCODE -ne 0) { throw 'Could not install the official toolchain.' }
+          cargo build --release --locked
+          if ($LASTEXITCODE -ne 0) { throw 'Could not build the candidate.' }
+      - name: Verify and unpack baseline plus official fixtures
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          if [ "${{ matrix.kind }}" = "zip" ]; then
-            sha256sum "atc-${{ steps.id.outputs.sha }}-${{ matrix.target }}.zip" > sums.txt
-          else
-            sha256sum "atc-${{ steps.id.outputs.sha }}-${{ matrix.target }}.tar.gz" > sums.txt
-          fi
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+          $work = '.tmp/runs/powershell-proof'
+          New-Item -ItemType Directory -Force $work | Out-Null
+          & ./docs/evidence/3-3-0/trial-windows.ps1 -RunId $env:BASELINE_RUN -Commit $env:BASELINE_SHA -TrialRoot "$work/baseline" -VerifyOnly
+          $definition = "$work/official-rustc.toml"
+          $lock = "$work/Cargo.lock"
+          Invoke-WebRequest -Uri 'https://img.atcoder.jp/file/language-update/2025-10/088-1-82-0_rustc.toml' -OutFile $definition
+          Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/rust-lang-ja/atcoder-proposal/7a724cdf84202ce3bef84527676e2c398bca7b6e/Cargo.lock' -OutFile $lock
+          if ((Get-FileHash $definition).Hash -ne '5ee20aef18ce71fb24d3ecc2423d39ac05bc0ae6bc1c31eb286a1bed549efafb') { throw 'Official definition changed.' }
+          if ((Get-FileHash $lock).Hash -ne '048cc72a33e7ad848794bfbd0e8044ce18a2fe57bd2ec34143febff26727075e') { throw 'Official lock changed.' }
+          $text = (Get-Content -Raw $definition).Replace("`r`n", "`n")
+          $manifest = [regex]::Match($text, 'cat > ./Cargo.toml << EOF\n([\s\S]+?)\nEOF').Groups[1].Value
+          if ([string]::IsNullOrWhiteSpace($manifest)) { throw 'Official manifest block missing.' }
+          Set-Content -Path "$work/manifest.toml" -Value $manifest -Encoding utf8
+      - name: Run the isolated competition performance comparisons
+        shell: pwsh
+        run: |
+          $work = '.tmp/runs/powershell-proof'
+          $prior = "$work/baseline/$env:BASELINE_SHA/bin/atc.exe"
+          $next = (Resolve-Path './target/release/atc.exe').Path
+          $env:PATH = (Split-Path -Parent $next) + ';' + $env:PATH
+          if ((Get-Command atc).Source -ne $next) { throw 'atc did not resolve to the candidate.' }
+          atc --version
+          if ($LASTEXITCODE -ne 0) { throw 'The native candidate did not start.' }
+          node ./docs/evidence/3-3-0/competition-bench.mjs $prior $next $work "$work/manifest.toml" "$work/Cargo.lock" | Tee-Object -FilePath "$work/trace.jsonl"
+          if ($LASTEXITCODE -ne 0) { throw 'Competition benchmark failed.' }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
         with:
-          name: atc-candidate-${{ steps.id.outputs.sha }}-${{ matrix.target }}
+          name: windows-competition-evidence-${{ inputs.candidate_sha }}
           path: |
-            atc-${{ steps.id.outputs.sha }}-${{ matrix.target }}.${{ matrix.kind }}
-            sums.txt
-          if-no-files-found: error
+            .tmp/runs/powershell-proof/trace.jsonl
+            .tmp/runs/powershell-proof/measurements.json
+          if-no-files-found: ignore
           retention-days: 14
