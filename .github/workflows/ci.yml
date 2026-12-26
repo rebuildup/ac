@@ -6,6 +6,9 @@ on:
       candidate_sha:
         description: Source commit immediately before the proof-only workflow and scripts
         required: true
+      compare_sha:
+        description: Optional baseline source commit for a focused small-fixture comparison
+        required: false
 
 permissions:
   contents: read
@@ -19,6 +22,7 @@ jobs:
       CANDIDATE_SHA: ${{ inputs.candidate_sha }}
       BASELINE_SHA: 76b30ace24cb6fd1aa680e2634a019b2d3b56fc7
       BASELINE_RUN: '51939961975'
+      COMPARE_SHA: ${{ inputs.compare_sha }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -29,11 +33,14 @@ jobs:
           if ($env:CANDIDATE_SHA -notmatch '^[0-9a-f]{40}$') { throw 'Invalid candidate SHA.' }
           git diff --exit-code $env:CANDIDATE_SHA HEAD -- src Cargo.toml Cargo.lock rust-toolchain.toml
           if ($LASTEXITCODE -ne 0) { throw 'The proof branch changes candidate source.' }
-          rustup toolchain install 1.89.0 --profile minimal
-          if ($LASTEXITCODE -ne 0) { throw 'Could not install the official toolchain.' }
+          if (!$env:COMPARE_SHA) {
+            rustup toolchain install 1.89.0 --profile minimal
+            if ($LASTEXITCODE -ne 0) { throw 'Could not install the official toolchain.' }
+          }
           cargo build --release --locked
           if ($LASTEXITCODE -ne 0) { throw 'Could not build the candidate.' }
       - name: Verify and unpack baseline plus official fixtures
+        if: inputs.compare_sha == ''
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -52,6 +59,7 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($manifest)) { throw 'Official manifest block missing.' }
           Set-Content -Path "$work/manifest.toml" -Value $manifest -Encoding utf8
       - name: Run the isolated competition performance comparisons
+        if: inputs.compare_sha == ''
         shell: pwsh
         run: |
           $work = '.tmp/runs/powershell-proof'
@@ -63,6 +71,25 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'The native candidate did not start.' }
           node ./docs/evidence/3-3-0/competition-bench.mjs $prior $next $work "$work/manifest.toml" "$work/Cargo.lock" | Tee-Object -FilePath "$work/trace.jsonl"
           if ($LASTEXITCODE -ne 0) { throw 'Competition benchmark failed.' }
+      - name: Compare reruns with and without saved bridge coordinates
+        if: inputs.compare_sha != ''
+        shell: pwsh
+        run: |
+          if ($env:COMPARE_SHA -notmatch '^[0-9a-f]{40}$') { throw 'Invalid comparison SHA.' }
+          $work = Join-Path $PWD '.tmp/runs/powershell-proof'
+          New-Item -ItemType Directory -Force $work | Out-Null
+          Copy-Item target/release/atc.exe "$work/candidate.exe"
+          $env:CARGO_TARGET_DIR = (Resolve-Path target).Path
+          git worktree add --detach "$work/source-before" $env:COMPARE_SHA
+          if ($LASTEXITCODE -ne 0) { throw 'Could not check out the comparison source.' }
+          Push-Location "$work/source-before"
+          cargo build --release --locked
+          if ($LASTEXITCODE -ne 0) { throw 'Could not build the comparison source.' }
+          Pop-Location
+          Copy-Item target/release/atc.exe "$work/baseline.exe"
+          Remove-Item Env:CARGO_TARGET_DIR
+          node ./docs/evidence/3-3-0/competition-bench.mjs "$work/baseline.exe" "$work/candidate.exe" $work | Tee-Object -FilePath "$work/trace.jsonl"
+          if ($LASTEXITCODE -ne 0) { throw 'Loopback benchmark failed.' }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:

@@ -6,11 +6,15 @@ import { spawn } from 'node:child_process';
 import { performance } from 'node:perf_hooks';
 
 const [priorBin, nextBin, scratch, definition, officialLock] = process.argv.slice(2);
-if (!officialLock) throw new Error('Expected baseline, candidate, scratch, official manifest, and official Cargo.lock.');
-const official = await fs.readFile(definition, 'utf8');
-const lock = await fs.readFile(officialLock, 'utf8');
-const officialVersion = official.match(/^edition\s*=\s*"([^"]+)"/m)?.[1];
-assert.equal(officialVersion, '2024');
+if (!scratch || Boolean(definition) !== Boolean(officialLock)) {
+  throw new Error('Expected baseline, candidate, scratch, and optional official manifest and Cargo.lock.');
+}
+const official = definition ? await fs.readFile(definition, 'utf8') : '';
+const lock = officialLock ? await fs.readFile(officialLock, 'utf8') : '';
+if (official) {
+  const edition = official.match(/^edition\s*=\s*"([^"]+)"/m)?.[1];
+  assert.equal(edition, '2024');
+}
 const root = await fs.mkdtemp(path.join(path.resolve(scratch), 'competition-bench-'));
 const rows = [];
 const childEnv = { ...process.env };
@@ -112,9 +116,15 @@ async function scenario(version, bin, kind, trial) {
   };
   log('cold', await measure(bin, pkg, args, true));
   log('warm', await measure(bin, pkg, args, true));
+  if (!official) {
+    // The fixture owns this workspace and the previous CLI has exited.
+    // Do not read or log the contents of the bridge coordinates.
+    await fs.unlink(path.join(workspace, '.atc', 'bridge.json'));
+    log('warm-fresh-bridge', await measure(bin, pkg, args, true));
+  }
   await fs.appendFile(source, '// changed before test\n');
   log('save', await measure(bin, pkg, args, true));
-  if (version === 'candidate') {
+  if (official && version === 'candidate') {
     const prepared = await fixture(path.join(root, `${kind}-${trial}-prepared`), kind === 'official');
     log('prepare', await measure(bin, prepared.pkg, [...args, '--prepare'], false));
     log('prepared-first', await measure(bin, prepared.pkg, args, true));
@@ -124,7 +134,7 @@ async function scenario(version, bin, kind, trial) {
 }
 
 console.log(JSON.stringify({ platform: process.platform, arch: process.arch, cpu: os.cpus()[0]?.model, node: process.version }));
-for (const kind of ['small', 'official']) {
+for (const kind of official ? ['small', 'official'] : ['small']) {
   for (let trial = 1; trial <= 3; trial++) {
     const variants = [['baseline', priorBin], ['candidate', nextBin]];
     if (trial % 2 === 0) variants.reverse();
