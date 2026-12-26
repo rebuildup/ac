@@ -66,11 +66,24 @@ fn hints(state: &AppState) -> &'static [(&'static str, &'static str, FooterActio
                 ("Esc", "close", A::CloseOverlay),
             ],
         },
-        Overlay::SubmitConfirm => &[
+        Overlay::SubmitConfirm(_) => &[
             ("Enter", "submit", A::None),
             ("Esc", "cancel", A::CloseOverlay),
         ],
-        Overlay::Doctor => &[("Esc", "close", A::CloseOverlay)],
+        Overlay::SubmitPreparing { .. } | Overlay::SubmitFeedback { .. } | Overlay::Doctor => {
+            &[("Esc", "close", A::CloseOverlay)]
+        }
+        Overlay::RustUpdate { result, .. } => {
+            if matches!(result, Some(Ok(report)) if report.plan.is_some()) {
+                &[
+                    ("a", "apply Rust update", A::None),
+                    ("↑↓", "scroll", A::None),
+                    ("Esc", "close", A::CloseOverlay),
+                ]
+            } else {
+                &[("↑↓", "scroll", A::None), ("Esc", "close", A::CloseOverlay)]
+            }
+        }
         Overlay::Help => &[("Esc/q", "close", A::CloseOverlay)],
         Overlay::None => {
             if state.problems.is_empty() {

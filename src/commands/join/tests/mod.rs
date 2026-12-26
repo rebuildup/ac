@@ -6,10 +6,17 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::commit::{PendingItem, PendingJoin, commit_joins};
+use super::commit::{PendingItem, PendingJoin};
 use crate::parse::problem::{LocalizedStatement, ProblemStatement};
 use crate::state::WorkspaceRoot;
 use crate::workspace::{ContestProject, ProblemInfo, canonical_problem_url};
+
+fn commit_joins(
+    root: &WorkspaceRoot,
+    pending: PendingJoin,
+) -> crate::error::Result<Vec<super::JoinedProblem>> {
+    super::commit::commit_joins(root, pending, None)
+}
 
 fn temp_root() -> (tempfile::TempDir, WorkspaceRoot) {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -392,3 +399,5 @@ fn standalone_root_rejects_foreign_contest_join() {
 }
 
 mod preflight;
+mod rust_env;
+mod template;

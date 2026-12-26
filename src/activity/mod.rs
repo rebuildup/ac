@@ -221,15 +221,15 @@ pub(crate) fn activity_live(activity: &Activity, now: u64) -> bool {
 /// Merges thread-local op metadata (route) into the record before a
 /// write so live displays see it as soon as it is published.
 fn sync_op_meta(activity: &mut Activity) {
-    if activity.route.is_none() {
-        if let Some(route) = OP_ROUTE.with(|cell| cell.borrow().clone()) {
-            activity.route = Some(route);
-        }
+    if activity.route.is_none()
+        && let Some(route) = OP_ROUTE.with(|cell| cell.borrow().clone())
+    {
+        activity.route = Some(route);
     }
-    if activity.submission_id.is_none() {
-        if let Some(id) = OP_SUBMISSION_ID.with(|cell| cell.borrow().clone()) {
-            activity.submission_id = Some(id);
-        }
+    if activity.submission_id.is_none()
+        && let Some(id) = OP_SUBMISSION_ID.with(|cell| cell.borrow().clone())
+    {
+        activity.submission_id = Some(id);
     }
 }
 

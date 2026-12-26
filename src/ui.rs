@@ -242,6 +242,18 @@ impl Spinner {
         let _ = err.flush();
     }
 
+    /// Prints a result on stdout while keeping the spinner off its line.
+    pub(crate) fn print_result(&self, line: &str) {
+        if self.active {
+            let mut err = io::stderr().lock();
+            let _ = write!(err, "\r\x1b[2K");
+            let _ = err.flush();
+            println!("{line}");
+        } else {
+            println!("{line}");
+        }
+    }
+
     /// Stops the spinner and clears its line.
     pub fn finish(self) {
         self.halt();

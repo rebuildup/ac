@@ -33,23 +33,15 @@ pub fn pairing_fragment(port: u16, token: &str, ttl_secs: u64) -> String {
 /// Full login URL carrying the pairing fragments: the one-time
 /// `atc-login` session pairing (bound to `trial`), the `atc-trial`
 /// attempt capability the extension echoes back with the session
-/// import, the persistent `atc-service` Turnstile pairing, and the
+/// import, and the
 /// read-only `atc-state` pairing (same port+token while
 /// `bridge.json` is stable).
 #[must_use]
 pub fn login_url(port: u16, token: &str, state_token: &str, ttl_secs: u64, trial: &str) -> String {
     format!(
-        "https://atcoder.jp/login#{}&atc-trial={trial}&atc-service={port}.{token}&atc-state={port}.{state_token}",
+        "https://atcoder.jp/login#{}&atc-trial={trial}&atc-state={port}.{state_token}",
         pairing_fragment(port, token, ttl_secs)
     )
-}
-
-/// `atc-turnstile=<port>.<token>` wake-up fragment for the submit
-/// URL, plus the read-only `atc-state=<port>.<token>` pairing so a
-/// submit-only flow still arms state polling.
-#[must_use]
-pub fn turnstile_fragment(port: u16, token: &str, state_token: &str) -> String {
-    format!("atc-turnstile={port}.{token}&atc-state={port}.{state_token}")
 }
 
 /// Best-effort default-browser name for doctor output.

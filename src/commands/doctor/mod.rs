@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -12,6 +12,7 @@ use crate::commands::emit;
 use crate::error::Result;
 use crate::http::ATCODER_BASE;
 mod project;
+mod rust;
 use crate::ui::Ui;
 
 #[derive(Clone, Debug)]
@@ -24,6 +25,8 @@ pub(crate) struct Check {
     pub warn: bool,
     /// Human-readable detail.
     pub detail: String,
+    /// Structured evidence for checks with explicit requested and observed values.
+    pub data: Option<Value>,
 }
 
 impl Check {
@@ -33,6 +36,7 @@ impl Check {
             ok: true,
             warn: false,
             detail,
+            data: None,
         }
     }
     fn warn(name: &'static str, detail: String) -> Self {
@@ -41,6 +45,7 @@ impl Check {
             ok: false,
             warn: true,
             detail,
+            data: None,
         }
     }
     fn fail(name: &'static str, detail: String) -> Self {
@@ -49,7 +54,13 @@ impl Check {
             ok: false,
             warn: false,
             detail,
+            data: None,
         }
+    }
+
+    fn with_data(mut self, data: Value) -> Self {
+        self.data = Some(data);
+        self
     }
 }
 
@@ -65,6 +76,9 @@ impl Check {
 pub(crate) fn diagnose() -> Vec<Check> {
     let mut checks = env_checks();
     checks.extend(project::project_checks());
+    if let Ok(cwd) = std::env::current_dir() {
+        checks.extend(rust::checks(&cwd));
+    }
     checks.push(network_check());
     checks
 }
@@ -81,11 +95,17 @@ pub fn run(json: bool) -> Result<()> {
 
     let failed = checks.iter().filter(|c| !c.ok && !c.warn).count();
     let value = json!({
-        "checks": checks.iter().map(|c| json!({
-            "name": c.name,
-            "status": if c.ok { "ok" } else if c.warn { "warn" } else { "fail" },
-            "detail": c.detail,
-        })).collect::<Vec<Value>>(),
+        "checks": checks.iter().map(|c| {
+            let mut value = json!({
+                "name": c.name,
+                "status": if c.ok { "ok" } else if c.warn { "warn" } else { "fail" },
+                "detail": c.detail,
+            });
+            if let Some(data) = &c.data {
+                value["data"] = data.clone();
+            }
+            value
+        }).collect::<Vec<Value>>(),
     });
     emit(json, &value, || {
         for c in &checks {
@@ -111,14 +131,17 @@ pub fn run(json: bool) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn check_rust_override(dir: &Path) -> Result<()> {
+    let override_name = std::env::var("RUSTUP_TOOLCHAIN").ok();
+    rust::check_explicit_override(dir, override_name.as_deref())
+}
+
 fn env_checks() -> Vec<Check> {
     let mut checks = vec![binary_check()];
     let cargo_ok = push_tool_check(&mut checks, "cargo", &["--version"]);
     push_tool_check(&mut checks, "rustc", &["--version"]);
-    if !cargo_ok {
-        if let Some(check) = rustup_home_check() {
-            checks.push(check);
-        }
+    if !cargo_ok && let Some(check) = rustup_home_check() {
+        checks.push(check);
     }
     checks.push(Check::ok("browser", browser::detect_browser().to_owned()));
     checks
@@ -262,11 +285,31 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// kills the child on expiry. `Ok(None)` means timed out; spawn
 /// errors propagate as `Err`.
 fn output_bounded(cmd: &mut Command, cap: Duration) -> std::io::Result<Option<Output>> {
-    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    use std::io::{Read, Seek};
+    fn captured(mut file: fs::File) -> std::io::Result<Vec<u8>> {
+        let limit = file.metadata()?.len().min(1024 * 1024);
+        file.rewind()?;
+        let mut bytes = Vec::new();
+        file.take(limit).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+    // Anonymous files have no EOF dependency on inherited pipe handles.
+    let stdout = tempfile::tempfile()?;
+    let stderr = tempfile::tempfile()?;
     let deadline = Instant::now() + cap;
+    let mut child = cmd
+        .stdout(stdout.try_clone()?)
+        .stderr(stderr.try_clone()?)
+        .spawn()?;
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => return child.wait_with_output().map(Some),
+            Ok(Some(status)) => {
+                return Ok(Some(Output {
+                    status,
+                    stdout: captured(stdout)?,
+                    stderr: captured(stderr)?,
+                }));
+            }
             Ok(None) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(25));
             }
@@ -281,7 +324,10 @@ fn output_bounded(cmd: &mut Command, cap: Duration) -> std::io::Result<Option<Ou
 }
 
 fn tool_check(name: &'static str, args: &[&str]) -> Check {
-    match output_bounded(Command::new(name).args(args), PROBE_TIMEOUT) {
+    match output_bounded(
+        without_tool_install(Command::new(name).args(args)),
+        PROBE_TIMEOUT,
+    ) {
         Ok(Some(out)) if out.status.success() => {
             let first = String::from_utf8_lossy(&out.stdout)
                 .lines()
@@ -298,6 +344,12 @@ fn tool_check(name: &'static str, args: &[&str]) -> Check {
         ),
         Err(e) => Check::warn(name, format!("not found ({e})")),
     }
+}
+
+fn without_tool_install(cmd: &mut Command) -> &mut Command {
+    cmd.env("RUSTUP_AUTO_INSTALL", "0")
+        .env("MISE_AUTO_INSTALL", "false")
+        .env("CARGO_NET_OFFLINE", "true")
 }
 
 #[cfg(test)]
@@ -358,6 +410,23 @@ mod tests {
         )
         .expect("write settings");
         assert!(rustup_home_diagnosis(dir.path()).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_bounded_returns_without_waiting_for_descendants() {
+        let started = Instant::now();
+        let result = output_bounded(
+            Command::new("sh").args(["-c", "echo ready; sleep 15 &"]),
+            PROBE_TIMEOUT,
+        )
+        .expect("spawn shell")
+        .expect("shell must finish within the probe deadline");
+        assert_eq!(result.stdout, b"ready\n");
+        assert!(
+            started.elapsed() < PROBE_TIMEOUT,
+            "waited for the descendant"
+        );
     }
 
     #[cfg(unix)]

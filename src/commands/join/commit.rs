@@ -7,6 +7,7 @@ use std::fs;
 
 use crate::error::{AppError, Result};
 use crate::parse::problem::ProblemStatement;
+use crate::rust_env::ContestEnv;
 use crate::state::{WorkspaceRoot, lock_state};
 use crate::workspace::manifest::{check_bins, ensure_adoptable, ensure_bins, ensure_package};
 use crate::workspace::materialize::{Materialized, is_statement_only, materialize_problem};
@@ -46,6 +47,18 @@ pub(super) enum PendingJoin {
     },
 }
 
+impl PendingJoin {
+    pub(super) fn contest(&self) -> &str {
+        match self {
+            Self::Contest { contest, .. } | Self::Problem { contest, .. } => contest,
+        }
+    }
+
+    pub(super) fn needs_new_package(&self, root: &WorkspaceRoot) -> bool {
+        needs_scaffold(&contest_dir_for(root, self.contest()))
+    }
+}
+
 /// Applies a fetched join under the workspace lock. Everything that
 /// can collide is validated *before* the first write: duplicate or
 /// case-folded labels, existing problem directories claiming a
@@ -55,6 +68,7 @@ pub(super) enum PendingJoin {
 pub(super) fn commit_joins(
     root: &WorkspaceRoot,
     pending: PendingJoin,
+    contest_env: Option<&ContestEnv>,
 ) -> Result<Vec<JoinedProblem>> {
     // A pre-#774 flat-layout root is detected and refused, never
     // migrated or mixed with new-layout contest packages; its bytes
@@ -105,15 +119,26 @@ pub(super) fn commit_joins(
             .collect();
     let needed_bins = validate_items(&contest_dir, &contest, &items, &claims)?;
     check_bins(&contest_dir, &needed_bins)?;
+    let template = crate::workspace::template::load(root)?;
 
     // Phase 2 — write: package skeleton, problem dirs, then one
     // atomic manifest update registering every needed `[[bin]]`.
+    if let Some(contest_env) = contest_env
+        && needs_scaffold(&contest_dir)
+    {
+        contest_env.create(&contest_dir)?;
+    }
     let project = ensure_package(&contest_dir, &contest)?;
     let mut results = Vec::new();
     let mut bin_labels = Vec::new();
     for item in &items {
         let scaffold = !is_statement_only(&item.task);
-        let materialized = materialize_problem(&project, &item.statement, &item.label, scaffold)?;
+        let materialized = materialize_problem(
+            &project,
+            &item.statement,
+            &item.label,
+            scaffold.then_some(template.as_ref()),
+        )?;
         // A `[[bin]]` is registered only when a `src/<label>.rs`
         // actually exists — statement-only problems and deleted
         // solutions must never leave a broken target in the manifest.
@@ -135,6 +160,15 @@ pub(super) fn commit_joins(
     }
     ensure_bins(&project.dir, &bin_labels)?;
     Ok(results)
+}
+
+fn needs_scaffold(path: &std::path::Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            meta.is_dir() && fs::read_dir(path).is_ok_and(|mut items| items.next().is_none())
+        }
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 /// Phase-1 collision checks for [`commit_joins`]: label uniqueness
@@ -214,14 +248,14 @@ fn validate_items<'a>(
         // ambiguous; never adopt or rename it by guess. Re-joining
         // the same entry is the idempotent path.
         let claim_key = format!("{contest}/{}", item.task);
-        if let Some(existing) = claims.get(&claim_key) {
-            if existing.cases_dir() != case_dir {
-                return Err(AppError::usage(format!(
-                    "problem entry `{}` already claims {claim_key}; refusing to also claim it from `{}`",
-                    existing.cases_dir().display(),
-                    item.label
-                )));
-            }
+        if let Some(existing) = claims.get(&claim_key)
+            && existing.cases_dir() != case_dir
+        {
+            return Err(AppError::usage(format!(
+                "problem entry `{}` already claims {claim_key}; refusing to also claim it from `{}`",
+                existing.cases_dir().display(),
+                item.label
+            )));
         }
         let mut recognized = false;
         if crate::workspace::is_problem_dir(&case_dir) {
@@ -375,7 +409,7 @@ fn existing_contests(contest_dir: &std::path::Path) -> std::collections::BTreeSe
 /// Directory the contest package lives in. Collection roots get
 /// `<root>/<contest>`; a standalone contest root is its own package
 /// (the join must name the same contest).
-fn contest_dir_for(root: &WorkspaceRoot, contest: &str) -> std::path::PathBuf {
+pub(super) fn contest_dir_for(root: &WorkspaceRoot, contest: &str) -> std::path::PathBuf {
     if crate::workspace::is_contest_package(&root.root) {
         return root.root.clone();
     }

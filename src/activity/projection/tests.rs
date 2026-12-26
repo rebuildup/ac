@@ -25,6 +25,7 @@ fn sample_results() -> ProblemResults {
     ProblemResults {
         problem: "abc350/abc350_a".to_owned(),
         test: Some(TestResultFile {
+            provenance: None,
             all_pass: true,
             cases: vec![CaseResult {
                 case: 1,
@@ -34,6 +35,8 @@ fn sample_results() -> ProblemResults {
                 exit_code: Some(0),
                 status: "ok".to_owned(),
                 cmd: "cargo run --release".to_owned(),
+                input_file: "sample_1.in".to_owned(),
+                input: Some("private stdin sentinel".to_owned()),
                 expected: "1\n".to_owned(),
                 actual: "1\n".to_owned(),
                 stderr: String::new(),
@@ -79,7 +82,7 @@ fn projection_whitelists_and_redacts() {
         },
     );
     let results = sample_results();
-    crate::activity::results::record_test(&project, &[]).ok();
+    crate::activity::results::record_test(&project, &[], &[]).ok();
     // Write the results file directly to control content.
     let path = result_path(&project, "abc350", "abc350_a");
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -111,6 +114,9 @@ fn projection_whitelists_and_redacts() {
     assert_eq!(p["problem"], "abc350/abc350_a");
     // Stdout / commands must never leave the process.
     let case = &p["test"]["cases"][0];
+    assert!(case.get("input_file").is_none());
+    assert!(case.get("input").is_none());
+    assert!(!state.to_string().contains("private stdin sentinel"));
     assert!(case.get("actual").is_none());
     assert!(case.get("expected").is_none());
     assert!(case.get("cmd").is_none());
@@ -275,7 +281,7 @@ fn oversized_results_file_is_counted_as_truncated() {
     bytes[..1].copy_from_slice(b"{");
     std::fs::write(&path, bytes).unwrap();
     // A normal sibling problem still projects.
-    crate::activity::results::record_test(&project, &[]).ok();
+    crate::activity::results::record_test(&project, &[], &[]).ok();
 
     let state = project_state(&project);
     assert_eq!(state["truncated"]["problems"], 1);

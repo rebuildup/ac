@@ -100,10 +100,11 @@ fn parse_end_time(text: &str) -> Option<u64> {
     let mut normalized = text.replacen('T', " ", 1);
     // Offset may carry a colon (`+09:00`); the shared parser wants
     // `+0900`.
-    if let Some(pos) = normalized.rfind(['+', '-']) {
-        if pos > 10 && normalized.len() - pos == 6 {
-            normalized.remove(pos + 3);
-        }
+    if let Some(pos) = normalized.rfind(['+', '-'])
+        && pos > 10
+        && normalized.len() - pos == 6
+    {
+        normalized.remove(pos + 3);
     }
     crate::cache::parse::parse_fixed_time(&normalized)
 }

@@ -15,7 +15,8 @@ use crate::workspace::compare_case_inputs;
 use super::SkippedTarget;
 
 /// All targets' case pairs: `(problem, (input, expected) cases)`.
-pub(super) type CollectedCases = Vec<(ProblemRef, Vec<(PathBuf, PathBuf)>)>;
+pub(crate) type CasePair = (PathBuf, PathBuf);
+pub(super) type CollectedCases = Vec<(ProblemRef, Vec<CasePair>)>;
 
 /// Collects case pairs for every target. With several targets a
 /// collection failure skips that problem (recorded in `skipped`);
@@ -46,7 +47,11 @@ pub(super) fn collect_all_cases(
 
 /// Collects `(input, expected)` pairs for `problem`, optionally only
 /// the 1-based `--case N`.
-fn collect_cases(problem: &ProblemRef, only: Option<usize>) -> Result<Vec<(PathBuf, PathBuf)>> {
+pub(crate) fn collect_cases(
+    problem: &ProblemRef,
+    only: Option<usize>,
+) -> Result<Vec<(PathBuf, PathBuf)>> {
+    problem.verify_files()?;
     let dir = problem.cases_dir();
     if !dir.is_dir() {
         return Err(AppError::usage(format!(

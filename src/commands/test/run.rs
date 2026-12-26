@@ -7,10 +7,12 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use serde::Serialize;
 
 use crate::error::{AppError, Result, io};
 
@@ -23,28 +25,38 @@ use super::engine::CaseRun;
 /// hang the case forever. Past the grace we keep the bytes drained
 /// so far and detach the threads.
 const DRAIN_GRACE: Duration = Duration::from_secs(2);
+const FIRST_POLL: Duration = Duration::from_millis(1);
+const MAX_POLL: Duration = Duration::from_millis(16);
+
+/// Wall-clock boundaries in microseconds, including OS and scheduling time.
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub(crate) struct CaseTiming {
+    input: u64,
+    spawn: u64,
+    wait: u64,
+    drain: u64,
+}
+
+fn micros(duration: Duration) -> u64 {
+    u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
+}
 
 /// One output pipe being drained on a helper thread into `buf`.
 struct Drain {
     /// Bytes read so far (appended incrementally).
     buf: Arc<Mutex<Vec<u8>>>,
-    /// `true` once the read loop hit EOF/error.
-    done: Arc<AtomicBool>,
-    /// Reader thread; detached when the grace period expires.
-    #[allow(dead_code)]
-    handle: std::thread::JoinHandle<()>,
 }
 
 impl Drain {
     /// Spawns a thread copying `pipe` into a shared buffer.
-    fn spawn(mut pipe: impl Read + Send + 'static) -> Self {
+    fn spawn(mut pipe: impl Read + Send + 'static, done: Sender<()>) -> Self {
         let buf = Arc::new(Mutex::new(Vec::new()));
-        let done = Arc::new(AtomicBool::new(false));
-        let (buf_thread, done_thread) = (Arc::clone(&buf), Arc::clone(&done));
-        let handle = std::thread::spawn(move || {
+        let buf_thread = Arc::clone(&buf);
+        std::thread::spawn(move || {
             let mut chunk = [0u8; 8192];
             loop {
                 match pipe.read(&mut chunk) {
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                     Ok(0) | Err(_) => break,
                     Ok(n) => buf_thread
                         .lock()
@@ -52,22 +64,19 @@ impl Drain {
                         .extend_from_slice(&chunk[..n]),
                 }
             }
-            done_thread.store(true, Ordering::SeqCst);
+            let _ = done.send(());
         });
-        Self { buf, done, handle }
-    }
-
-    /// `true` when the pipe reached EOF.
-    fn finished(&self) -> bool {
-        self.done.load(Ordering::SeqCst)
+        Self { buf }
     }
 
     /// Drained bytes so far.
     fn take(&self) -> Vec<u8> {
-        self.buf
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        std::mem::take(
+            &mut *self
+                .buf
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 }
 
@@ -86,58 +95,92 @@ impl Drain {
 pub(super) fn run_case(exe: &Path, input: &Path, timeout: Duration) -> Result<CaseRun> {
     let started = Instant::now();
     let data = fs::read(input).map_err(|e| io(input, e))?;
+    let input_digest = ring::digest::digest(&ring::digest::SHA256, &data);
+    let input = String::from_utf8_lossy(&data).into_owned();
+    let input_read = Instant::now();
     let mut child: Child = Command::new(exe)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| AppError::env(format!("cannot run {}: {e}", exe.display())))?;
+    let spawned = Instant::now();
     if let Some(mut stdin) = child.stdin.take() {
         std::thread::spawn(move || {
             let _ = stdin.write_all(&data);
         });
     }
-    let stdout = child.stdout.take().map(Drain::spawn);
-    let stderr = child.stderr.take().map(Drain::spawn);
-    let deadline = Instant::now() + timeout;
-    let (timed_out, exit_status) = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break (false, Some(status)),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    break (true, child.wait().ok());
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(e) => {
-                return Err(AppError::env(format!(
-                    "cannot wait for {}: {e}",
-                    exe.display()
-                )));
-            }
-        }
-    };
-    // The child is reaped; give the drains a bounded moment to reach
-    // EOF, then keep whatever arrived (#676).
+    let (done, drained) = mpsc::channel();
+    let stdout = child
+        .stdout
+        .take()
+        .map(|pipe| Drain::spawn(pipe, done.clone()));
+    let stderr = child.stderr.take().map(|pipe| Drain::spawn(pipe, done));
+    let (timed_out, exit_status) = wait_for_case(&mut child, &drained, timeout)
+        .map_err(|e| AppError::env(format!("cannot wait for {}: {e}", exe.display())))?;
+    let exited = Instant::now();
+    // All drain senders dropping means both readers finished. If a
+    // descendant still holds a pipe, keep the bytes collected so far.
     let grace = Instant::now() + DRAIN_GRACE;
-    while Instant::now() < grace
-        && [stdout.as_ref(), stderr.as_ref()]
-            .into_iter()
-            .flatten()
-            .any(|d| !d.finished())
-    {
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    while drained
+        .recv_timeout(grace.saturating_duration_since(Instant::now()))
+        .is_ok()
+    {}
     let stdout_bytes = stdout.as_ref().map_or_else(Vec::new, Drain::take);
     let stderr_bytes = stderr.as_ref().map_or_else(Vec::new, Drain::take);
+    let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
+    let finished = Instant::now();
     Ok(CaseRun {
+        input_digest,
+        input,
         timed_out,
         exit_code: exit_status.and_then(|status| status.code()),
-        stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
-        stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
-        elapsed: started.elapsed(),
+        stdout,
+        stderr,
+        elapsed: finished - started,
+        timing: CaseTiming {
+            input: micros(input_read - started),
+            spawn: micros(spawned - input_read),
+            wait: micros(exited - spawned),
+            drain: micros(finished - exited),
+        },
     })
+}
+
+fn wait_for_case(
+    child: &mut Child,
+    drained: &Receiver<()>,
+    timeout: Duration,
+) -> std::io::Result<(bool, Option<ExitStatus>)> {
+    let started = Instant::now();
+    let mut delay = FIRST_POLL;
+    let mut drains_open = true;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok((false, Some(status))),
+            Ok(None) => {}
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err);
+            }
+        }
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            let _ = child.kill();
+            return Ok((true, child.wait().ok()));
+        }
+        let wait = delay.min(remaining);
+        if drains_open {
+            // EOF usually accompanies exit and wakes the poll early. A
+            // program may also close both pipes and continue running.
+            drains_open = drained.recv_timeout(wait) != Err(RecvTimeoutError::Disconnected);
+        } else {
+            std::thread::sleep(wait);
+        }
+        delay = (delay * 2).min(MAX_POLL);
+    }
 }
 
 #[cfg(all(test, unix))]

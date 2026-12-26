@@ -7,8 +7,7 @@
 //!   `atc` process runs" contract.
 //! - A *foreign* live bridge → [`EnsureSlot::Remote`]; the command
 //!   uses the token-authenticated HTTP relay endpoints
-//!   (`/auth/turnstile/request|await`, `/auth/session`) instead of
-//!   stealing `bridge.json` or the Turnstile job maps. Both bridges
+//!   (`/auth/session`) instead of stealing `bridge.json`. Both bridges
 //!   project the same `.atc/` files, so `/state` stays consistent.
 //!
 //! The slot is cached per `(process, root)`: TUI worker threads and
@@ -22,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::{Bridge, MintAnswer, bridge_alive};
+use super::{Bridge, bridge_alive, loopback_probe_agent};
 use crate::error::{AppError, Result};
 use crate::state::{BridgeInfo, WorkspaceRoot, load_bridge};
 
@@ -121,7 +120,8 @@ fn remote_verified(project: &WorkspaceRoot, info: &BridgeInfo) -> bool {
     // `/health` is a liveness probe on the hot path of every command:
     // it gets a short timeout so a wedged responder cannot stall
     // CLI/TUI for the full relay timeout.
-    let result = ureq::get(&format!("http://127.0.0.1:{}/health", info.port))
+    let result = loopback_probe_agent()
+        .get(&format!("http://127.0.0.1:{}/health", info.port))
         .timeout(Duration::from_secs(3))
         .set("Authorization", &format!("Bearer {}", info.service_token))
         .call();
@@ -235,20 +235,20 @@ fn ensure_inner(project: &WorkspaceRoot) -> Result<EnsureSlot> {
             // adopt the winner as Remote instead of serving split
             // state behind stale coordinates.
             let ours = bridge.info().clone();
-            if let Some(published) = load_bridge(project) {
-                if published.port != ours.port || published.service_token != ours.service_token {
-                    drop(bridge);
-                    if bridge_alive(published.port) && remote_verified(project, &published) {
-                        return Ok(EnsureSlot::Remote(published));
-                    }
-                    // Winner died between publish and probe: report
-                    // honestly rather than claiming ownership of
-                    // coordinates that are already gone.
-                    return Err(AppError::usage(
-                        "lost the bridge start race and the winning \
-                         bridge is already gone; retry the command",
-                    ));
+            if let Some(published) = load_bridge(project)
+                && (published.port != ours.port || published.service_token != ours.service_token)
+            {
+                drop(bridge);
+                if bridge_alive(published.port) && remote_verified(project, &published) {
+                    return Ok(EnsureSlot::Remote(published));
                 }
+                // Winner died between publish and probe: report
+                // honestly rather than claiming ownership of
+                // coordinates that are already gone.
+                return Err(AppError::usage(
+                    "lost the bridge start race and the winning \
+                         bridge is already gone; retry the command",
+                ));
             }
             let bridge = Arc::new(bridge);
             OWNED_BRIDGES
@@ -261,10 +261,11 @@ fn ensure_inner(project: &WorkspaceRoot) -> Result<EnsureSlot> {
             // Lost a start race: a peer published a live bridge
             // between our probe and bind — attach to it instead of
             // failing or stealing `bridge.json`.
-            if let Some(info) = load_bridge(project) {
-                if bridge_alive(info.port) && remote_verified(project, &info) {
-                    return Ok(EnsureSlot::Remote(info));
-                }
+            if let Some(info) = load_bridge(project)
+                && bridge_alive(info.port)
+                && remote_verified(project, &info)
+            {
+                return Ok(EnsureSlot::Remote(info));
             }
             Err(err)
         }
@@ -311,72 +312,6 @@ fn post(info: &BridgeInfo, path: &str, body: &Value) -> Result<(u16, Option<Valu
 }
 
 impl BridgeInfo {
-    /// Registers a Turnstile mint request on the *remote* bridge;
-    /// returns the job id the extension will answer.
-    ///
-    /// # Errors
-    /// Non-200 response or transport failure.
-    pub(crate) fn turnstile_request_remote(&self, sitekey: &str) -> Result<String> {
-        let (status, body) = post(
-            self,
-            "/auth/turnstile/request",
-            &json!({ "sitekey": sitekey }),
-        )?;
-        if status != 200 {
-            return Err(AppError::env(format!(
-                "remote bridge rejected turnstile request (HTTP {status})"
-            )));
-        }
-        body.and_then(|v| v.get("id")?.as_str().map(str::to_owned))
-            .ok_or_else(|| AppError::env("remote bridge returned no turnstile id".to_owned()))
-    }
-
-    /// Cancels an unanswered remote Turnstile job — best-effort; a
-    /// dead bridge or already-answered job is not an error.
-    pub(crate) fn turnstile_cancel_remote(&self, id: &str) {
-        let _ = post(self, "/auth/turnstile/cancel", &json!({ "id": id }));
-    }
-
-    /// One bounded wait for a remote Turnstile answer: `Ok(Some)` =
-    /// delivered (token or mint error), `Ok(None)` = still pending.
-    ///
-    /// # Errors
-    /// Transport failure, unknown job id, or unexpected status.
-    pub(crate) fn turnstile_await_remote(
-        &self,
-        id: &str,
-        wait: Duration,
-    ) -> Result<Option<MintAnswer>> {
-        let wait_ms = u64::try_from(wait.as_millis())
-            .unwrap_or(u64::MAX)
-            .min(25_000);
-        let (status, body) = get(
-            self,
-            &format!("/auth/turnstile/await?id={id}&wait_ms={wait_ms}"),
-        )?;
-        match status {
-            200 => {
-                let value = body.unwrap_or(Value::Null);
-                if let Some(token) = value.get("token").and_then(Value::as_str) {
-                    return Ok(Some(Ok(token.to_owned())));
-                }
-                if let Some(error) = value.get("error").and_then(Value::as_str) {
-                    return Ok(Some(Err(error.to_owned())));
-                }
-                // `200 {}` — the job is still pending (answers are
-                // peeked server-side, so a delivered answer may be
-                // re-read after a lost response).
-                Ok(None)
-            }
-            404 => Err(AppError::env(format!(
-                "remote bridge lost turnstile job {id}"
-            ))),
-            other => Err(AppError::env(format!(
-                "remote bridge await failed (HTTP {other})"
-            ))),
-        }
-    }
-
     /// Mints a login trial on the *remote* bridge — the per-attempt
     /// capability the session poll and the extension's `/auth/import`
     /// are bound to.

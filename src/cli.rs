@@ -26,9 +26,30 @@ pub enum Command {
     },
     /// Diagnose the environment: binary path, PATH conflicts, tools,
     /// browser, project state.
-    Doctor,
+    #[command(group(clap::ArgGroup::new("rust_action").args(["sync_rust", "inspect_rust", "apply_rust"])))]
+    Doctor {
+        /// Revalidate the official Rust environment for this workspace.
+        #[arg(long)]
+        sync_rust: bool,
+        /// Official language list URL to use if announcement discovery fails.
+        #[arg(long, requires = "sync_rust")]
+        rust_language_list: Option<String>,
+        /// Contest for Rust inspection, application, or the official rules cross-check.
+        #[arg(long, requires = "rust_action")]
+        rust_contest: Option<String>,
+        /// Inspect changes to an existing contest's generated Rust environment.
+        #[arg(long)]
+        inspect_rust: bool,
+        /// Apply a Rust update using the plan from --inspect-rust.
+        #[arg(long, value_name = "PLAN")]
+        apply_rust: Option<String>,
+    },
     /// Log in to `AtCoder` via the browser bridge extension.
-    Login,
+    Login {
+        /// Display a private pairing URL for manual browser recovery.
+        #[arg(long)]
+        show_pairing_url: bool,
+    },
     /// Export the bundled browser extension (no login required).
     Extension,
     /// Discard the stored `AtCoder` session.
@@ -44,13 +65,25 @@ pub enum Command {
         /// Problem to refresh (default: all joined problems).
         problem: Option<String>,
     },
-    /// Build and run local test cases.
+    /// Build and run local test cases, or prepare a build.
     Test {
         /// Problem to test (default: all joined problems).
         problem: Option<String>,
-        /// Run only case N (1-based, in filename order).
+        /// Build one selected solution without running cases.
+        #[arg(long, conflicts_with_all = ["case", "timeout", "list", "verbose"])]
+        prepare: bool,
+        /// Prebuild collection dependencies or fetch dependencies for a joined contest.
+        #[arg(long, requires = "prepare")]
+        dependencies_only: bool,
+        /// Select case N (1-based, in natural filename order).
         #[arg(long)]
         case: Option<usize>,
+        /// Show input, expected output, stdout and stderr for every run.
+        #[arg(long, conflicts_with = "list")]
+        verbose: bool,
+        /// List case input and expected output without building or running.
+        #[arg(long)]
+        list: bool,
         /// Per-case timeout in seconds.
         #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
         timeout: u64,

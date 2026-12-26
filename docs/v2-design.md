@@ -99,20 +99,21 @@ help を表示する。
 | コマンド | 役割 | 主な出力/次の一手 |
 | --- | --- | --- |
 | `atc init [dir]` | collection/contest の atc 状態初期化 | `.atc/`(config/credentials/activities/results/cache/locks)のみ生成。`Cargo.toml`・`src/`・`cases/` は作らない。祖先に `.atc/` があれば拒否。次は `atc join` と案内 |
-| `atc doctor` | 環境診断 | 実行中バイナリのフルパスと PATH 上の解決結果、同名 `atc*` 実行ファイルの競合(PATHEXT sibling を含む)、ブラウザ検出、`.atc/` 書込可否、拡張状態を一覧 |
-| `atc login` | AtCoder ログイン | ペアリング URL を必ず表示。ブラウザを開けた場合も同 URL を表示。未検出時は URL のみ提示し待機。完了時はアカウント名を表示 |
+| `atc doctor` | 環境診断 | 実行中バイナリのフルパスと PATH 上の解決結果、同名 `atc*` 実行ファイルの競合(PATHEXT sibling を含む)、ブラウザ検出、`.atc/` 書込可否、拡張状態、競技用 Rust/Cargo の要求版・実測版を一覧 |
+| `atc login [--show-pairing-url]` | AtCoder ログイン | ブラウザーを開いて操作を待つ。手動ペアリング URL は明示オプション時のみ表示し、活動記録には保存しない。完了時はアカウント名を表示 |
 | `atc extension` | 拡張 export | 同梱 MV3 拡張を `.atc/browser-extension/` へ書き出しパスを表示。login・ネットワーク不要。`atc login` と同一の export 処理。`--json` は `{path, files}` |
 | `atc logout` | 資格情報破棄 | 削除した credential の種別のみ表示 |
 | `atc join <target>` | 問題準備 | target はコンテスト ID(`abc350`)・問題参照(`abc350_a`)・task URL・問題 URL。collection cwd で実行し `<root>/<contest>/` の独立パッケージを生成/更新(§5)。コンテスト指定で配下全問題を一括準備。終了済みコンテストは `/register` POST を投げず practice として扱う(§5)。次は `atc test` と案内 |
 | `atc get [problem]` | 再取得 | `cases/` サンプルと `problem.json` 制約の更新。`src/<label>.rs`・ユーザーケースは保持。差分があれば変更ファイル一覧 |
-| `atc test [problem] [--case N] [--timeout SEC]` | ローカルテスト | 各ケースの pass/fail と最初の失敗 diff、実行コマンドを表示。contest project を cwd に `cargo build --bin <label>`。既定 timeout 30 秒 |
-| `atc submit [problem] [--language PATTERN]` | 提出と結果確認 | `src/<label>.rs` を提出 → Turnstile 必要時は拡張 bridge 経由で token 取得 → 判定結果(AC/WA/…と実行時間)と結果ページ URL を表示。`--language` 省略時は `.atc/config.json` の `language`、既定 `rust` |
+| `atc test [problem] [--case N] [--timeout SEC] [--verbose\|--list]` | ローカルテスト | ファイル名つきの判定一覧と全失敗の入力・期待出力・stdout・stderr・再実行コマンド。単独ケースまたは `--verbose` は成功分も表示し、`--list` は実行・結果更新なしで入出力を表示。contest project 内で `cargo build --bin <label>`。既定 timeout 30 秒 |
+| `atc test [problem] --prepare [--dependencies-only]` | 競技前のビルド準備 | 選択した 1 問題をテストと同じ Cargo 設定でビルド。依存のみを指定した collection では選択済み Rust 環境から生成した一時パッケージをビルド。問題指定時とコンテスト内では `cargo fetch` を実行 |
+| `atc submit [problem] [--language PATTERN]` | 提出と結果確認 | `src/<label>.rs` を提出 → Turnstile が必要なら未送信で停止し公式フォームを案内 → 判定結果(AC/WA/…と実行時間)と結果ページ URL を表示。`--language` 省略時は `.atc/config.json` の `language`、既定 `rust` |
 
 - `atc submit` の提出 ID 特定契約(#768): baseline 取得 → POST →
   新規行の特定を `(contest, task)` 単位の OS advisory lock
   (`.atc/submit/<contest>-<task>.lock`)で直列化し、CLI/TUI の
   同時実行でも baseline→POST→ID 確定が交錯しないようにする
-  (Turnstile 待機と判定ポーリングは lock 区間外)。baseline は
+  (判定ポーリングは lock 区間外)。baseline は
   POST 直前に取り、`submissions/me` の表欠落・行破損・未認証は
   「0 件」と区別して POST 前に fail closed する。ID は
   「baseline に無い ID かつ task リンク一致」の行のみを候補とし、
@@ -130,6 +131,15 @@ help を表示する。
   ID は存在せず、同一 task・言語・サイズの外部提出(ブラウザ等、
   per-task lock の対象外)は区別できない。この限界を利用者向け
   エラーメッセージにも明示する。
+- 提出前に公式フォームで対象タスクを照合し、版付きの Rust とその
+  言語 ID を一意に確定する。CLI は対象・ソース・言語を表示して進み、
+  TUI は確認した対象・ソース・言語に固定する。送信直前にソースを
+  再確認し、確認済みのソースや言語 ID が変わった場合は未送信で停止する。
+  公式フォームの言語とローカルの実効ツールチェーンの一致は別の確認事項。
+- 提出前のローカルテスト判定は、現行ソースと全ケースの内容が
+  実行前後で一致する全件 PASS の記録を使う。同一内容の一部再実行が
+  PASS なら直前の全件 PASS の根拠を保持する。失敗、内容変更、部分検証、
+  根拠の無い旧形式を区別し、`submit_require_pass` は既存どおり警告のみ。
 - 設定ファイルは `.atc/config.json`(§5)。CLI フラグが常に優先。
   環境変数は診断用に限定し、通常経路の挙動を変えない。
 - 終了コード: 0=成功、1=ユーザ修正可能な失敗、2=環境/内部エラー。
@@ -294,6 +304,8 @@ contest project のファイル群から再構成できる)。
 ```text
 .atc/
   config.json         # 設定(チーム共有のため gitignore しない)
+  template.rs         # 新規解答の Rust 雛形(チーム共有のため gitignore しない)
+  rust.toml           # 競技用 Rust の利用者設定
   bridge.json         # loopback bridge の port/service token(0600)
   credentials/
     session.json      # REVEL_SESSION 等(0600)
@@ -311,7 +323,7 @@ contest project のファイル群から再構成できる)。
   ネイティブツールから常に利用できる。
 - `.atc/.gitignore` は `credentials/` `bridge.json` `activities/`
   `results/` `cache/` `workspace.lock` `submit/` を除外する。
-  `config.json` は除外しない。
+  `config.json`、`template.rs`、`rust.toml` は Git で共有できる。
 - `activities/<pid>-<seq>.json`・`results/<contest>/<task>.json`・
   submit ロックは `(contest, task)` の複合 identity でキー付けし、
   同名 label を持つ別コンテストと衝突しない(ファイル名は公式
@@ -331,6 +343,8 @@ contest project のファイル群から再構成できる)。
 - `atc init [dir]` は collection(または standalone contest)直下に
   `.atc/` を生成する。`Cargo.toml`・`src/`・`cases/` は生成しない。
   祖先に `.atc/` がある場合は既存 workspace 内とみなし拒否する。
+  既定の `.atc/template.rs` は欠落時だけ配置するため、既存 workspace
+  のルートでも `atc init` を再実行して追加できる。
 - `atc join <target>` は contest package を `<root>/<contest>/` に
   生成/更新する。全問題 join は tasks 表の公式識別子で label を
   決め、問題ごとに `src/<label>.rs`(解答雛形)と
@@ -340,6 +354,28 @@ contest project のファイル群から再構成できる)。
   ものに限り、表に無い task ID は推測で文面を取りに行かず明示的に
   失敗する。既存の `src/<label>.rs`・ユーザーケース・マニフェスト
   内容は上書きしない。
+- CLI の全問題・単問 join と TUI の join・Watch-Join は同一経路で、
+  書き込み前に workspace の `.atc/template.rs` を一度読み込む。
+  新規解答にその UTF-8 の内容をそのまま複製する。欠落時は組込みの
+  既定値を使い、読み取り不能・不正 UTF-8・非通常ファイル・リンクは
+  コンテストの書き込み前にエラーにする。
+  `nvim .atc/template.rs` → `atc join abc350` → `nvim abc350/src/a.rs`
+  の順で新しい解答に反映できる。空ファイルを含む既存解答を保持し、
+  生成後は contest 単体で Cargo を実行できる(§5.2)。
+- 新規コンテストは [公式 Rust 環境](rust-environment.md) を解決し、
+  `rust-toolchain.toml`、`Cargo.toml`、`Cargo.lock`、`.cargo/config.toml` を
+  揃える。公式検証結果は `.atc/cache/rust-environment.json` に置き、
+  明示設定は `.atc/rust.toml` に置く。既存コンテストの Rust 環境は、
+  生成記録と一致する場合に限り、CLI・TUI 共通の差分確認と明示適用で更新できる。
+  解答と `[[bin]]` は保持する。
+- collection の明示的な依存準備は、選択済み依存と lock を持つ
+  独立した一時 Cargo package を atc が生成してビルドする。Cargo の
+  出力先が既定の場合、準備成功以降の `atc test` と準備は collection の
+  `.atc/cache/dependency-target/` を共有する。明示的な Cargo 出力先を
+  優先し、Cargo の artifact freshness をテスト結果に記録する。
+  同じ collection 内で bin 名・プロファイルが一致する atc 実行は、
+  ビルドから全ケースの終了まで排他する。各コンテストの Cargo 操作は
+  独立したまま維持する。
 - contest package は単一コンテストの容器である。既に他コンテスト
   の問題を保持する package への join、同一 `(contest, task)` を
   別 label ディレクトリが既に claim している状態での join は、
@@ -425,12 +461,6 @@ manifest の `[[bin]]` `path` を `src/<label>.rs` に更新する。
 
 - UDS・名前付きパイプ・バックグラウンド常駐プロセスを一切使わない。
   すべてのコマンドは起動 → 処理 → 終了の stateless 実行。
-- `atc submit` が Turnstile token を必要とする間だけ、プロセス内に
-  `127.0.0.1` の HTTP bridge を立てる(寿命 = コマンド寿命)。
-  TUI が起動する submit ジョブも同じコマンドコアを worker thread で
-  走らせるため、bridge の寿命はそのジョブに限定される。
-  daemon の再起動耐性・port 永続化問題はこの設計では発生しない。
-
 ### ログイン / Turnstile の最小境界
 
 配送契約は ADR-0016/0018/0020 を継承し、配送経路は first-party
@@ -441,19 +471,17 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
 - `atc login`: bridge を起動し、`.atc/bridge.json` に port と
   service token を保存。pairing fragment
   `atc-login=<port>.<token>.<expiresAt>` 付きの AtCoder ログイン URL を
-  **必ずテキスト表示**し、既定ブラウザが検出できた場合のみ開く。
-  検出できない・失敗した場合は Chrome 等への無断フォールバックをせず、
-  URL を提示して手動で開くよう案内する。拡張は `chrome.storage.session`
+  既定ブラウザで開く。URL の表示は `atc login --show-pairing-url` の
+  テキスト出力時に限る。ブラウザが開かない場合はこのコマンドを再実行し、
+  表示された URL を手動で開くよう案内する。拡張は `chrome.storage.session`
   の pairing で `REVEL_SESSION` を bridge(`/auth/import`)へ POST し、
   atc はそれを HTTP クライアントへ取り込んで AtCoder `/settings` で
   verify してから `.atc/credentials/` に保存する。
-- `atc submit`: `.atc/bridge.json` の service pairing
-  (`atc-service=<port>.<token>`)を拡張が `chrome.storage.local` に
-  保持している前提で、Turnstile が必要なときだけ token を要求する。
-  port が前回と同じなら再 pairing 不要。bind 失敗で port が変わった
-  場合は service token も再生成し、`atc login` の再実行で再連携する。
-- 拡張が未接続・browser が閉じている場合、submit は推測で進めず
-  「拡張機能の接続が必要」という明確なエラーと次の一手を返す。
+- `atc submit`: 公式フォームが Turnstile を要求する場合は POST 前に
+  未送信として停止する。対象問題の公式ページで利用者が認証し、タスク、
+  Rust の選択、ローカルソースとの一致を確認して明示提出する。
+  復旧案内は秘密を含まない。POST 後に受付結果が判明しない場合は、
+  公式の自分の提出一覧を案内し、再送しない。
 - **表示してよい秘密と表示してはいけない秘密の境界**: 表示を許すのは
   loopback 限定・期限付きの pairing URL(fragment)だけである。
   一方、`REVEL_SESSION` 等の永続 credential、cookie 値、
@@ -462,9 +490,9 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
   bridge は loopback bind・body size 上限・Host 検査・CORS origin
   制限を行う。
 - **拡張機能側の視覚的ステータス**: 常時の状態面は toolbar
-  badge と action popup(セッション連携・submit pairing・
+  badge と action popup(セッション連携・実行状態連携・
   module 有効数・設定への導線)に置く。bridge の認証操作
-  (Turnstile mint・session import)の進行は操作を始めた
+  (session import)の進行は操作を始めた
   counterpart タブの toolbar badge で示し、ページへ常設の
   待機表示は置かない。AtCoder ページ上の atc 実行状態は
   `run-status` module のコンパクト chip(タスクページは題名
@@ -478,11 +506,8 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
   `fetch` は CORS / Mixed Content / Private Network Access 制約で
   ブロックされるため使わない)。スリープ中の Service Worker を
   即時起床させるため、`atcoder.jp` 上の content script が URL
-  フラグメント(`#atc-turnstile=<port>.<token>`)またはページイベントを
-  受け取った瞬間に `chrome.runtime.sendMessage` を送る。
-  `atc submit` は Turnstile 要求時にまず数秒だけ拡張からの応答を
-  待ち、応答がなければ `#atc-turnstile=` 付き URL を端末に表示して
-  待機する。一定時間応答がない場合はハングせず明確なエラーを返す。
+  フラグメントまたはページイベントを受け取った瞬間に
+  `chrome.runtime.sendMessage` を送る。
 
 ### ブラウザ向け状態 projection(#860)
 
@@ -512,12 +537,9 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
   プロセス終了まで serve する。`test`/`get`/`join`/`submit`/
   TUI worker のコマンドコアは `ensure_state` を best-effort で
   呼び、bridge 起動失敗でコマンド自体を失敗させない。
-  `submit`/`login` は `ensure` の slot を使い、`Owned` なら
-  従来の in-process job map、`Remote` なら認証付き HTTP relay
-  (`POST /auth/turnstile/request`・`GET /auth/turnstile/await`・
-  `GET /auth/session`)で Turnstile/session をやり取りする。
-  これにより TUI 常駐中の CLI submit/login や CLI↔CLI 並行でも
-  `bridge.json`・Turnstile job・auth 経路を奪い合わない。
+  `login` は `ensure` の slot を使い、`Owned` ならプロセス内の
+  セッショントライアル、`Remote` なら認証付き HTTP relay
+  (`/auth/session`)でセッションを受け取る。
 - **鮮度と帰属**: `live` は `activity_live`(active かつ heartbeat
   10s 以内)で計算する。bridge が落ちた後は拡張は最後に取得した
   projection を `generated_at_ms` 付きの最終既知として扱い、live
@@ -636,7 +658,7 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
   設定変更は serialize された `atcMainConfigure` func 経由で
   `window.__atcMainConfig` / `__atcMainModules[id].onConfig`
   に届き、MAIN 側モジュールは `onConfig({enabled, mode})` で
-  boot/teardown を駆動する(Turnstile mint と同じ注入経路)。
+  boot/teardown を駆動する。
   MAIN world では chrome.* API と atcSettings が使えないため、
   永続化が必要な表示設定はページ origin の localStorage に
   閉じる(`perf-graph` の showPerformance)。
@@ -694,8 +716,9 @@ release-3.2.0 での契約変更:
   root 解決・読み書きの対象とし、旧 `.ac/` の解決・併用・fallback・
   自動移行・alias は存在しない。code namespace は `ATC_DIR_NAME` /
   `atc_dir` / `atc-*`、browser bridge/extension は `atc.*` storage
-  key・`atc-*` runtime message・`#atc-login`/`#atc-service`/
-  `#atc-turnstile` fragment・`atc-*` DOM id/alarm/log/thread を使う。
+  key・`atc-*` runtime message・`#atc-login`/`#atc-service`
+  fragment・`atc-*` DOM id/alarm/log/thread を使う。
+  `#atc-turnstile` fragment は v3.3.0 の提出契約変更で廃止する(§6)。
   crates.io package `atcoder-cli` は旧製品名ではないため継続する。
   単一 `[[bin]]` の改名は one-binary 不変条件(単一 crate・単一
   バイナリ)を維持する。CLI 呼出・workspace state・拡張 protocol を
@@ -731,7 +754,7 @@ release-3.2.0 での契約変更:
   `logout`/`doctor` は CLI と同じ `commands::*` コアを worker
   thread で実行し、進行は `.atc/activities/`・`.atc/results/` 経由で
   双方向に同期する。別ペインの CLI 実行も同じ契約で TUI に映る。
-- 常駐状態はファイルのみ。TUI・ファイル監視・Turnstile 待機は
+- 常駐状態はファイルのみ。TUI・ファイル監視は
   必要なプロセスの生存期間に限定し、daemon を持たない。
 
 ### 8.2 Solve 画面(唯一の静止画面)
@@ -744,8 +767,15 @@ release-3.2.0 での契約変更:
   contest project / 問題ディレクトリの mtime、選択問題の
   `cases/` を再読し、`nvim` 保存・別プロセスの CLI/TUI 実行・
   judge 進行をキー入力なしで反映する。
-- `auto_follow`(既定 on)で最新 save/activity の問題に追従、
-  `auto_test_on_save` で保存を debounce(400ms)して自動 test。
+- `auto_follow`(既定 on)で最新 save/activity の問題に追従する。
+  パレットで今の TUI セッションの自動ビルドを許可すると、選択問題の
+  保存を 400 ms まとめて先行ビルドする。`auto_test_on_save` が有効なら
+  自動テストを実行する。セッション開始時は毎回未許可とする。
+- 複数問題のテストでは問題単位で判定を表示・保存してから次の問題を
+  ビルドする。ビルド・実行・全体の経過時間を表示し、JSON には
+  ケースごとの入力読込・起動・終了待ち・出力回収時間も含める。
+- ワークスペース内で Cargo の出力ディレクトリを共有する場合に備え、
+  同名バイナリ・同一プロファイルの準備とテストはケース実行終了まで直列化する。
 - 複数ジョブ(例: `submit a` 判定待ち + `test b` 実行中)を問題
   行・Active Jobs strip に並列表示する。
 

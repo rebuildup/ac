@@ -126,6 +126,10 @@ fn case(problem: &ProblemRef, verdict: Verdict, pass: bool) -> CaseReport {
         status: "ok",
         exit_code: Some(0),
         elapsed_ms: 12,
+        timing_us: None,
+        input_file: "sample_1.in".to_owned(),
+        input_digest: Some(ring::digest::digest(&ring::digest::SHA256, b"1\n")),
+        input: Some("1\n".to_owned()),
         expected: "1\n".to_owned(),
         actual: "1\n".to_owned(),
         stderr: String::new(),
@@ -133,13 +137,135 @@ fn case(problem: &ProblemRef, verdict: Verdict, pass: bool) -> CaseReport {
     }
 }
 
+fn test_inputs(project: &WorkspaceRoot, contest: &str, task: &str, count: usize) -> ProblemRef {
+    let mut problem = problem(contest, task, "a");
+    problem.package = project.root.join(contest);
+    let source = problem.source_path();
+    fs::create_dir_all(source.parent().unwrap()).expect("src dir");
+    fs::write(&source, "fn main() {}").expect("source");
+    let cases = problem.cases_dir();
+    fs::create_dir_all(&cases).expect("cases dir");
+    for index in 1..=count {
+        fs::write(cases.join(format!("sample_{index}.in")), b"1\n").expect("input");
+        fs::write(cases.join(format!("sample_{index}.out")), b"1\n").expect("expected");
+    }
+    problem
+}
+
+#[test]
+fn transient_changes_to_executed_bytes_invalidate_pass() {
+    let (_dir, project) = temp_project();
+    let a = test_inputs(&project, "abc351", "abc351_a", 1);
+    let mut row = case(&a, Verdict::Pass, true);
+    row.expected = "temporary".into();
+    record_test(&project, &[row], &[TestAttempt::begin(&a, None)]).unwrap();
+    assert_eq!(
+        submission_test_status(&project, &a, "fn main() {}"),
+        TestStatus::Stale
+    );
+}
+
+#[test]
+fn a_changed_pair_cannot_be_recorded_as_a_full_pass() {
+    let (_dir, project) = temp_project();
+    let a = test_inputs(&project, "abc351", "abc351_a", 1);
+    let old = a.cases_dir().join("old.out");
+    fs::write(&old, "old").unwrap();
+    let attempt = TestAttempt::begin_cases(&a, None, &[(a.cases_dir().join("sample_1.in"), old)]);
+    record_test(&project, &[case(&a, Verdict::Pass, true)], &[attempt]).unwrap();
+    assert_eq!(
+        submission_test_status(&project, &a, "fn main() {}"),
+        TestStatus::Stale
+    );
+}
+
+#[test]
+fn provenance_distinguishes_failures_partial_checks_fresh_passes_and_edits() {
+    let (_dir, project) = temp_project();
+    let a = test_inputs(&project, "abc351", "abc351_a", 2);
+    let b = test_inputs(&project, "abc350", "abc350_a", 2);
+    let source = "fn main() {}";
+    let first = case(&a, Verdict::Pass, true);
+    let mut second = case(&a, Verdict::Pass, true);
+    second.case = 2;
+    let mut wrong = case(&a, Verdict::Wa, false);
+    wrong.case = 2;
+    let status = || submission_test_status(&project, &a, source);
+    let run = |only, rows: &[CaseReport]| {
+        record_test(&project, rows, &[TestAttempt::begin(&a, only)]).expect("record result");
+    };
+
+    run(None, &[case(&a, Verdict::Pass, true), wrong]);
+    assert_eq!(status(), TestStatus::Failed("WA".to_owned()));
+    run(Some(1), std::slice::from_ref(&first));
+    assert_eq!(status(), TestStatus::Partial);
+
+    let mut full_second = case(&a, Verdict::Pass, true);
+    full_second.case = 2;
+    run(None, &[case(&a, Verdict::Pass, true), full_second]);
+    assert_eq!(status(), TestStatus::Full);
+    assert_eq!(
+        submission_test_status(&project, &b, source),
+        TestStatus::Unverified
+    );
+    run(Some(1), std::slice::from_ref(&first));
+    assert_eq!(status(), TestStatus::FullWithPartialRerun);
+    let saved = read_results(&project, a.contest(), a.task())
+        .unwrap()
+        .test
+        .unwrap();
+    assert_eq!(saved.cases.len(), 1, "latest partial rows remain available");
+    assert!(!saved.all_pass, "the latest run did not cover all cases");
+
+    fs::write(a.cases_dir().join("sample_2.out"), b"changed\n").expect("case edit");
+    assert_eq!(status(), TestStatus::Stale);
+    run(None, &[]);
+    assert_eq!(
+        status(),
+        TestStatus::Failed("run did not complete".to_owned())
+    );
+
+    let during = TestAttempt::begin(&a, None);
+    let edited = "fn main() { println!(\"edited\"); }";
+    fs::write(a.source_path(), edited).expect("edit during test");
+    record_test(&project, &[first, second], &[during]).expect("record interrupted inputs");
+    let after_edit = submission_test_status(&project, &a, edited);
+    assert_eq!(after_edit, TestStatus::Stale);
+}
+
+#[test]
+fn legacy_all_pass_is_unverified_for_submit() {
+    let (_dir, project) = temp_project();
+    let a = test_inputs(&project, "abc350", "abc350_a", 1);
+    let results = ProblemResults {
+        problem: a.key(),
+        test: Some(TestResultFile {
+            all_pass: true,
+            cases: Vec::new(),
+            updated_at_ms: now_ms(),
+            provenance: None,
+        }),
+        ..ProblemResults::default()
+    };
+    write_results(&project, a.contest(), a.task(), &results).expect("old result");
+    assert_eq!(
+        submission_test_status(&project, &a, "fn main() {}"),
+        TestStatus::Unverified
+    );
+}
+
 #[test]
 fn test_and_submit_results_persist_per_contest_task() {
     let (_dir, project) = temp_project();
-    let a = problem("abc350", "abc350_a", "a");
-    let b = problem("abc351", "abc351_a", "a"); // same label, other contest
+    let a = test_inputs(&project, "abc350", "abc350_a", 1);
+    let b = test_inputs(&project, "abc351", "abc351_a", 1); // same label, other contest
     let cases = vec![case(&a, Verdict::Pass, true), case(&b, Verdict::Wa, false)];
-    record_test(&project, &cases).expect("record test");
+    record_test(
+        &project,
+        &cases,
+        &[TestAttempt::begin(&a, None), TestAttempt::begin(&b, None)],
+    )
+    .expect("record test");
     let ra = read_results(&project, "abc350", "abc350_a").expect("a results");
     assert!(ra.test.as_ref().expect("test").all_pass);
     assert_eq!(ra.problem, "abc350/abc350_a");
@@ -255,8 +381,12 @@ fn record_test_refuses_linked_results_dir() {
     std::os::unix::fs::symlink(&outside, project.results_dir()).expect("symlink results");
     let a = problem("abc350", "abc350_a", "a");
 
-    let err = record_test(&project, &[case(&a, Verdict::Pass, true)])
-        .expect_err("linked results dir must be refused");
+    let err = record_test(
+        &project,
+        &[case(&a, Verdict::Pass, true)],
+        &[TestAttempt::begin(&a, None)],
+    )
+    .expect_err("linked results dir must be refused");
     assert!(err.to_string().contains("symlink"), "{err}");
     // Nothing was written through the link.
     assert!(fs::read_dir(&outside).expect("outside").next().is_none());
@@ -271,8 +401,12 @@ fn record_test_refuses_junctioned_results_dir() {
     crate::workspace::boundary::junction_for_test(&project.results_dir(), &outside);
     let a = problem("abc350", "abc350_a", "a");
 
-    let err = record_test(&project, &[case(&a, Verdict::Pass, true)])
-        .expect_err("junctioned results dir must be refused");
+    let err = record_test(
+        &project,
+        &[case(&a, Verdict::Pass, true)],
+        &[TestAttempt::begin(&a, None)],
+    )
+    .expect_err("junctioned results dir must be refused");
     assert!(err.to_string().contains("symlink/junction"), "{err}");
     assert!(fs::read_dir(&outside).expect("outside").next().is_none());
 }

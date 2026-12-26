@@ -55,10 +55,10 @@ fn click_at(state: &mut AppState, rects: &Rects, x: u16, y: u16) {
     }
     // Rail rows: strict `(x, y)` hit-test, then scroll + contest
     // filter mapping back to the problem index.
-    if let Some(row) = rects.rail_row_at(x, y) {
-        if let Some(index) = state.rail_index(state.rail_scroll + row) {
-            state.select(index);
-        }
+    if let Some(row) = rects.rail_row_at(x, y)
+        && let Some(index) = state.rail_index(state.rail_scroll + row)
+    {
+        state.select(index);
     }
 }
 
@@ -92,16 +92,15 @@ fn overlay_click(state: &mut AppState, rects: &Rects, x: u16, y: u16) {
         }
         return;
     }
-    if matches!(state.overlay, Overlay::Profile { .. }) {
-        if let Some(crate::tui::layout::OverlayHit::ProfileTab(tab)) = rects.overlay_hit_at(x, y) {
-            if let Overlay::Profile { input, .. } = state.overlay.clone() {
-                state.overlay = Overlay::Profile {
-                    tab,
-                    item: 0,
-                    input,
-                };
-            }
-        }
+    if matches!(state.overlay, Overlay::Profile { .. })
+        && let Some(crate::tui::layout::OverlayHit::ProfileTab(tab)) = rects.overlay_hit_at(x, y)
+        && let Overlay::Profile { input, .. } = state.overlay.clone()
+    {
+        state.overlay = Overlay::Profile {
+            tab,
+            item: 0,
+            input,
+        };
     }
 }
 
@@ -130,11 +129,7 @@ fn run_footer_action(state: &mut AppState, action: FooterAction) {
         FooterAction::Quit => state.quit = true,
         FooterAction::ToggleFollow => state.toggle_follow(),
         FooterAction::Test => spawn_selected(state, JobKind::Test),
-        FooterAction::Submit => {
-            if state.selected_entry().is_some() {
-                state.overlay = Overlay::SubmitConfirm;
-            }
-        }
+        FooterAction::Submit => super::open_submit(state),
         FooterAction::Get => spawn_selected(state, JobKind::Get),
         FooterAction::Open => open_selected(state),
     }

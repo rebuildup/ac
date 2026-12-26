@@ -76,96 +76,73 @@ pub(crate) fn render_join(frame: &mut Frame, area: Rect, state: &AppState, theme
     );
 }
 
-/// Submit confirmation (`s`): shows target + language before the
-/// irreversible judge POST.
-pub(crate) fn render_submit(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
-    let inner = panel(frame, area, state, theme, "submit", 56, 14);
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(1), Constraint::Length(1)])
-        .split(inner);
-    let mut lines = Vec::new();
-    if let Some(entry) = state.selected_entry() {
-        let key = entry.key();
-        lines.push(Line::from(vec![
-            Span::styled(" problem: ", theme.secondary()),
-            Span::styled(
-                entry.display(),
-                theme.primary().add_modifier(Modifier::BOLD),
-            ),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled(" task:    ", theme.secondary()),
-            Span::styled(entry.task().to_owned(), theme.secondary()),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled(" file:    ", theme.secondary()),
-            Span::styled(entry.source_display(), theme.secondary()),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled(" language:", theme.secondary()),
-            Span::styled(format!(" {} ", state.config.language), theme.secondary()),
-        ]));
-        // FR-007: surface the latest local test verdict so the
-        // irreversible POST decision is informed.
-        let latest = state.results.get(&key).and_then(|r| r.test.as_ref());
-        if let Some(test) = latest {
-            // Same first-failure rule as the rail's `test_summary`:
-            // the verdict shown before an irreversible POST must be
-            // the real one (TLE/RE/CE), not a blanket "WA".
-            let verdict = if test.all_pass {
-                "AC"
-            } else {
-                test.cases
-                    .iter()
-                    .find(|c| !c.pass)
-                    .map_or("FAIL", |c| c.verdict.as_str())
-            };
-            let passed = test.cases.iter().filter(|c| c.pass).count();
-            lines.push(Line::from(vec![
-                Span::styled(" last test:", theme.secondary()),
-                crate::tui::widgets::pill(
-                    &format!("{}/{} {}", passed, test.cases.len(), verdict),
-                    verdict,
-                    theme,
-                ),
-            ]));
-            if state.config.submit_require_pass && !test.all_pass {
-                lines.push(Line::from(Span::styled(
-                    " ⚠ submit_require_pass is on but the latest test run is not PASS".to_owned(),
-                    ratatui::style::Style::default().fg(ratatui::style::Color::Yellow),
-                )));
-            }
-        } else {
-            lines.push(Line::from(vec![
-                Span::styled(" last test:", theme.secondary()),
-                crate::tui::widgets::pill(" none ", "NONE", theme),
-            ]));
-            if state.config.submit_require_pass {
-                lines.push(Line::from(Span::styled(
-                    " ⚠ submit_require_pass is on but no local test result exists".to_owned(),
-                    ratatui::style::Style::default().fg(ratatui::style::Color::Red),
-                )));
-            }
-        }
-        lines.push(Line::from(""));
+/// Submit confirmation displays the pinned target and resolved Rust option.
+pub(crate) fn render_submit(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    theme: &Theme,
+    plan: &crate::commands::submit::SubmitPlan,
+) {
+    let inner = panel(frame, area, state, theme, "submit", 76, 14);
+    let rows = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
+    let mut lines = vec![
+        Line::styled(
+            plan.problem.key(),
+            theme.primary().add_modifier(Modifier::BOLD),
+        ),
+        Line::styled(
+            plan.problem.source_path().display().to_string(),
+            theme.secondary(),
+        ),
+        Line::styled(
+            format!("{} (ID {})", plan.language.name, plan.language.id),
+            theme.primary(),
+        ),
+        Line::styled(crate::commands::submit::TOOLCHAIN_STATUS, theme.muted()),
+    ];
+    let status = plan.test.text();
+    if plan.warn_on_test && !plan.test.passed() {
         lines.push(Line::styled(
-            " the solution is POSTed to AtCoder and judged — this cannot be undone".to_owned(),
-            theme.muted(),
+            format!("{status} (submit_require_pass)"),
+            ratatui::style::Style::default().fg(ratatui::style::Color::Yellow),
         ));
     } else {
-        lines.push(Line::styled(
-            "no problem selected".to_owned(),
-            theme.muted(),
-        ));
+        lines.push(Line::styled(status, theme.secondary()));
     }
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), rows[0]);
     frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            " Enter/y: submit · Esc/n: cancel ".to_owned(),
-            theme.muted(),
-        )))
-        .alignment(Alignment::Center),
+        Paragraph::new("Enter/y: submit to AtCoder · Esc/n: cancel")
+            .alignment(Alignment::Center)
+            .style(theme.muted()),
+        rows[1],
+    );
+}
+
+/// Keeps the recovery instructions visible until dismissed.
+pub(crate) fn render_submit_feedback(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    theme: &Theme,
+    message: &str,
+    can_open: bool,
+) {
+    let inner = panel(frame, area, state, theme, "submit", 80, 15);
+    let rows = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
+    frame.render_widget(
+        Paragraph::new(message)
+            .style(theme.primary())
+            .wrap(Wrap { trim: true }),
+        rows[0],
+    );
+    let actions = if can_open {
+        "o: open official page · Esc: close"
+    } else {
+        "Esc: close"
+    };
+    frame.render_widget(
+        Paragraph::new(actions).alignment(Alignment::Center),
         rows[1],
     );
 }
@@ -207,6 +184,38 @@ pub(crate) fn render_doctor(frame: &mut Frame, area: Rect, state: &AppState, the
         }
     }
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+/// Preview the selected contest's Rust settings before confirmation.
+pub(crate) fn render_rust_update(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    theme: &Theme,
+    result: Option<&Result<crate::rust_env::update::Report, String>>,
+    scroll: u16,
+) {
+    let inner = panel(
+        frame,
+        area,
+        state,
+        theme,
+        "contest Rust environment",
+        80,
+        21,
+    );
+    let text = match result {
+        Some(Ok(report)) => report.lines().join("\n"),
+        Some(Err(error)) => error.clone(),
+        None => "Checking contest Rust files…".to_owned(),
+    };
+    let max_scroll = text.lines().count().saturating_sub(1);
+    let visible = text
+        .lines()
+        .skip(usize::from(scroll).min(max_scroll))
+        .map(Line::from)
+        .collect::<Vec<_>>();
+    frame.render_widget(Paragraph::new(visible).wrap(Wrap { trim: false }), inner);
 }
 
 /// Keybinding help overlay (`?`).

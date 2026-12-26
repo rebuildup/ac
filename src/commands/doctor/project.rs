@@ -105,10 +105,10 @@ fn config_check(project: &WorkspaceRoot) -> Check {
         ("theme", &["dark", "high_contrast", "minimal"][..]),
         ("density", &["auto", "compact", "wide"][..]),
     ] {
-        if let Some(v) = value.get(key).and_then(serde_json::Value::as_str) {
-            if !allowed.contains(&v) {
-                unknown.push(format!("{key} `{v}`"));
-            }
+        if let Some(v) = value.get(key).and_then(serde_json::Value::as_str)
+            && !allowed.contains(&v)
+        {
+            unknown.push(format!("{key} `{v}`"));
         }
     }
     if unknown.is_empty() {

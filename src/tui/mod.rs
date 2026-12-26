@@ -70,7 +70,7 @@ pub fn run() -> Result<()> {
     let project = require_root()?;
     // A resident TUI is a long-lived `atc` process: keep the bridge
     // slot ensured so the extension can reach `/state` (and the
-    // Turnstile/session relays) for the whole session, not only
+    // session relay) for the whole session, not only
     // while a worker command runs.
     crate::bridge::ensure_state(&project);
     let guard = TerminalGuard::enter()?;
@@ -92,10 +92,6 @@ pub fn run() -> Result<()> {
     loop {
         drain_messages(&mut state, &rx);
         state.sync(&project);
-        for job in state.pending_jobs.drain(..) {
-            worker::spawn(project.clone(), job, tx.clone());
-        }
-
         if crossterm::event::poll(TICK)
             .map_err(|e| AppError::env(format!("terminal poll failed: {e}")))?
         {
@@ -109,6 +105,16 @@ pub fn run() -> Result<()> {
                 _ => {}
             }
         }
+        if state.quit {
+            break;
+        }
+        state.queue_saved_source();
+        for job in state.pending_jobs.drain(..) {
+            if job.builds() {
+                state.save_jobs.started();
+            }
+            worker::spawn(project.clone(), job, tx.clone());
+        }
         // Selection/filter changes outside the arrow keys (contest
         // switch, palette goto, auto-follow, watch-join) leave the
         // rail window stale; re-anchor it now that `rects` is known.
@@ -118,9 +124,6 @@ pub fn run() -> Result<()> {
         }
         state.tick += 1;
         rects = draw::render_frame(&mut terminal, &state)?;
-        if state.quit {
-            break;
-        }
     }
     drop(guard);
     Ok(())
@@ -131,11 +134,47 @@ fn drain_messages(state: &mut AppState, rx: &mpsc::Receiver<UiMsg>) {
     while let Ok(msg) = rx.try_recv() {
         match msg {
             UiMsg::Toast { kind, text } => state.push_toast(kind, text),
+            UiMsg::SubmitFailed(err) => submit_feedback(state, &err),
+            UiMsg::SubmitPrepared { request, outcome } => {
+                if matches!(state.overlay, state::Overlay::SubmitPreparing { request: pending, .. } if request == pending)
+                {
+                    match outcome {
+                        Ok(plan) => state.overlay = state::Overlay::SubmitConfirm(plan),
+                        Err(err) => submit_feedback(state, &err),
+                    }
+                }
+            }
             UiMsg::DoctorDone(checks) => {
                 state.doctor_checks = Some(checks.iter().map(doctor_row).collect());
             }
+            UiMsg::RustUpdateDone {
+                request,
+                contest,
+                result,
+            } => {
+                if let state::Overlay::RustUpdate {
+                    request: current,
+                    contest: active,
+                    result: shown,
+                    scroll,
+                } = &mut state.overlay
+                    && *current == request
+                    && *active == contest
+                {
+                    *shown = Some(result);
+                    *scroll = 0;
+                }
+            }
+            UiMsg::CargoDone => state.save_jobs.finished(),
         }
     }
+}
+
+fn submit_feedback(state: &mut AppState, err: &AppError) {
+    state.overlay = state::Overlay::SubmitFeedback {
+        message: err.to_string(),
+        browser_url: err.browser_url().map(str::to_owned),
+    };
 }
 
 /// Maps a doctor [`Check`] to a display row.
@@ -265,6 +304,7 @@ mod tests {
             ok: false,
             warn: true,
             detail: "missing".to_owned(),
+            data: None,
         };
         let row = doctor_row(&check);
         assert_eq!(row.status, "warn");
@@ -274,6 +314,7 @@ mod tests {
             ok: true,
             warn: false,
             detail: String::new(),
+            data: None,
         };
         assert_eq!(doctor_row(&ok).status, "ok");
     }

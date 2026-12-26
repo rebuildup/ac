@@ -1,5 +1,5 @@
 //! Contract tests for the loopback bridge: `/state` projection,
-//! the remote Turnstile/session relay, token auth, and the
+//! the remote session relay, token auth, and the
 //! process-wide [`ensure`] slot (design doc §state-sync).
 
 use std::fs;
@@ -169,104 +169,17 @@ fn state_token_is_read_only_scoped() {
 }
 
 #[test]
-fn turnstile_relay_roundtrip_for_remote_process() {
+fn retired_challenge_endpoints_reject_new_and_late_attempts() {
     let (_dir, project) = temp_project();
     let bridge = Bridge::start(&project).expect("bridge");
-    let info = bridge.info().clone();
-
-    // Remote-style request → await pending → deliver result → await
-    // returns the token. Answers are peeked, not consumed: a caller
-    // whose response was lost can re-fetch until the job TTL.
-    let (status, body) = post(
-        &info,
-        "/auth/turnstile/request",
-        &json!({"sitekey": "0xKEY"}),
+    let info = bridge.info();
+    assert_eq!(post(info, "/auth/turnstile/request", &json!({})).0, 404);
+    assert_eq!(get(info, "/auth/turnstile/poll").0, 404);
+    assert_eq!(get(info, "/auth/turnstile/await?id=previous").0, 404);
+    assert_eq!(
+        post(info, "/auth/turnstile/result", &json!({"id": "previous"})).0,
+        404
     );
-    assert_eq!(status, 200);
-    let id = body.unwrap()["id"].as_str().unwrap().to_owned();
-
-    let (status, body) = get(&info, &format!("/auth/turnstile/await?id={id}&wait_ms=0"));
-    assert_eq!(status, 200, "pending is a 200 with an empty body");
-    assert!(body.unwrap().as_object().unwrap().is_empty());
-
-    let (status, _) = post(
-        &info,
-        "/auth/turnstile/result",
-        &json!({"id": id, "token": "tok-123"}),
-    );
-    assert_eq!(status, 200);
-
-    for _ in 0..2 {
-        let (status, body) = get(&info, &format!("/auth/turnstile/await?id={id}&wait_ms=0"));
-        assert_eq!(status, 200);
-        assert_eq!(body.unwrap()["token"], "tok-123");
-    }
-
-    // A second result for an answered job is rejected.
-    let (status, _) = post(
-        &info,
-        "/auth/turnstile/result",
-        &json!({"id": id, "token": "tok-456"}),
-    );
-    assert_eq!(status, 404);
-
-    // Unknown ids are 404 on both await and result.
-    let (status, _) = get(&info, "/auth/turnstile/await?id=nope&wait_ms=0");
-    assert_eq!(status, 404);
-    let (status, _) = post(
-        &info,
-        "/auth/turnstile/result",
-        &json!({"id": "nope", "token": "x"}),
-    );
-    assert_eq!(status, 404);
-}
-
-#[test]
-fn turnstile_cancel_removes_only_unanswered_jobs() {
-    let (_dir, project) = temp_project();
-    let bridge = Bridge::start(&project).expect("bridge");
-    let info = bridge.info().clone();
-
-    let (status, body) = post(
-        &info,
-        "/auth/turnstile/request",
-        &json!({"sitekey": "0xKEY"}),
-    );
-    assert_eq!(status, 200);
-    let id = body.unwrap()["id"].as_str().unwrap().to_owned();
-
-    // Cancel before any answer: the job is gone for poll/await.
-    let (status, _) = post(&info, "/auth/turnstile/cancel", &json!({"id": id}));
-    assert_eq!(status, 200);
-    let (status, _) = get(&info, &format!("/auth/turnstile/await?id={id}&wait_ms=0"));
-    assert_eq!(status, 404);
-    // A late result for the cancelled job is rejected.
-    let (status, _) = post(
-        &info,
-        "/auth/turnstile/result",
-        &json!({"id": id, "token": "late"}),
-    );
-    assert_eq!(status, 404);
-
-    // An answered job cannot be cancelled — its answer stays
-    // re-fetchable until the TTL.
-    let (_status, body) = post(
-        &info,
-        "/auth/turnstile/request",
-        &json!({"sitekey": "0xKEY"}),
-    );
-    let id2 = body.unwrap()["id"].as_str().unwrap().to_owned();
-    let (status, _) = post(
-        &info,
-        "/auth/turnstile/result",
-        &json!({"id": id2, "token": "tok"}),
-    );
-    assert_eq!(status, 200);
-    let (status, _) = post(&info, "/auth/turnstile/cancel", &json!({"id": id2}));
-    assert_eq!(status, 404);
-    let (status, body) = get(&info, &format!("/auth/turnstile/await?id={id2}&wait_ms=0"));
-    assert_eq!(status, 200);
-    assert_eq!(body.unwrap()["token"], "tok");
 }
 
 #[test]
@@ -414,6 +327,21 @@ fn ensure_prefers_remote_when_bridge_alive() {
         EnsureSlot::Remote(info) => assert_eq!(info.port, foreign_info.port),
         EnsureSlot::Owned(_) => panic!("expected Remote slot for a live foreign bridge"),
     }
+}
+
+#[test]
+fn a_closed_loopback_port_does_not_wait_for_the_http_deadline() {
+    let socket = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = socket.local_addr().unwrap().port();
+    drop(socket);
+
+    let start = std::time::Instant::now();
+    assert!(!super::bridge_alive(port));
+    assert!(
+        start.elapsed() < std::time::Duration::from_millis(1250),
+        "{:?}",
+        start.elapsed()
+    );
 }
 
 #[test]

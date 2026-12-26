@@ -10,6 +10,9 @@
 mod contests;
 mod mouse;
 mod profile;
+mod rust_update;
+
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
@@ -79,11 +82,7 @@ fn handle_dashboard_key(
         (KeyCode::Char('a'), _) => state.toggle_follow(),
         (KeyCode::Enter | KeyCode::Char(' '), _) => state.toggle_all_cases(),
         (KeyCode::Char('t'), _) => spawn_selected(state, JobKind::Test),
-        (KeyCode::Char('s'), _) => {
-            if state.selected_entry().is_some() {
-                state.overlay = Overlay::SubmitConfirm;
-            }
-        }
+        (KeyCode::Char('s'), _) => open_submit(state),
         (KeyCode::Char('r'), _) => spawn_selected(state, JobKind::Get),
         (KeyCode::Char('o'), _) => open_selected(state),
         (KeyCode::Char('O'), _) => open_standings(state),
@@ -112,6 +111,8 @@ fn handle_dashboard_key(
 enum JobKind {
     /// `test`.
     Test,
+    /// `test --prepare`.
+    Prepare,
     /// `get`.
     Get,
 }
@@ -129,6 +130,11 @@ fn spawn_selected(state: &mut AppState, kind: JobKind) {
     let job = match kind {
         JobKind::Test => Job::Test {
             problem: Some(selector),
+        },
+        JobKind::Prepare => Job::Prepare {
+            problem: Some(selector),
+            dependencies_only: false,
+            quiet: false,
         },
         JobKind::Get => Job::Get {
             problem: Some(selector),
@@ -242,12 +248,36 @@ fn handle_overlay_key(state: &mut AppState, project: &WorkspaceRoot, key: KeyEve
             input,
         } => contests::handle(state, key, section, item, input),
         Overlay::Profile { tab, item, input } => profile::handle(state, key, tab, item, input),
-        Overlay::SubmitConfirm => submit_key(state, key),
+        Overlay::SubmitPreparing { .. } => {
+            if matches!(key.code, KeyCode::Esc | KeyCode::Char('n')) {
+                state.overlay = Overlay::None;
+            }
+        }
+        Overlay::SubmitConfirm(plan) => match key.code {
+            KeyCode::Esc | KeyCode::Char('n') => state.overlay = Overlay::None,
+            KeyCode::Enter | KeyCode::Char('y') => {
+                state.overlay = Overlay::None;
+                push(state, Job::Submit(plan));
+            }
+            _ => {}
+        },
+        Overlay::SubmitFeedback { browser_url, .. } => match key.code {
+            KeyCode::Esc => state.overlay = Overlay::None,
+            KeyCode::Char('o') => {
+                if let Some(url) = browser_url
+                    && let Err(err) = crate::browser::open_url(&url)
+                {
+                    state.push_toast(ToastKind::Error, err.to_string());
+                }
+            }
+            _ => {}
+        },
         Overlay::Doctor | Overlay::Help => {
             if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
                 state.overlay = Overlay::None;
             }
         }
+        Overlay::RustUpdate { .. } => rust_update::handle(state, key),
         Overlay::None => {}
     }
 }
@@ -300,11 +330,25 @@ fn run_palette_action(state: &mut AppState, action: palette::Action) {
     match action {
         palette::Action::Goto(i) => state.select(i),
         palette::Action::Test => spawn_selected(state, JobKind::Test),
-        palette::Action::Submit => {
-            if state.selected_entry().is_some() {
-                state.overlay = Overlay::SubmitConfirm;
-            }
+        palette::Action::Prepare => spawn_selected(state, JobKind::Prepare),
+        palette::Action::PrepareDependencies => push(
+            state,
+            Job::Prepare {
+                problem: None,
+                dependencies_only: true,
+                quiet: false,
+            },
+        ),
+        palette::Action::ToggleSaveBuilds => {
+            state.save_jobs.toggle();
+            let message = if state.save_jobs.allowed() {
+                "automatic builds and tests allowed in this workspace for this session"
+            } else {
+                "automatic builds and tests disabled"
+            };
+            state.push_toast(ToastKind::Info, message.to_owned());
         }
+        palette::Action::Submit => open_submit(state),
         palette::Action::Get => spawn_selected(state, JobKind::Get),
         palette::Action::Open => open_selected(state),
         palette::Action::Join => {
@@ -320,6 +364,8 @@ fn run_palette_action(state: &mut AppState, action: palette::Action) {
         palette::Action::Login => push(state, Job::Login),
         palette::Action::Logout => push(state, Job::Logout),
         palette::Action::Doctor => open_doctor(state),
+        palette::Action::SyncRust => push(state, Job::SyncRust),
+        palette::Action::InspectRust => rust_update::open(state),
         palette::Action::Settings => {
             state.overlay = Overlay::Settings {
                 section: 0,
@@ -416,25 +462,22 @@ fn join_key(state: &mut AppState, key: KeyEvent, mut input: String) {
     }
 }
 
-/// Submit confirmation modal.
-fn submit_key(state: &mut AppState, key: KeyEvent) {
-    match key.code {
-        KeyCode::Esc | KeyCode::Char('n') => state.overlay = Overlay::None,
-        KeyCode::Enter | KeyCode::Char('y') => {
-            let selector = state.selected_entry().map(ProblemRef::key);
-            state.overlay = Overlay::None;
-            if let Some(problem) = selector {
-                push(
-                    state,
-                    Job::Submit {
-                        problem,
-                        language: None,
-                    },
-                );
-            }
-        }
-        _ => {}
-    }
+/// Pin the selection before asking the worker to fetch the official form.
+fn open_submit(state: &mut AppState) {
+    static NEXT_REQUEST: AtomicU64 = AtomicU64::new(0);
+    let Some(problem) = state.selected_entry().cloned() else {
+        return;
+    };
+    let request = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
+    state.overlay = Overlay::SubmitPreparing {
+        request,
+        target: problem.key(),
+    };
+    state.pending_jobs.push(Job::PrepareSubmit {
+        problem: Box::new(problem),
+        language: state.config.language.clone(),
+        request,
+    });
 }
 
 #[cfg(test)]

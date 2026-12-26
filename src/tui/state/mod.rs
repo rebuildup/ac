@@ -15,12 +15,16 @@ mod contest;
 mod detail;
 #[cfg(test)]
 mod fixture;
+mod overlay;
 mod profile;
+mod save_jobs;
 mod sync;
 mod sync_cache;
 pub(crate) use detail::{CaseIo, DetailData, preview};
 #[cfg(test)]
 pub(crate) use fixture::{fixture_state, temp_project};
+pub(crate) use overlay::Overlay;
+pub(crate) use save_jobs::SaveJobs;
 pub(crate) use sync::mtime_ms;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,8 +38,6 @@ use crate::state::{WorkspaceRoot, load_session, load_session_handle};
 use crate::tui::worker::Job;
 use crate::workspace::ProblemRef;
 
-/// Debounce window for `auto_test_on_save` (spec FR-003).
-pub(crate) const AUTO_TEST_DEBOUNCE_MS: u64 = 400;
 /// Max slug-less job rows in the active-jobs strip.
 pub(crate) const JOBS_STRIP_CAP: usize = 3;
 /// Toast auto-dismiss: info/success.
@@ -84,58 +86,6 @@ impl Toast {
             ToastKind::Warn | ToastKind::Error => TOAST_ERR_TTL_MS,
         }
     }
-}
-
-/// Active overlay/modal context.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Overlay {
-    /// Normal dashboard.
-    None,
-    /// Command Palette (`Ctrl+P` / `:`).
-    Palette {
-        /// Fuzzy filter text.
-        query: String,
-        /// Selected item index.
-        index: usize,
-    },
-    /// Settings overlay (`,`).
-    Settings {
-        /// Selected section index.
-        section: usize,
-        /// Selected item index within the section.
-        item: usize,
-    },
-    /// Join contest modal (`J`).
-    Join {
-        /// Contest id input buffer.
-        input: String,
-    },
-    /// Submit confirmation modal (`s`).
-    SubmitConfirm,
-    /// Doctor diagnostics modal (`d` / palette).
-    Doctor,
-    /// Keybindings help overlay (`?`).
-    Help,
-    /// Contests overlay (`c` / header chip / palette): workspace
-    /// switcher + active/upcoming list + direct join.
-    Contests {
-        /// Selected section (0 workspace, 1 remote, 2 join).
-        section: usize,
-        /// Selected row within the section.
-        item: usize,
-        /// Direct-join input buffer.
-        input: String,
-    },
-    /// Profile overlay (`u` / account chip / palette): rating
-    /// history, recent submissions, offline rate calculator.
-    Profile {
-        /// Active tab (0 overview, 1 submissions, 2 calculator).
-        tab: usize,
-        /// Selected row within the scrollable tabs.
-        item: usize,
-        /// Calculator performance input buffer (tab 2).
-        input: String,
-    },
 }
 
 /// An armed watch-join countdown (FR-105): when `now >= start_at_ms`
@@ -225,12 +175,8 @@ pub struct AppState {
     pub(crate) follow_seen: Option<(u64, String)>,
     /// Signature `(problem key, max case-file mtime ms)` of `detail`.
     pub(crate) detail_sig: Option<(String, u64)>,
-    /// `src/<label>.rs` mtimes (unix ms) seen at last sync (auto-test
-    /// debounce input).
-    pub(crate) last_src_ms: BTreeMap<String, u64>,
-    /// Per-problem auto-test due times (unix ms), keyed by problem
-    /// key.
-    pub(crate) auto_test_due: BTreeMap<String, u64>,
+    /// Session consent and the debounced save queue.
+    pub(crate) save_jobs: SaveJobs,
     /// Active contest filter (`None` = all problems); the official
     /// `AtCoder` contest id.
     pub active_contest: Option<String>,
@@ -301,8 +247,7 @@ impl AppState {
             problems_sig: sync::workspace_signature(project),
             follow_seen: None,
             detail_sig: None,
-            last_src_ms: BTreeMap::new(),
-            auto_test_due: BTreeMap::new(),
+            save_jobs: SaveJobs::default(),
             active_contest: None,
             contest_defaulted: false,
             watch: None,
@@ -470,24 +415,6 @@ impl AppState {
         self.rail_scroll = self
             .rail_scroll
             .min(visible.len().saturating_sub(visible_rows));
-    }
-
-    /// Enter/Space: expands every sample case, or collapses all when
-    /// every case is already expanded.
-    pub fn toggle_all_cases(&mut self) {
-        let Some(detail) = &self.detail else {
-            return;
-        };
-        let indices: Vec<usize> = detail.cases.iter().map(|c| c.case).collect();
-        if indices.is_empty() {
-            return;
-        }
-        let all = indices.iter().all(|i| self.expanded_cases.contains(i));
-        self.expanded_cases = if all {
-            BTreeSet::new()
-        } else {
-            indices.into_iter().collect()
-        };
     }
 }
 

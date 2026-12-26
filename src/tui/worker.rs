@@ -7,11 +7,13 @@
 //! the shared `.atc/` files — no duplicated business logic, no
 //! channels for job state. Completion toasts arrive via `UiMsg`.
 
+use std::sync::Arc;
 use std::sync::mpsc::Sender;
 use std::thread;
 use std::time::Duration;
 
 use crate::commands;
+use crate::commands::submit::SubmitPlan;
 use crate::state::WorkspaceRoot;
 use crate::tui::state::ToastKind;
 
@@ -25,8 +27,24 @@ pub enum UiMsg {
         /// Message text.
         text: String,
     },
+    /// Submission stopped or needs an official-page check.
+    SubmitFailed(crate::error::AppError),
+    /// Result of checking the official form before TUI confirmation.
+    SubmitPrepared {
+        /// Opening action tied to this result.
+        request: u64,
+        /// Verified plan or recovery instructions.
+        outcome: crate::error::Result<Arc<SubmitPlan>>,
+    },
     /// `atc doctor` rows for the diagnostics modal.
     DoctorDone(Vec<commands::doctor::Check>),
+    RustUpdateDone {
+        request: u64,
+        contest: String,
+        result: Result<crate::rust_env::update::Report, String>,
+    },
+    /// A test or prepare job released its slot in the save scheduler.
+    CargoDone,
 }
 
 /// A unit of work the UI thread hands to a worker.
@@ -39,13 +57,26 @@ pub enum Job {
         /// Problem selector.
         problem: Option<String>,
     },
-    /// `atc submit <problem>` (language from config when `None`).
-    Submit {
-        /// Problem selector.
-        problem: String,
-        /// Language override.
-        language: Option<String>,
+    /// Explicit preparation or a silent save-triggered prebuild.
+    Prepare {
+        /// Problem selector, if scoped to a joined contest or solution.
+        problem: Option<String>,
+        /// Prepare dependencies without running a solution build.
+        dependencies_only: bool,
+        /// Background prebuilds do not interrupt the editor workflow.
+        quiet: bool,
     },
+    /// Fetch submit details before the POST path.
+    PrepareSubmit {
+        /// Pinned problem selection.
+        problem: Box<crate::workspace::ProblemRef>,
+        /// Requested official Rust option.
+        language: String,
+        /// Opening action tied to this result.
+        request: u64,
+    },
+    /// Execute the exact TUI-confirmed submission.
+    Submit(Arc<SubmitPlan>),
     /// `atc join <target>`.
     Join {
         /// Contest id or problem reference.
@@ -62,6 +93,14 @@ pub enum Job {
     Logout,
     /// `atc doctor` diagnostics.
     Doctor,
+    /// Revalidate the official Rust environment.
+    SyncRust,
+    /// Inspect the generated Rust files, or apply an inspected plan.
+    RustUpdate {
+        request: u64,
+        contest: String,
+        plan: Option<String>,
+    },
     /// Refresh `.atc/cache/contests.json` from atcoder.jp (silent).
     FetchContests,
     /// Refresh `.atc/cache/diffs.json` from kenkoooo (silent).
@@ -89,7 +128,15 @@ impl Job {
             Self::Test { problem } => {
                 format!("test {}", problem.as_deref().unwrap_or("all"))
             }
-            Self::Submit { problem, .. } => format!("submit {problem}"),
+            Self::Prepare {
+                dependencies_only: true,
+                ..
+            } => "prepare dependencies".to_owned(),
+            Self::Prepare { problem, .. } => {
+                format!("prepare {}", problem.as_deref().unwrap_or("solution"))
+            }
+            Self::PrepareSubmit { problem, .. } => format!("check {}", problem.key()),
+            Self::Submit(plan) => format!("submit {}", plan.problem.key()),
             Self::Join { target } => format!("join {target}"),
             Self::Get { problem } => {
                 format!("get {}", problem.as_deref().unwrap_or("all"))
@@ -97,6 +144,8 @@ impl Job {
             Self::Login => "login".to_owned(),
             Self::Logout => "logout".to_owned(),
             Self::Doctor => "doctor".to_owned(),
+            Self::SyncRust => "sync Rust environment".to_owned(),
+            Self::RustUpdate { contest, .. } => format!("update Rust environment for {contest}"),
             Self::FetchContests => "fetch contests".to_owned(),
             Self::FetchDiffs => "fetch diffs".to_owned(),
             Self::FetchHistory { handle } => format!("fetch history {handle}"),
@@ -110,12 +159,18 @@ impl Job {
     pub fn silent(&self) -> bool {
         matches!(
             self,
-            Self::FetchContests
+            Self::PrepareSubmit { .. }
+                | Self::Prepare { quiet: true, .. }
+                | Self::FetchContests
                 | Self::FetchDiffs
                 | Self::FetchHistory { .. }
                 | Self::FetchSubmissions { .. }
                 | Self::ResolveHandle
         )
+    }
+
+    pub(crate) fn builds(&self) -> bool {
+        matches!(self, Self::Test { .. } | Self::Prepare { .. })
     }
 }
 
@@ -132,9 +187,13 @@ pub fn spawn(project: WorkspaceRoot, job: Job, tx: Sender<UiMsg>) {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 run_job(&project, &job, &tx)
             }));
+            if job.builds() {
+                send(&tx, UiMsg::CargoDone);
+            }
             match outcome {
                 // Silent jobs (cache fetches) report nothing at all.
                 _ if silent => {}
+                Ok(Ok(())) if job.builds() || matches!(job, Job::RustUpdate { .. }) => {}
                 Ok(Ok(())) => send(
                     &tx,
                     UiMsg::Toast {
@@ -142,6 +201,9 @@ pub fn spawn(project: WorkspaceRoot, job: Job, tx: Sender<UiMsg>) {
                         text: format!("{label} finished"),
                     },
                 ),
+                Ok(Err(err)) if matches!(job, Job::Submit(_)) => {
+                    send(&tx, UiMsg::SubmitFailed(err));
+                }
                 Ok(Err(err)) => send(
                     &tx,
                     UiMsg::Toast {
@@ -165,10 +227,7 @@ fn send(tx: &Sender<UiMsg>, msg: UiMsg) {
     let _ = tx.send(msg);
 }
 
-/// Routes a command-core notice to the UI: route explanations and
-/// the `#atc-turnstile=` wake URL also land in the activity notice,
-/// which clears on finish — surface pairing URLs and warnings as
-/// toasts so the TUI user actually sees them.
+/// Routes command-core notices and warnings to the UI.
 fn forward_note(tx: &Sender<UiMsg>, note: &str) {
     if note.contains("http") || note.starts_with("warning") {
         send(
@@ -185,6 +244,66 @@ fn forward_note(tx: &Sender<UiMsg>, note: &str) {
     }
 }
 
+fn run_test(
+    scope: &crate::workspace::Scope,
+    problem: Option<&str>,
+    tx: &Sender<UiMsg>,
+) -> crate::error::Result<()> {
+    let report = commands::test::run_tests(
+        &scope.root,
+        scope,
+        problem,
+        None,
+        Duration::from_secs(30),
+        &commands::test::TestEvents {
+            phase: &|_| {},
+            note: &|note| forward_note(tx, note),
+            finished_target: &|_| {},
+        },
+    )?;
+    let (kind, outcome) = if report.all_pass {
+        (ToastKind::Success, "all cases passed")
+    } else {
+        (ToastKind::Error, "some cases failed")
+    };
+    send(
+        tx,
+        UiMsg::Toast {
+            kind,
+            text: format!("{outcome} · {}", report.timing),
+        },
+    );
+    Ok(())
+}
+
+fn run_login(project: &WorkspaceRoot, tx: &Sender<UiMsg>) -> crate::error::Result<()> {
+    let noop = &|_: &str| {};
+    let account = commands::login::login_flow(
+        project,
+        false,
+        &|_url, _port, _dir| {
+            send(
+                tx,
+                UiMsg::Toast {
+                    kind: ToastKind::Info,
+                    text: "No browser? Run atc login --show-pairing-url".to_owned(),
+                },
+            );
+        },
+        noop,
+    )?;
+    if let Some(handle) = account {
+        send(
+            tx,
+            UiMsg::Toast {
+                kind: ToastKind::Success,
+                text: format!("logged in as {handle}"),
+            },
+        );
+    }
+    Ok(())
+}
+
 /// Executes one job through the shared command core. Jobs always
 /// resolve against the whole workspace (collection scope): the
 /// dashboard shows every joined problem regardless of the directory
@@ -196,64 +315,82 @@ fn run_job(project: &WorkspaceRoot, job: &Job, tx: &Sender<UiMsg>) -> crate::err
         kind: crate::workspace::ScopeKind::Collection,
     };
     match job {
-        Job::Test { problem } => {
-            commands::test::run_tests(
-                project,
-                &scope,
-                problem.as_deref(),
-                None,
-                Duration::from_secs(30),
-                noop,
-                &|note| forward_note(tx, note),
-            )?;
+        Job::Test { problem } => run_test(&scope, problem.as_deref(), tx)?,
+        Job::Prepare {
+            problem,
+            dependencies_only,
+            quiet,
+        } => {
+            let scope = if *dependencies_only && problem.is_none() {
+                crate::workspace::scope::resolve_scope(&scope.root, &scope.root.root)?
+            } else {
+                scope
+            };
+            let result =
+                commands::test::prepare::prepare(&scope, problem.as_deref(), *dependencies_only)?;
+            if !quiet {
+                send(
+                    tx,
+                    UiMsg::Toast {
+                        kind: ToastKind::Success,
+                        text: result.to_string(),
+                    },
+                );
+            }
         }
-        Job::Submit { problem, language } => {
+        Job::PrepareSubmit {
+            problem,
+            language,
+            request,
+        } => {
+            let outcome =
+                commands::submit::prepare_confirmation(project, &scope, problem, language)
+                    .map(Arc::new);
+            send(
+                tx,
+                UiMsg::SubmitPrepared {
+                    request: *request,
+                    outcome,
+                },
+            );
+        }
+        Job::Submit(plan) => {
             commands::submit::submit_solution(
                 project,
                 &scope,
-                Some(problem),
-                language.as_deref(),
+                Some(&plan.problem.key()),
+                Some(&plan.requested_language),
+                Some(plan),
                 noop,
                 &|note| forward_note(tx, note),
             )?;
         }
         Job::Join { target } => {
-            commands::join::join_target(project, target, noop, noop)?;
+            commands::join::join_target(project, target, noop, &|note| forward_note(tx, note))?;
         }
         Job::Get { problem } => {
             commands::get::refresh_targets(project, &scope, problem.as_deref(), noop)?;
         }
-        Job::Login => {
-            let account = commands::login::login_flow(
-                project,
-                &|url, _port, _dir| {
-                    send(
-                        tx,
-                        UiMsg::Toast {
-                            kind: ToastKind::Info,
-                            text: format!("login pairing URL: {url}"),
-                        },
-                    );
-                },
-                noop,
-            )?;
-            if let Some(handle) = account {
-                send(
-                    tx,
-                    UiMsg::Toast {
-                        kind: ToastKind::Success,
-                        text: format!("logged in as {handle}"),
-                    },
-                );
-            }
-        }
-        Job::Logout => {
-            commands::logout::logout_session(project)?;
-        }
+        Job::Login => run_login(project, tx)?,
+        Job::Logout => commands::logout::logout_session(project)?,
         Job::Doctor => {
             let checks = commands::doctor::diagnose();
             send(tx, UiMsg::DoctorDone(checks));
         }
+        Job::SyncRust => forward_note(tx, &crate::rust_env::sync_from_tui(project)?),
+        Job::RustUpdate {
+            request,
+            contest,
+            plan,
+        } => send(
+            tx,
+            UiMsg::RustUpdateDone {
+                request: *request,
+                contest: contest.clone(),
+                result: crate::rust_env::update::run_for_contest(project, contest, plan.as_deref())
+                    .map_err(|error| error.to_string()),
+            },
+        ),
         Job::FetchContests => {
             let _ = crate::cache::refresh_contests(project);
         }

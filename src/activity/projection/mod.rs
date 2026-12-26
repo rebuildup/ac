@@ -390,15 +390,12 @@ fn stage_of(phase: &str) -> &'static str {
 /// Structured progress for `running cases N/M` phases.
 fn progress_of(phase: &str) -> Value {
     let p = phase.to_ascii_lowercase();
-    if let Some(rest) = p.strip_prefix("running cases ") {
-        if let Some((done, total)) = rest.split_once('/') {
-            if let (Ok(done), Ok(total)) = (done.trim().parse::<u64>(), total.trim().parse::<u64>())
-            {
-                if total > 0 {
-                    return json!({ "done": done, "total": total });
-                }
-            }
-        }
+    if let Some(rest) = p.strip_prefix("running cases ")
+        && let Some((done, total)) = rest.split_once('/')
+        && let (Ok(done), Ok(total)) = (done.trim().parse::<u64>(), total.trim().parse::<u64>())
+        && total > 0
+    {
+        return json!({ "done": done, "total": total });
     }
     Value::Null
 }

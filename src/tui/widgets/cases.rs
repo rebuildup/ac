@@ -5,12 +5,12 @@
 //! Cards auto-expand for non-PASS cases; `expanded_cases` in the
 //! state toggles individual cards via Enter/Space.
 
-use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
 use crate::activity::CaseResult;
 use crate::commands::test::engine;
-use crate::tui::state::{AppState, CaseIo};
+use crate::commands::test::report::{preview_line, safe_line};
+use crate::tui::state::{AppState, preview};
 use crate::tui::theme::Theme;
 use crate::tui::widgets::{pill, section};
 use crate::workspace::ProblemRef;
@@ -25,27 +25,49 @@ pub(crate) fn render(
     let Some(detail) = &state.detail else {
         return;
     };
-    if detail.cases.is_empty() {
+    let key = entry.key();
+    let results = state.results.get(&key).and_then(|r| r.test.as_ref());
+    let results = results.map_or(&[][..], |test| test.cases.as_slice());
+    if detail.cases.is_empty() && results.is_empty() {
         return;
     }
-    let key = entry.key();
-    let test = state.results.get(&key).and_then(|r| r.test.as_ref());
     let tl_ms = entry.info.time_limit.as_deref().and_then(parse_tl_ms);
 
     lines.push(section("sample cases", theme));
-    for io in &detail.cases {
-        let result = test.and_then(|t| t.cases.iter().find(|c| c.case == io.case));
-        lines.push(case_header(io, result, theme));
-        let auto_expand = result.is_none_or(|c| !c.pass);
-        let expanded = state.expanded_cases.contains(&io.case) || auto_expand;
-        if expanded {
-            push_io_card(lines, io, result, tl_ms, theme);
+    for result in results {
+        lines.push(case_header(
+            result.case,
+            &result.input_file,
+            Some(result),
+            theme,
+        ));
+        if !result.pass || state.expanded_cases.contains(&result.case) {
+            push_io_card(lines, result, tl_ms, theme);
         } else {
-            lines.push(Line::styled(
-                "    enter/space: expand i/o".to_owned(),
-                theme.muted(),
-            ));
+            let hint = if result.stderr.is_empty() {
+                "    enter/space: expand i/o"
+            } else {
+                "    stderr captured · enter/space: expand i/o"
+            };
+            lines.push(Line::styled(hint, theme.muted()));
         }
+    }
+    let mut unrun = detail
+        .cases
+        .iter()
+        .filter(|io| {
+            !results
+                .iter()
+                .any(|result| result.input_file == io.input_file)
+        })
+        .peekable();
+    if !results.is_empty() && unrun.peek().is_some() {
+        lines.push(section("other case files", theme));
+    }
+    for io in unrun {
+        lines.push(case_header(io.case, &io.input_file, None, theme));
+        io_block(lines, "input", &io.input, theme);
+        io_block(lines, "expected", &io.expected, theme);
     }
     lines.push(Line::from(""));
 }
@@ -76,89 +98,104 @@ fn parse_tl_ms(text: &str) -> Option<u64> {
 }
 
 /// One-line case header: `case N  [pill] 12ms ▏████░░`.
-fn case_header(io: &CaseIo, result: Option<&CaseResult>, theme: &Theme) -> Line<'static> {
-    let mut spans = vec![Span::styled(
-        format!("  case {} ", io.case),
-        theme.secondary(),
-    )];
+fn case_header(
+    case: usize,
+    filename: &str,
+    result: Option<&CaseResult>,
+    theme: &Theme,
+) -> Line<'static> {
+    let mut spans = vec![Span::styled(format!("  case {case} "), theme.secondary())];
+    if !filename.is_empty() {
+        spans.push(Span::styled(
+            format!("({}) ", safe_line(filename)),
+            theme.muted(),
+        ));
+    }
     match result {
         Some(c) => {
             spans.push(pill(&c.verdict, &c.verdict, theme));
-            spans.push(Span::styled(
-                format!(" {:>5}ms", c.elapsed_ms),
-                theme.muted(),
-            ));
+            if c.verdict != "CE" {
+                spans.push(Span::styled(
+                    format!(" {:>5}ms", c.elapsed_ms),
+                    theme.muted(),
+                ));
+            }
         }
-        None => spans.push(Span::styled(" -- ".to_owned(), theme.muted())),
+        None => spans.push(Span::styled(" unrun", theme.muted())),
     }
     Line::from(spans)
 }
 
-/// Structured I/O card for one case.
-fn push_io_card(
-    lines: &mut Vec<Line<'static>>,
-    io: &CaseIo,
-    result: Option<&CaseResult>,
-    tl_ms: Option<u64>,
-    theme: &Theme,
-) {
+/// Structured I/O card for an execution snapshot.
+fn push_io_card(lines: &mut Vec<Line<'static>>, c: &CaseResult, tl_ms: Option<u64>, theme: &Theme) {
     // Exec-time bar against TL for the actual run.
-    if let (Some(c), Some(tl)) = (result, tl_ms) {
-        if c.elapsed_ms > 0 && tl > 0 {
-            #[allow(clippy::cast_precision_loss)]
-            let ratio = (c.elapsed_ms as f64 / tl as f64).min(1.0);
-            let width = 10usize;
-            #[allow(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                clippy::cast_precision_loss
-            )]
-            let fill = (ratio * width as f64).round() as usize;
-            let bar = format!(
-                "{}{}",
-                "█".repeat(fill.min(width)),
-                "░".repeat(width.saturating_sub(fill.min(width)))
-            );
-            lines.push(Line::from(vec![
-                Span::styled("    ", theme.muted()),
-                Span::styled(bar, theme.accent()),
-                Span::styled(format!(" {}/{}ms", c.elapsed_ms, tl), theme.muted()),
-            ]));
-        }
+    if let Some(tl) = tl_ms
+        && c.elapsed_ms > 0
+        && tl > 0
+    {
+        #[allow(clippy::cast_precision_loss)]
+        let ratio = (c.elapsed_ms as f64 / tl as f64).min(1.0);
+        let width = 10usize;
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            clippy::cast_precision_loss
+        )]
+        let fill = (ratio * width as f64).round() as usize;
+        let bar = format!(
+            "{}{}",
+            "█".repeat(fill.min(width)),
+            "░".repeat(width.saturating_sub(fill.min(width)))
+        );
+        lines.push(Line::from(vec![
+            Span::styled("    ", theme.muted()),
+            Span::styled(bar, theme.accent()),
+            Span::styled(format!(" {}/{}ms", c.elapsed_ms, tl), theme.muted()),
+        ]));
     }
-    io_block(lines, "in  ", &io.input, theme);
-    io_block(lines, "exp ", &io.expected, theme);
-    if let Some(c) = result {
-        if !c.pass {
-            io_block(lines, "act ", &preview_or(&io.actual, &c.actual), theme);
-            push_diff(lines, c, theme);
-        }
-    }
-}
-
-/// Falls back to the persisted actual output when the preview is empty.
-fn preview_or(preview: &str, full: &str) -> String {
-    if preview.is_empty() {
-        preview_text(full)
+    if let Some(input) = c.input.as_deref() {
+        io_block(lines, "input", &preview(input), theme);
     } else {
-        preview.to_owned()
+        let reason = if c.verdict == "CE" {
+            "unrun"
+        } else {
+            "not recorded"
+        };
+        lines.push(Line::styled(
+            format!("    input: ({reason})"),
+            theme.muted(),
+        ));
     }
-}
-
-/// Truncates full text to the preview shape.
-fn preview_text(text: &str) -> String {
-    crate::tui::state::preview(text)
+    io_block(lines, "expected", &preview(&c.expected), theme);
+    if c.verdict == "CE" {
+        lines.push(Line::styled("    stdout: (unrun)", theme.muted()));
+        io_block(lines, "build diagnostic", &preview(&c.stderr), theme);
+    } else {
+        io_block(lines, "stdout", &preview(&c.actual), theme);
+        if !c.stderr.is_empty() {
+            io_block(lines, "stderr", &preview(&c.stderr), theme);
+        }
+    }
+    if c.verdict == "WA" && (c.expected.lines().count() > 1 || c.actual.lines().count() > 1) {
+        push_diff(lines, c, theme);
+    }
+    if !c.cmd.is_empty() && !c.input_file.is_empty() {
+        lines.push(Line::styled(
+            format!("    full output: {} --json", safe_line(&c.cmd)),
+            theme.muted(),
+        ));
+    }
 }
 
 /// One labeled I/O block.
 fn io_block(lines: &mut Vec<Line<'static>>, label: &str, text: &str, theme: &Theme) {
     if text.is_empty() {
-        lines.push(Line::styled(format!("    {label} (empty)"), theme.muted()));
+        lines.push(Line::styled(format!("    {label}: (empty)"), theme.muted()));
         return;
     }
     for (i, line) in text.lines().enumerate() {
         let prefix = if i == 0 {
-            format!("    {label} ")
+            format!("    {label}: ")
         } else {
             "        ".to_owned()
         };
@@ -166,23 +203,99 @@ fn io_block(lines: &mut Vec<Line<'static>>, label: &str, text: &str, theme: &The
     }
 }
 
-/// First-failure diff via the shared engine differ.
+/// First differing region for a WA case.
 fn push_diff(lines: &mut Vec<Line<'static>>, case: &CaseResult, theme: &Theme) {
-    lines.push(Line::styled("    diff", theme.muted()));
-    for diff in engine::diff(&case.expected, &case.actual)
-        .into_iter()
-        .take(30)
-    {
-        let (marker, style) = match diff.marker {
-            '-' => ("-", Style::default().fg(ratatui::style::Color::Red)),
-            '+' => ("+", Style::default().fg(ratatui::style::Color::Green)),
-            _ => (" ", theme.muted()),
+    lines.push(Line::styled(
+        "    diff (- expected, + stdout)",
+        theme.muted(),
+    ));
+    let lines_diff = engine::diff(&case.expected, &case.actual);
+    let omitted = lines_diff.len() > 10;
+    for diff in lines_diff.into_iter().take(10) {
+        let style = if diff.marker == ' ' {
+            theme.muted()
+        } else {
+            ratatui::style::Style::default().fg(ratatui::style::Color::Red)
         };
-        lines.push(Line::styled(format!("      {marker}{}", diff.text), style));
+        lines.push(Line::styled(
+            format!("      {}{}", diff.marker, preview_line(&diff.text, 96)),
+            style,
+        ));
     }
-    if !case.stderr.is_empty() {
-        for line in case.stderr.lines().take(6) {
-            lines.push(Line::styled(format!("      stderr: {line}"), theme.muted()));
+    if omitted {
+        lines.push(Line::styled("      … (more diff lines)", theme.muted()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::activity::results::TestResultFile;
+    use crate::activity::{CaseResult, ProblemResults};
+    use crate::tui::state::{CaseIo, DetailData, fixture_state};
+
+    #[test]
+    fn expanded_pass_shows_recorded_input_and_stderr_after_case_edit() {
+        let mut state = fixture_state(&["a"]);
+        let entry = state.selected_entry().unwrap().clone();
+        state.detail = Some(DetailData {
+            cases: vec![CaseIo {
+                case: 1,
+                input_file: "sample_1.in".to_owned(),
+                input: "edited input".to_owned(),
+                expected: "edited expected".to_owned(),
+            }],
+        });
+        state.results.insert(
+            entry.key(),
+            ProblemResults {
+                test: Some(TestResultFile {
+                    all_pass: true,
+                    provenance: None,
+                    updated_at_ms: 0,
+                    cases: vec![CaseResult {
+                        case: 1,
+                        verdict: "PASS".to_owned(),
+                        pass: true,
+                        elapsed_ms: 5,
+                        exit_code: Some(0),
+                        status: "ok".to_owned(),
+                        cmd: "atc test abc351/abc351_a --case 1".to_owned(),
+                        input_file: "sample_1.in".to_owned(),
+                        input: Some("recorded input".to_owned()),
+                        expected: "recorded expected".to_owned(),
+                        actual: "recorded stdout".to_owned(),
+                        stderr: "recorded stderr".to_owned(),
+                    }],
+                }),
+                ..ProblemResults::default()
+            },
+        );
+
+        let render_text = |state: &AppState| {
+            let mut lines = Vec::new();
+            render(&mut lines, state, &entry, &Theme::resolve("dark"));
+            lines
+                .iter()
+                .map(Line::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let collapsed = render_text(&state);
+        assert!(collapsed.contains("stderr captured"));
+        assert!(!collapsed.contains("recorded stderr"));
+
+        state.toggle_all_cases();
+        let expanded = render_text(&state);
+        for part in [
+            "recorded input",
+            "recorded expected",
+            "recorded stdout",
+            "recorded stderr",
+        ] {
+            assert!(expanded.contains(part), "{expanded}");
         }
+        assert!(!expanded.contains("edited input"));
+        assert!(!expanded.contains("edited expected"));
     }
 }

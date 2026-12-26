@@ -4,21 +4,24 @@
 //! progress goes through `phase`.
 
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::Mutex;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
 
 use crate::error::{AppError, Result, io};
+use crate::state::WorkspaceRoot;
 use crate::workspace::ProblemRef;
-use crate::workspace::manifest::resolve_bin;
 
 use super::SkippedTarget;
-use super::cases;
-use super::run::run_case;
+use super::build::{BuiltBin, DependencyArtifacts, build_problem};
+use super::run::{CaseTiming, run_case};
+use super::{cases, report};
 
 pub(crate) use super::diff::diff;
+pub(crate) use super::report::CaseReport;
 
 /// One sample-case job: which binary, which input/expected pair.
 pub(crate) struct CaseJob {
@@ -30,22 +33,27 @@ pub(crate) struct CaseJob {
     pub exe: PathBuf,
     /// `.in` file.
     pub input: PathBuf,
-    /// `.out` file.
-    pub expected: PathBuf,
+    /// Expected output captured before execution.
+    pub expected: String,
 }
 
 /// Raw outcome of executing one case (before comparing outputs).
 pub(crate) struct CaseRun {
+    pub input_digest: ring::digest::Digest,
     /// `true` when the timeout killed the process.
     pub timed_out: bool,
     /// Process exit code when it exited on its own.
     pub exit_code: Option<i32>,
+    /// Input sent to the child, captured at execution time.
+    pub input: String,
     /// Captured stdout.
     pub stdout: String,
     /// Captured stderr.
     pub stderr: String,
     /// Wall-clock run time.
     pub elapsed: Duration,
+    /// Case process phase measurements.
+    pub timing: CaseTiming,
 }
 
 impl CaseRun {
@@ -89,217 +97,219 @@ impl Verdict {
     }
 }
 
-/// Collects case jobs, builds each target binary inside its contest
-/// package, runs cases in parallel, and evaluates verdicts. `phase`
-/// receives progress text.
-///
-/// # Errors
-///
-/// Missing solution files, build failures, I/O failures.
-pub(crate) fn execute(
+/// Wall-clock timings of a test command in milliseconds.
+#[derive(Debug, Serialize)]
+#[allow(clippy::struct_field_names)] // The JSON fields carry their units.
+pub(crate) struct TestTiming {
+    build_ms: u64,
+    run_ms: u64,
+    total_ms: u64,
+    first_verdict_ms: Option<u64>,
+}
+
+impl std::fmt::Display for TestTiming {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            out,
+            "build {} ms · run {} ms · total {} ms",
+            self.build_ms, self.run_ms, self.total_ms
+        )
+    }
+}
+
+pub(super) fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+pub(super) struct Progress<'a> {
+    pub started: Instant,
+    pub phase: &'a (dyn Fn(&str) + Sync),
+    pub note: &'a dyn Fn(&str),
+    pub started_target: &'a dyn Fn(&ProblemRef, &[cases::CasePair]),
+    pub original_timeout: Duration,
+    pub finished_target: &'a dyn Fn(&[CaseReport]),
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct DependencyBuild {
+    problem: String,
+    #[serde(flatten)]
+    artifacts: DependencyArtifacts,
+    preparation_note: Option<String>,
+}
+
+pub(super) struct Execution {
+    pub cases: Vec<CaseReport>,
+    pub skipped: Vec<SkippedTarget>,
+    pub timing: TestTiming,
+    pub dependencies: Vec<DependencyBuild>,
+}
+
+/// Build and run each target before building the next so a slow
+/// unrelated compile cannot hold up the first verdict.
+pub(super) fn execute(
+    root: &WorkspaceRoot,
     targets: Vec<ProblemRef>,
     only_case: Option<usize>,
     timeout: Duration,
     workers: usize,
     profile: &str,
-    phase: &(dyn Fn(&str) + Sync),
-) -> Result<(Vec<CaseReport>, Vec<SkippedTarget>)> {
-    // Collect cases up front so per-problem failures can be reported
-    // or skipped instead of aborting the whole run. With several
-    // targets a collection failure (e.g. `--case N` beyond a
-    // problem's case count, a missing `.out`) skips that problem with
-    // a notice; a lone target keeps the immediate error.
+    progress: &Progress<'_>,
+) -> Result<Execution> {
+    let phase = progress.phase;
     let multi = targets.len() > 1;
     let (case_sets, skipped) = cases::collect_all_cases(&targets, only_case, multi, phase)?;
-
-    // With several targets a single uncompilable solution becomes a
-    // `CE` report and the rest still run; a lone target keeps the
-    // immediate build error (explicit `atc test <problem>`).
-    let mut built = Vec::with_capacity(case_sets.len());
-    let mut build_errors: Vec<(ProblemRef, String)> = Vec::new();
-    for (problem, _) in &case_sets {
-        phase(&format!("building {}", problem.display()));
-        let result = build_problem(problem, profile);
-        match result {
-            Ok((bin_name, exe)) => built.push((problem.clone(), bin_name, exe)),
-            Err(err) if multi => build_errors.push((problem.clone(), err.to_string())),
-            Err(err) => return Err(err),
-        }
-    }
-
-    let mut jobs = Vec::new();
-    for (problem, cases) in &case_sets {
-        let Some((_, _, exe)) = built.iter().find(|(p, _, _)| p == problem) else {
-            continue;
-        };
-        for (index, (input_path, expected_path)) in cases.iter().enumerate() {
-            jobs.push(CaseJob {
-                problem: problem.clone(),
-                // `--case N` selects a single sample; keep its real
-                // 1-based index instead of renumbering to 1.
-                case: only_case.unwrap_or(index + 1),
-                exe: exe.clone(),
-                input: input_path.clone(),
-                expected: expected_path.clone(),
-            });
-        }
-    }
-
-    let runs = run_cases(&jobs, timeout, workers, phase)?;
-
-    let mut run_reports = Vec::with_capacity(jobs.len());
-    for (job, run) in jobs.iter().zip(runs.iter()) {
-        let expected = fs::read_to_string(&job.expected).map_err(|e| io(&job.expected, e))?;
-        let verdict = verdict_of(run, &expected, &run.stdout);
-        run_reports.push(CaseReport {
-            problem: job.problem.clone(),
-            case: job.case,
-            verdict,
-            pass: verdict == Verdict::Pass,
-            status: run.status_label(),
-            exit_code: run.exit_code,
-            elapsed_ms: u64::try_from(run.elapsed.as_millis()).unwrap_or(u64::MAX),
-            expected,
-            actual: run.stdout.clone(),
-            stderr: run.stderr.clone(),
-            cmd: format!("{} < {}", job.exe.display(), job.input.display()),
-        });
-    }
-
-    // Reassemble in target order: CE rows for failed builds, run
-    // reports (already in job order) for the rest.
-    let mut run_reports = run_reports.into_iter();
     let mut reports = Vec::new();
-    for (problem, cases) in &case_sets {
-        if let Some((_, detail)) = build_errors.iter().find(|(p, _)| p == problem) {
-            for (index, (_, expected_path)) in cases.iter().enumerate() {
-                reports.push(CaseReport {
-                    problem: problem.clone(),
-                    // Same rule as run reports: `--case N` keeps the
-                    // real sample index instead of renumbering to 1.
-                    case: only_case.unwrap_or(index + 1),
-                    verdict: Verdict::Ce,
-                    pass: false,
-                    status: "error",
-                    exit_code: None,
-                    elapsed_ms: 0,
-                    expected: fs::read_to_string(expected_path).unwrap_or_default(),
-                    actual: String::new(),
-                    stderr: detail.clone(),
-                    cmd: format!(
-                        "cargo build --manifest-path {}/Cargo.toml --profile {profile}",
-                        contest_dir(problem).display()
-                    ),
+    let mut dependencies = Vec::new();
+    let mut build_time = Duration::ZERO;
+    let mut run_time = Duration::ZERO;
+    let first_verdict = OnceLock::new();
+
+    for (problem, cases) in case_sets {
+        (progress.started_target)(&problem, &cases);
+        phase(&format!("building {}", problem.display()));
+        let build_started = Instant::now();
+        let build = build_problem(root, &problem, profile);
+        build_time += build_started.elapsed();
+        let mut result = match build {
+            Ok(BuiltBin {
+                executable,
+                lock: _lock,
+                dependencies: artifacts,
+                preparation_note,
+            }) => {
+                if let Some(note) = &preparation_note {
+                    (progress.note)(&format!("warning: {}: {note}", problem.display()));
+                }
+                dependencies.push(DependencyBuild {
+                    problem: problem.key(),
+                    artifacts,
+                    preparation_note,
                 });
+                let jobs = cases
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (input, expected))| {
+                        Ok(CaseJob {
+                            problem: problem.clone(),
+                            case: only_case.unwrap_or(index + 1),
+                            exe: executable.clone(),
+                            input,
+                            expected: fs::read_to_string(&expected)
+                                .map_err(|e| io(&expected, e))?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let run_started = Instant::now();
+                let result = run_cases(jobs, timeout, workers, phase, &first_verdict)?;
+                run_time += run_started.elapsed();
+                result
             }
-        } else {
-            for _ in cases {
-                reports.push(
-                    run_reports
-                        .next()
-                        .ok_or_else(|| AppError::env("missing case report".to_owned()))?,
-                );
+            Err(err) if multi => {
+                first_verdict.get_or_init(Instant::now);
+                compile_errors(&problem, cases, only_case, &err)
+            }
+            Err(err) => return Err(err),
+        };
+        if progress.original_timeout != Duration::from_secs(30) {
+            for row in &mut result {
+                row.cmd.push_str(&format!(
+                    " --timeout {}",
+                    progress.original_timeout.as_secs()
+                ));
             }
         }
+        (progress.finished_target)(&result);
+        reports.extend(result);
     }
-    Ok((reports, skipped))
+
+    Ok(Execution {
+        cases: reports,
+        skipped,
+        dependencies,
+        timing: TestTiming {
+            build_ms: millis(build_time),
+            run_ms: millis(run_time),
+            total_ms: millis(progress.started.elapsed()),
+            first_verdict_ms: first_verdict
+                .get()
+                .map(|first| millis(*first - progress.started)),
+        },
+    })
 }
 
-/// The contest package directory owning `problem`.
-fn contest_dir(problem: &ProblemRef) -> &Path {
-    &problem.package
-}
-
-/// Builds the problem's `[[bin]]` target inside its contest package
-/// and returns `(bin name, executable path)`. The bin name resolves
-/// back from `path = "src/<label>.rs"` so a user-renamed target keeps
-/// working — and resolution is fail-closed: an unparseable manifest,
-/// a missing target, or duplicate path targets are errors, never a
-/// guess at the label.
-fn build_problem(problem: &ProblemRef, profile: &str) -> Result<(String, PathBuf)> {
-    // Boundary check before `cargo` is spawned: no linked
-    // package/manifest/source/case entry may feed the build or the
-    // executed binary's inputs (design doc §5.6).
-    problem.verify_files()?;
-    let dir = contest_dir(problem);
-    let manifest = dir.join("Cargo.toml");
-    if !manifest.is_file() {
-        return Err(AppError::usage(format!(
-            "no contest package at {}",
-            dir.display()
-        )));
-    }
-    if !problem.source_path().is_file() {
-        return Err(AppError::usage(format!(
-            "no solution file {} (statement-only problem?)",
-            problem.source_path().display()
-        )));
-    }
-    let bin = resolve_bin(dir, &problem.label)?;
-    let exe = build_bin(dir, profile, &bin)?;
-    Ok((bin, exe))
-}
-
-/// One evaluated case: everything the CLI and TUI need to render it.
-#[derive(Debug)]
-pub(crate) struct CaseReport {
-    /// The problem under test.
-    pub problem: ProblemRef,
-    /// 1-based case index.
-    pub case: usize,
-    /// Display verdict.
-    pub verdict: Verdict,
-    /// `true` on `PASS`.
-    pub pass: bool,
-    /// Run status label (`ok`/`error`/`timeout`).
-    pub status: &'static str,
-    /// Process exit code.
-    pub exit_code: Option<i32>,
-    /// Wall-clock milliseconds.
-    pub elapsed_ms: u64,
-    /// Expected output text.
-    pub expected: String,
-    /// Actual stdout.
-    pub actual: String,
-    /// Captured stderr.
-    pub stderr: String,
-    /// Reproduction command.
-    pub cmd: String,
+fn compile_errors(
+    problem: &ProblemRef,
+    cases: Vec<(PathBuf, PathBuf)>,
+    only_case: Option<usize>,
+    error: &AppError,
+) -> Vec<CaseReport> {
+    let detail = error.to_string();
+    cases
+        .into_iter()
+        .enumerate()
+        .map(|(index, (input, expected))| {
+            let case = only_case.unwrap_or(index + 1);
+            CaseReport {
+                problem: problem.clone(),
+                case,
+                verdict: Verdict::Ce,
+                pass: false,
+                status: "error",
+                exit_code: None,
+                elapsed_ms: 0,
+                timing_us: None,
+                input_file: report::filename(&input),
+                input_digest: None,
+                input: None,
+                expected: fs::read_to_string(expected).unwrap_or_default(),
+                actual: String::new(),
+                stderr: detail.clone(),
+                cmd: report::rerun(problem, case),
+            }
+        })
+        .collect()
 }
 
 /// Runs every job with up to `workers` concurrent processes.
 fn run_cases(
-    jobs: &[CaseJob],
+    jobs: Vec<CaseJob>,
     timeout: Duration,
     workers: usize,
     phase: &(dyn Fn(&str) + Sync),
-) -> Result<Vec<CaseRun>> {
+    first_verdict: &OnceLock<Instant>,
+) -> Result<Vec<CaseReport>> {
     let total = jobs.len();
-    let slots: Vec<Mutex<Option<Result<CaseRun>>>> =
+    let slots: Vec<Mutex<Option<Result<CaseReport>>>> =
         jobs.iter().map(|_| Mutex::new(None)).collect();
-    let next = AtomicUsize::new(0);
+    let pending = Mutex::new(jobs.into_iter().enumerate());
     let done = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         for _ in 0..workers.max(1).min(total.max(1)) {
             scope.spawn(|| {
                 loop {
-                    let index = next.fetch_add(1, Ordering::Relaxed);
-                    if index >= total {
+                    let Some((index, job)) = pending
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .next()
+                    else {
                         break;
-                    }
-                    let job = &jobs[index];
+                    };
                     phase(&format!(
                         "running {} case {} ({}/{total})",
                         job.problem.display(),
                         job.case,
                         done.load(Ordering::Relaxed) + 1
                     ));
-                    let run = run_case(&job.exe, &job.input, timeout);
+                    let report = evaluate_case(job, timeout);
+                    let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
+                    if report.is_ok() {
+                        first_verdict.get_or_init(Instant::now);
+                    }
+                    phase(&format!("running cases {finished}/{total}"));
                     *slots[index]
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(run);
-                    let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
-                    phase(&format!("running cases {finished}/{total}"));
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(report);
                 }
             });
         }
@@ -314,51 +324,25 @@ fn run_cases(
         .collect()
 }
 
-/// Builds `--bin <bin>` inside `dir` (the contest package) and
-/// returns the executable path cargo reports. The path comes from
-/// `--message-format=json` artifact messages, so `CARGO_TARGET_DIR`,
-/// `build.target-dir`, and custom target triples all resolve
-/// correctly — guessing `target/<profile>` would run a stale binary
-/// or fail outright. Child output never reaches the terminal; on
-/// failure the stderr tail is the error.
-fn build_bin(dir: &Path, profile: &str, bin: &str) -> Result<PathBuf> {
-    let output = Command::new("cargo")
-        .args(["build", "--profile", profile, "--bin", bin])
-        .arg("--message-format=json-render-diagnostics")
-        .current_dir(dir)
-        .output()
-        .map_err(|e| AppError::env(format!("cannot run cargo: {e}")))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let tail: Vec<&str> = stderr.lines().rev().take(8).collect();
-        let tail: String = tail.into_iter().rev().collect::<Vec<_>>().join("\n");
-        return Err(AppError::env(format!(
-            "cargo build failed for {}:\n{tail}",
-            dir.display()
-        )));
-    }
-    artifact_exe(&output.stdout, bin).ok_or_else(|| {
-        AppError::env(format!(
-            "cargo build succeeded for {bin} but reported no executable"
-        ))
-    })
-}
-
-/// Finds the `executable` path of `bin`'s bin artifact in cargo's
-/// JSON message stream.
-fn artifact_exe(stdout: &[u8], bin: &str) -> Option<PathBuf> {
-    stdout.split(|b| *b == b'\n').find_map(|line| {
-        let msg = serde_json::from_slice::<serde_json::Value>(line).ok()?;
-        if msg["reason"] != "compiler-artifact" {
-            return None;
-        }
-        let is_bin = msg["target"]["kind"]
-            .as_array()
-            .is_some_and(|k| k.iter().any(|v| v == "bin"));
-        if !is_bin || msg["target"]["name"].as_str() != Some(bin) {
-            return None;
-        }
-        msg["executable"].as_str().map(PathBuf::from)
+fn evaluate_case(job: CaseJob, timeout: Duration) -> Result<CaseReport> {
+    let run = run_case(&job.exe, &job.input, timeout)?;
+    let verdict = verdict_of(&run, &job.expected, &run.stdout);
+    Ok(CaseReport {
+        cmd: report::rerun(&job.problem, job.case),
+        problem: job.problem,
+        case: job.case,
+        verdict,
+        pass: verdict == Verdict::Pass,
+        status: run.status_label(),
+        exit_code: run.exit_code,
+        elapsed_ms: millis(run.elapsed),
+        timing_us: Some(run.timing),
+        input_file: report::filename(&job.input),
+        input_digest: Some(run.input_digest),
+        input: Some(run.input),
+        expected: job.expected,
+        actual: run.stdout,
+        stderr: run.stderr,
     })
 }
 
@@ -397,28 +381,13 @@ mod tests {
         CaseRun {
             timed_out,
             exit_code: code,
+            input_digest: ring::digest::digest(&ring::digest::SHA256, b""),
+            input: String::new(),
             stdout: String::new(),
             stderr: String::new(),
             elapsed: Duration::from_millis(1),
+            timing: CaseTiming::default(),
         }
-    }
-
-    #[test]
-    fn artifact_exe_picks_the_matching_bin() {
-        let stdout = concat!(
-            r#"{"reason":"compiler-artifact","target":{"kind":["custom-build"],"name":"build-script-build"},"executable":"/x/build_script_build"}"#,
-            "\n",
-            r#"{"reason":"compiler-artifact","target":{"kind":["lib"],"name":"atc"}}"#,
-            "\n",
-            r#"{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"a-2"},"executable":"/custom/dir/debug/a-2"}"#,
-            "\n",
-            "not json\n",
-        );
-        assert_eq!(
-            artifact_exe(stdout.as_bytes(), "a-2"),
-            Some(PathBuf::from("/custom/dir/debug/a-2"))
-        );
-        assert_eq!(artifact_exe(stdout.as_bytes(), "a-3"), None);
     }
 
     #[test]
@@ -454,33 +423,4 @@ mod tests {
             Verdict::Wa
         );
     }
-}
-
-#[cfg(unix)]
-#[test]
-fn build_problem_refuses_linked_source_before_cargo() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let package = dir.path().join("abc350");
-    fs::create_dir_all(package.join("src")).expect("mkdir src");
-    fs::create_dir_all(package.join("cases/a")).expect("mkdir cases/a");
-    let outside = dir.path().join("outside.rs");
-    fs::write(&outside, "fn main() {}\n").expect("sentinel");
-    std::os::unix::fs::symlink(&outside, package.join("src/a.rs")).expect("symlink");
-    let problem = ProblemRef {
-        package,
-        label: "a".to_owned(),
-        info: crate::workspace::ProblemInfo {
-            contest: "abc350".to_owned(),
-            task: "abc350_a".to_owned(),
-            url: "https://atcoder.jp/contests/abc350/tasks/abc350_a".to_owned(),
-            time_limit: None,
-            memory_limit: None,
-            score: None,
-            samples: 0,
-        },
-    };
-    // The boundary check precedes `resolve_bin`/`build_bin`, so the
-    // error is the link refusal — `cargo` is never spawned.
-    let err = build_problem(&problem, "dev").expect_err("linked source");
-    assert!(err.to_string().contains("symlink/junction"), "{err}");
 }
