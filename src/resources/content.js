@@ -1,13 +1,11 @@
 // atc bridge content script (runs on https://atcoder.jp/*).
 //
 // Relays URL fragments to the service worker, which owns cookies,
-// bridge fetches, and Turnstile minting:
+// and bridge fetches:
 //
 //  - `atc-login=<port>.<token>.<expiresAtMs>`  one-time session pairing
 //  - `atc-trial=<hex>`                         per-attempt import capability
-//  - `atc-service=<port>.<token>`             persistent Turnstile pairing
 //  - `atc-state=<port>.<token>`               read-only `/state` pairing
-//  - `atc-turnstile=<port>.<token>`            wake-up ping for `atc submit`
 //
 // Page feedback is deliberately absent: no status element is
 // rendered at all. Auth-operation progress is shown on the tab
@@ -55,12 +53,6 @@ function captureFragments() {
             trial: parseBareFragment(hash, 'atc-trial'),
         });
         send({ type: 'atc-login-attempt' });
-    }
-    const service = parseFragment(hash, 'atc-service') || parseFragment(hash, 'atc-turnstile');
-    if (service) {
-        // Also serves as the Service Worker wake-up: any runtime message
-        // revives it, and storing the pairing (re)starts its poll loop.
-        send({ type: 'atc-service-pairing', port: service.port, token: service.token });
     }
     const state = parseFragment(hash, 'atc-state');
     if (state) {

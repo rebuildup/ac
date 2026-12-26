@@ -1,7 +1,7 @@
 // Action popup for the atc extension.
 //
 // Shows the persistent bridge state (AtCoder session cookie visible to
-// the browser, service pairing stored) plus how many page-assist
+// the browser, state pairing stored) plus how many page-assist
 // modules are enabled. All values are read-only snapshots; settings
 // are changed on the options page, never here.
 
@@ -15,7 +15,7 @@ const COOKIE_LABELS = {
 
 const PAIR_LABELS = {
     true: ['設定済み', 'state-ok'],
-    false: ['未設定（atc submit 時に自動連携）', 'state-off'],
+    false: ['未設定（atc login で連携）', 'state-off'],
 };
 
 function setState(id, text, cls) {
@@ -48,7 +48,7 @@ async function render() {
     const [cookieText, cookieCls] = COOKIE_LABELS[cookie] || COOKIE_LABELS.unknown;
     setState('cookie-state', cookieText, cookieCls);
 
-    const paired = !!(state && state.servicePaired === true);
+    const paired = !!(state && state.statePaired === true);
     const [pairText, pairCls] = PAIR_LABELS[String(paired)];
     setState('pair-state', pairText, pairCls);
 
