@@ -38,7 +38,11 @@ pub enum Command {
         rust_contest: Option<String>,
     },
     /// Log in to `AtCoder` via the browser bridge extension.
-    Login,
+    Login {
+        /// Display a private pairing URL for manual browser recovery.
+        #[arg(long)]
+        show_pairing_url: bool,
+    },
     /// Export the bundled browser extension (no login required).
     Extension,
     /// Discard the stored `AtCoder` session.

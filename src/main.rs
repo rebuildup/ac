@@ -50,7 +50,7 @@ fn main() {
                 commands::doctor::run(json)
             }
         }
-        Command::Login => commands::login::run(json),
+        Command::Login { show_pairing_url } => commands::login::run(show_pairing_url, json),
         Command::Extension => commands::extension::run(json),
         Command::Logout => commands::logout::run(json),
         Command::Join { target } => commands::join::run(&target, json),

@@ -103,7 +103,7 @@ atc test abc350_a --list
 `atc test abc350_a --prepare --dependencies-only` はそのコンテストの依存を取得します。
 参加前に依存のコンパイルも済ませる場合は、対象の toolchain・依存・ロックファイルを持つ Cargo パッケージを `.atc/prepare/` に置き、空の `atc-prepare` バイナリターゲットを用意します。
 ワークスペースのルートで `atc test --prepare --dependencies-only` を実行します。
-準備と競技で同じ絶対パスの `CARGO_TARGET_DIR` を使うと、同じ toolchain・ビルド設定の依存成果を再利用できます。
+同じワークスペースの準備と競技で同じ絶対パスの `CARGO_TARGET_DIR` を使うと、同じ toolchain・ビルド設定の依存成果を再利用できます。
 
 コンテスト全体を準備するには `atc join abc350` を使います。次のコンテストも同じ場所で `atc join abc351` と実行できます。
 
@@ -182,7 +182,7 @@ Get-Content -Raw cases/a/sample_1.in | cargo run --quiet --bin a
 
 1. 作業ディレクトリで `atc extension` を実行し、ブラウザ拡張を `.atc/browser-extension/` に書き出します。
 2. 初回は Chrome の `chrome://extensions` でデベロッパーモードを有効にし、「パッケージ化されていない拡張機能を読み込む」から表示されたディレクトリを選びます。atc を更新したら `atc extension` を再実行し、同じ拡張機能の「再読み込み」を押します。
-3. `atc login` を実行し、端末に表示されたペアリング URL を開いて AtCoder へのログインを完了します。端末で接続結果を確認してください。
+3. `atc login` を実行し、開いたブラウザーで AtCoder にログインします。ブラウザーが開かない場合は `atc login --show-pairing-url` を実行し、表示された URL を自分のブラウザーで開いてください。
 
 拡張機能には AtCoder ページを直接補助するモジュールが含まれ、chrome://extensions の「詳細」→「拡張機能のオプション」から機能ごとに ON/OFF を切り替えられます。モジュールはログインや bridge の起動なしで動作するため、ページ補助だけを使う場合は拡張機能の読み込みだけで初期設定は完了します。atc を更新したら `atc extension` を再実行して同梱ファイルを更新し、拡張機能を再読み込みしてください。
 

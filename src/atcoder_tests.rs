@@ -1,69 +1,50 @@
-//! `resolve_language` matching tests.
+//! Official submit form and Rust option contracts.
 
 use super::*;
-use crate::parse::submit::LanguageOption;
 
-fn lang_form(names: &[&str]) -> SubmitForm {
-    SubmitForm {
-        csrf_token: String::new(),
-        languages: names
-            .iter()
-            .map(|name| LanguageOption {
-                id: (*name).to_owned(),
-                name: (*name).to_owned(),
-            })
-            .collect(),
-        tasks: Vec::new(),
-        requires_browser: false,
+fn form(fixed_task: &str, options: &str) -> SubmitForm {
+    parse_submit_form(&format!(
+        r#"<form method="POST" action="/contests/abc350/submit">
+        <input name="csrf_token" value="fixture">
+        <input name="data.TaskScreenName" value="{fixed_task}">
+        <select name="data.LanguageId">{options}</select>
+        </form>"#,
+    ))
+    .expect("parse")
+    .expect("form")
+}
+
+#[test]
+fn exact_versioned_rust_is_taken_from_form_options() {
+    let fixture = form(
+        "abc350_a",
+        r#"<option value="8001">Python (3.11.0)</option>
+           <option value="7002">Rust (rustc 1.85.0)</option>
+           <option value="7003" disabled>Rust (rustc 1.90.0)</option>"#,
+    );
+    verify_form_target(&fixture, "abc350", "abc350_a").expect("target");
+    let rust = resolve_language(&fixture, "Rust").expect("Rust");
+    assert_eq!(rust.name, "Rust (rustc 1.85.0)");
+    assert_eq!(rust.id, "7002");
+    assert_eq!(resolve_language(&fixture, &rust.name).expect("exact"), rust);
+    assert!(resolve_language(&fixture, "Python").is_err());
+    assert!(resolve_language(&fixture, "rustc").is_err());
+    assert!(resolve_language(&fixture, "Rust (1.85.0)").is_err());
+}
+
+#[test]
+fn wrong_task_action_missing_version_and_ambiguous_ids_are_rejected() {
+    let mut fixture = form("abc350_b", r#"<option value="7002">Rust (1.85.0)</option>"#);
+    assert!(verify_form_target(&fixture, "abc350", "abc350_a").is_err());
+    fixture.action = "https://atcoder.jp.example/contests/abc350/submit".to_owned();
+    assert!(verify_form_target(&fixture, "abc350", "abc350_b").is_err());
+
+    for options in [
+        r#"<option value="7002">Rust</option>"#,
+        r#"<option value="invalid">Rust (1.85.0)</option>"#,
+        r#"<option value="7002">Rust (1.85.0)</option><option value="7002">Python (3.11.0)</option>"#,
+        r#"<option value="7002">Rust (1.85.0)</option><option value="7003">Rust (1.89.0)</option>"#,
+    ] {
+        assert!(resolve_language(&form("abc350_a", options), "rust").is_err());
     }
-}
-
-fn resolves(form: &SubmitForm, query: &str) -> String {
-    resolve_language(form, query).expect("resolve").name.clone()
-}
-
-#[test]
-fn python_stays_distinct_from_pypy_variant() {
-    let form = lang_form(&["Python", "Python (PyPy)", "Rust (1.75.0)"]);
-    assert_eq!(resolves(&form, "python"), "Python");
-    assert_eq!(resolves(&form, "pypy"), "Python (PyPy)");
-    assert_eq!(resolves(&form, "python (pypy)"), "Python (PyPy)");
-}
-
-#[test]
-fn toolchain_tag_is_stripped_for_base_match() {
-    let form = lang_form(&["C++ (GCC 12.2)", "C (GCC 12.2)", "Rust (1.75.0)"]);
-    assert_eq!(resolves(&form, "c++"), "C++ (GCC 12.2)");
-    assert_eq!(resolves(&form, "rust"), "Rust (1.75.0)");
-}
-
-#[test]
-fn common_aliases_resolve() {
-    let form = lang_form(&[
-        "C++ (GCC 12.2)",
-        "C# (Mono)",
-        "Go",
-        "JavaScript",
-        "Common Lisp",
-        "Objective-C",
-    ]);
-    assert_eq!(resolves(&form, "cpp"), "C++ (GCC 12.2)");
-    assert_eq!(resolves(&form, "csharp"), "C# (Mono)");
-    assert_eq!(resolves(&form, "golang"), "Go");
-    assert_eq!(resolves(&form, "js"), "JavaScript");
-    assert_eq!(resolves(&form, "common-lisp"), "Common Lisp");
-    assert_eq!(resolves(&form, "objc"), "Objective-C");
-}
-
-#[test]
-fn ambiguity_and_miss_still_error() {
-    let form = lang_form(&["C++ (GCC 12.2)", "C++ (Clang)", "Go"]);
-    // Both C++ variants share the `c++` base but `(Clang)` has no
-    // digit — base tier yields only GCC; full-name query selects
-    // Clang explicitly.
-    assert_eq!(resolves(&form, "c++ (clang)"), "C++ (Clang)");
-    let err = resolve_language(&form, "cobol").expect_err("no match");
-    assert!(err.to_string().contains("no language option"));
-    let dup = lang_form(&["Go", "Go"]);
-    assert!(resolve_language(&dup, "go").is_err());
 }

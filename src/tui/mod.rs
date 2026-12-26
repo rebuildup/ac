@@ -134,11 +134,15 @@ fn drain_messages(state: &mut AppState, rx: &mpsc::Receiver<UiMsg>) {
     while let Ok(msg) = rx.try_recv() {
         match msg {
             UiMsg::Toast { kind, text } => state.push_toast(kind, text),
-            UiMsg::SubmitFailed(err) => {
-                state.overlay = state::Overlay::SubmitFeedback {
-                    message: err.to_string(),
-                    browser_url: err.browser_url().map(str::to_owned),
-                };
+            UiMsg::SubmitFailed(err) => submit_feedback(state, &err),
+            UiMsg::SubmitPrepared { request, outcome } => {
+                if matches!(state.overlay, state::Overlay::SubmitPreparing { request: pending, .. } if request == pending)
+                {
+                    match outcome {
+                        Ok(plan) => state.overlay = state::Overlay::SubmitConfirm(plan),
+                        Err(err) => submit_feedback(state, &err),
+                    }
+                }
             }
             UiMsg::DoctorDone(checks) => {
                 state.doctor_checks = Some(checks.iter().map(doctor_row).collect());
@@ -146,6 +150,13 @@ fn drain_messages(state: &mut AppState, rx: &mpsc::Receiver<UiMsg>) {
             UiMsg::CargoDone => state.save_jobs.finished(),
         }
     }
+}
+
+fn submit_feedback(state: &mut AppState, err: &AppError) {
+    state.overlay = state::Overlay::SubmitFeedback {
+        message: err.to_string(),
+        browser_url: err.browser_url().map(str::to_owned),
+    };
 }
 
 /// Maps a doctor [`Check`] to a display row.
