@@ -91,6 +91,7 @@ fn artifact_exe(stdout: &[u8], bin: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::fs;
 
     #[test]
