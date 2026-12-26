@@ -98,8 +98,10 @@ fn manifest_references(manifest: &serde_json::Value) -> Vec<String> {
     refs
 }
 
-/// `src="…"` / `href="…"` references inside exported HTML pages.
-fn html_references(html: &str) -> Vec<String> {
+/// `src="…"` / `href="…"` references inside an exported HTML page,
+/// resolved against the page's own export path so `../shared.js` and
+/// `local.js` both compare correctly with the flat export names.
+fn html_references(page: &str, html: &str) -> Vec<String> {
     let document = scraper::Html::parse_document(html);
     let selector = scraper::Selector::parse("script[src], link[href]").expect("selector parses");
     document
@@ -108,9 +110,27 @@ fn html_references(html: &str) -> Vec<String> {
             node.value()
                 .attr("src")
                 .or_else(|| node.value().attr("href"))
-                .map(str::to_owned)
+                .map(|reference| resolve_page_ref(page, reference))
         })
         .collect()
+}
+
+fn resolve_page_ref(page: &str, reference: &str) -> String {
+    if let Some(rooted) = reference.strip_prefix('/') {
+        return rooted.trim_start_matches('/').to_owned();
+    }
+    let mut parts: Vec<&str> = page.split('/').collect();
+    parts.pop();
+    for segment in reference.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
 }
 
 #[test]
@@ -157,7 +177,7 @@ fn extension_manifest_references_exist() {
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("html"))
         {
-            for reference in html_references(contents) {
+            for reference in html_references(name, contents) {
                 reachable.insert(reference);
             }
         }
@@ -206,10 +226,12 @@ fn pairing_fragment_roundtrip_shape() {
 }
 
 #[test]
-fn login_url_carries_both_fragments() {
-    let url = login_url(41000, "tok", 0);
+fn login_url_carries_pairing_fragments() {
+    let url = login_url(41000, "tok", "state-tok", 0, "trial-1");
     assert!(url.starts_with("https://atcoder.jp/login#atc-login=41000.tok.0"));
+    assert!(url.contains("&atc-trial=trial-1"));
     assert!(url.contains("&atc-service=41000.tok"));
+    assert!(url.contains("&atc-state=41000.state-tok"));
 }
 
 #[test]

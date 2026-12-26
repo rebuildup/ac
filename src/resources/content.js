@@ -4,43 +4,18 @@
 // bridge fetches, and Turnstile minting:
 //
 //  - `atc-login=<port>.<token>.<expiresAtMs>`  one-time session pairing
+//  - `atc-trial=<hex>`                         per-attempt import capability
 //  - `atc-service=<port>.<token>`             persistent Turnstile pairing
+//  - `atc-state=<port>.<token>`               read-only `/state` pairing
 //  - `atc-turnstile=<port>.<token>`            wake-up ping for `atc submit`
 //
-// Also renders a minimal in-page status pill (待機 / 連携済み / 完了 /
-// エラー) driven by `atc-status` messages from the service worker.
+// Page feedback is deliberately absent: no status element is
+// rendered at all. Auth-operation progress is shown on the tab
+// badge (a toolbar surface that can never cover official UI) and
+// persistent state lives in the action popup. Official clock, nav,
+// forms, and layout are never touched.
 
 'use strict';
-
-const STATUS_LABELS = {
-    waiting: '待機',
-    connected: '連携済み',
-    challenging: 'Turnstile 認証中…',
-    done: 'Turnstile 完了（閉じてOK）',
-    error: 'エラー',
-};
-
-let pill = null;
-
-function ensurePill() {
-    if (pill || !document.documentElement) return pill;
-    pill = document.createElement('div');
-    pill.id = 'atc-status-pill';
-    pill.style.cssText =
-        'position:fixed;right:12px;bottom:12px;z-index:2147483647;' +
-        'padding:4px 10px;border-radius:12px;font:12px/1.4 sans-serif;' +
-        'background:#1f2328;color:#f0f6fc;opacity:.85;pointer-events:none;';
-    (document.body || document.documentElement).appendChild(pill);
-    return pill;
-}
-
-function setStatus(state) {
-    const el = ensurePill();
-    if (!el) return;
-    el.textContent = `atc: ${STATUS_LABELS[state] || state}`;
-    el.style.background =
-        state === 'error' ? '#cf222e' : state === 'done' ? '#1a7f37' : '#1f2328';
-}
 
 function send(message) {
     try {
@@ -61,6 +36,13 @@ function parseFragment(hash, name) {
     return { port, token: match[2].toLowerCase(), expiresAt };
 }
 
+// Bare `name=<value>` fragment (no port.token shape) — used for the
+// per-attempt login trial id.
+function parseBareFragment(hash, name) {
+    const match = new RegExp(`(?:^|[#&])${name}=([0-9a-z]+)`, 'i').exec(hash || '');
+    return match ? match[1].toLowerCase() : null;
+}
+
 function captureFragments() {
     const hash = window.location.hash || '';
     const login = parseFragment(hash, 'atc-login');
@@ -70,6 +52,7 @@ function captureFragments() {
             port: login.port,
             token: login.token,
             expiresAt: login.expiresAt,
+            trial: parseBareFragment(hash, 'atc-trial'),
         });
         send({ type: 'atc-login-attempt' });
     }
@@ -79,15 +62,12 @@ function captureFragments() {
         // revives it, and storing the pairing (re)starts its poll loop.
         send({ type: 'atc-service-pairing', port: service.port, token: service.token });
     }
+    const state = parseFragment(hash, 'atc-state');
+    if (state) {
+        send({ type: 'atc-state-pairing', port: state.port, token: state.token });
+    }
 }
 
-chrome.runtime.onMessage.addListener((message) => {
-    if (message && message.type === 'atc-status' && typeof message.state === 'string') {
-        setStatus(message.state);
-    }
-});
-
-setStatus('waiting');
 captureFragments();
 window.addEventListener('hashchange', captureFragments);
 window.addEventListener('load', captureFragments);

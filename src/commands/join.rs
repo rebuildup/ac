@@ -110,6 +110,7 @@ pub(crate) fn join_target(
     if let Some(dir) = crate::workspace::previous_layout_package(root) {
         return Err(crate::workspace::previous_layout_error(&dir));
     }
+    crate::bridge::ensure_state(root);
     let writer = crate::activity::ActivityWriter::begin(root, "join", None);
     let result = join_target_inner(
         root,

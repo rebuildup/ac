@@ -42,6 +42,35 @@ globalThis.atcSettings = (() => {
             typeof stored.modules === 'object'
                 ? stored.modules
                 : {};
+        // One-time migration (#859): the retired dropdown-tasks and
+        // all-open modules merged into problem-nav. Their enabled
+        // flags map onto the new entry — nav on when either was on,
+        // list-open mode only when all-open was on — then the legacy
+        // keys are dropped like any unknown id.
+        const legacyNav =
+            storedModules['dropdown-tasks'] &&
+            typeof storedModules['dropdown-tasks'] === 'object'
+                ? storedModules['dropdown-tasks']
+                : null;
+        const legacyOpen =
+            storedModules['all-open'] &&
+            typeof storedModules['all-open'] === 'object'
+                ? storedModules['all-open']
+                : null;
+        if ((legacyNav || legacyOpen) && !storedModules['problem-nav']) {
+            // Nav is on when either legacy module was on; the
+            // bulk-open action survives only as list-open mode.
+            const ddOn = !legacyNav || legacyNav.enabled !== false;
+            // Both legacy modules defaulted ON: a missing key or a
+            // missing/non-boolean `enabled` means "never touched",
+            // i.e. on — same convention normalize() applies to every
+            // catalog entry.
+            const aoOn = !legacyOpen || legacyOpen.enabled !== false;
+            storedModules['problem-nav'] = {
+                enabled: ddOn || aoOn,
+                mode: aoOn ? 'list-open' : 'list',
+            };
+        }
         for (const entry of catalog()) {
             if (!entry || typeof entry.id !== 'string') continue;
             const current = storedModules[entry.id];

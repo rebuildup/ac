@@ -19,6 +19,16 @@
 //    other users' results can trigger a notification.
 //  - Duplicate notifications are prevented by the WJ id set: an id
 //    is removed once its verdict leaves the 'default' class.
+//  - Cross-tab dedupe (#859): every finalized verdict is claimed in
+//    a shared localStorage ledger keyed by the official event
+//    identity — (contest, submission id, verdict), the same tuple
+//    `.atc/results/` records — so several atcoder.jp tabs polling
+//    the same WJ->final transition produce exactly one toast. The
+//    getItem->setItem pair is not atomic across renderer processes
+//    (each storage call is a separate IPC another tab can
+//    interleave), so claims run inside a navigator.locks critical
+//    section when Web Locks is available; without it the synchronous
+//    claim remains as a best-effort fallback.
 
 'use strict';
 
@@ -26,6 +36,9 @@
     const ID = 'result-notifier';
     const STORAGE_WJ = 'atc.result-notifier-wj';
     const STORAGE_LAST_FETCHED = 'atc.result-notifier-last-fetched';
+    const STORAGE_NOTIFIED = 'atc.result-notifier-notified';
+    const NOTIFIED_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+    const NOTIFIED_MAX = 500;
     const POLL_MS = 5 * 1000;
     const INACTIVE_STOP_MS = 5 * 60 * 1000;
     const WJ_TTL_MS = 10 * 60 * 1000;
@@ -127,6 +140,64 @@
         lastNotifiedAt = Date.now();
     }
 
+    // Claims (contest, submission id, verdict) in the shared ledger.
+    // Returns false when another tab already notified this exact
+    // verdict. The ledger update itself stays synchronous; the
+    // navigator.locks wrapper serializes the whole read-check-write
+    // across tabs so two renderers cannot interleave between the
+    // getItem and setItem IPCs.
+    function claimNotification(contestName, id, verdict) {
+        const key = `${contestName}:${id}:${verdict}`;
+        const now = Date.now();
+        let map = {};
+        try {
+            map = JSON.parse(localStorage.getItem(STORAGE_NOTIFIED)) || {};
+        } catch {
+            map = {};
+        }
+        const seen = map[key];
+        if (typeof seen === 'number' && now - seen < NOTIFIED_TTL_MS) {
+            return false;
+        }
+        map[key] = now;
+        for (const k of Object.keys(map)) {
+            if (now - map[k] >= NOTIFIED_TTL_MS) delete map[k];
+        }
+        const keys = Object.keys(map);
+        if (keys.length > NOTIFIED_MAX) {
+            keys.sort((a, b) => map[a] - map[b]);
+            for (const k of keys.slice(0, keys.length - NOTIFIED_MAX)) {
+                delete map[k];
+            }
+        }
+        try {
+            localStorage.setItem(STORAGE_NOTIFIED, JSON.stringify(map));
+        } catch {
+            // Storage unavailable/full: notify anyway — a duplicate
+            // toast is recoverable, a silently dropped verdict is not.
+        }
+        return true;
+    }
+
+    // Serializes claimNotification across same-origin tabs via Web
+    // Locks. Falls back to the direct synchronous claim where
+    // navigator.locks is unavailable (older browsers, test
+    // harnesses).
+    async function claimNotificationExclusive(contestName, id, verdict) {
+        const locks =
+            typeof navigator !== 'undefined' && navigator.locks
+                ? navigator.locks
+                : null;
+        if (!locks || typeof locks.request !== 'function') {
+            return claimNotification(contestName, id, verdict);
+        }
+        let claimed = false;
+        await locks.request('atc-result-notifier-ledger', () => {
+            claimed = claimNotification(contestName, id, verdict);
+        });
+        return claimed;
+    }
+
     async function reloadWJ(contestName, id, jsonData) {
         if (!jsonData[id]) return id;
         const html = new DOMParser().parseFromString(jsonData[id].Html, 'text/html');
@@ -142,6 +213,17 @@
                 usedMemory = body.children[2].textContent || '';
             }
             const problemName = await requestProblemName(contestName, id);
+            // The fetch above can span a settings toggle or page
+            // teardown: claiming now would burn the verdict's 30-day
+            // ledger slot for a toast this generation can never
+            // display, suppressing every other tab. Bail before the
+            // claim, not after.
+            if (!active || pollGeneration !== generation) {
+                return null;
+            }
+            if (!(await claimNotificationExclusive(contestName, id, resultStatus))) {
+                return null;
+            }
             notify(problemName, contestName, id, resultStatus, resultLabel, execTime, usedMemory);
             return null;
         }

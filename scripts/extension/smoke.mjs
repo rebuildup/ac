@@ -11,14 +11,15 @@
 //
 // This script expects that state already exists: an atcoder.jp page
 // target plus the loaded extension. It reloads the page so content
-// scripts inject, then verifies the bridge pill, the module
-// framework globals, the service worker, and the options page.
+// scripts inject, then verifies the module framework globals, the
+// absence of any permanent status element, the service worker, the
+// action popup, and the options page.
 //
-// Usage: node scripts/extension-smoke.mjs <debug-port>
+// Usage: node scripts/extension/smoke.mjs <debug-port>
 
 const PORT = process.argv[2];
 if (!PORT) {
-    console.error('usage: node scripts/extension-smoke.mjs <debug-port>');
+    console.error('usage: node scripts/extension/smoke.mjs <debug-port>');
     process.exit(2);
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -70,6 +71,18 @@ async function evaluate(client, expression, contextId) {
     return result.result.value;
 }
 
+// Polls until `expr` evaluates truthy or ~10s elapse; used where the
+// page needs async render (popup.js) before values can be asserted.
+async function waitForEval(client, expr, timeoutMs = 10000) {
+    const end = Date.now() + timeoutMs;
+    while (Date.now() < end) {
+        const v = await evaluate(client, expr).catch(() => null);
+        if (v) return v;
+        await sleep(250);
+    }
+    return null;
+}
+
 const deadline = Date.now() + 60000;
 let page;
 while (Date.now() < deadline) {
@@ -118,11 +131,11 @@ checks.atcModules = await evaluate(client, 'typeof globalThis.atcModules', extCo
 checks.atcSettings = await evaluate(client, 'typeof globalThis.atcSettings', extContext);
 checks.atcCatalogIsArray = await evaluate(client, 'Array.isArray(globalThis.atcCatalog)', extContext);
 checks.extensionId = await evaluate(client, 'chrome.runtime.id', extContext);
-checks.pillInDom = await evaluate(client, '!!document.getElementById("atc-status-pill")');
-checks.statusPill = await evaluate(client, `(() => {
-    const el = document.getElementById('atc-status-pill');
-    return el ? el.textContent : null;
-})()`, extContext);
+checks.permanentPillAbsent = await evaluate(
+    client,
+    'document.getElementById("atc-status-pill") === null && document.getElementById("atc-status-toast") === null',
+    extContext
+);
 
 const list2 = await targets();
 const sw = list2.find(
@@ -132,7 +145,7 @@ checks.serviceWorker = sw ? sw.url : null;
 
 {
     const created = await fetch(
-        `http://127.0.0.1:${PORT}/json/new?${encodeURIComponent(`chrome-extension://${checks.extensionId}/options.html`)}`,
+        `http://127.0.0.1:${PORT}/json/new?${encodeURIComponent(`chrome-extension://${checks.extensionId}/pages/options.html`)}`,
         { method: 'PUT' }
     ).then((r) => r.json()).catch(() => null);
     if (created && created.webSocketDebuggerUrl) {
@@ -147,8 +160,44 @@ checks.serviceWorker = sw ? sw.url : null;
     }
 }
 
+// The action popup must render its state rows from the service
+// worker snapshot and the shared settings store.
+{
+    const created = await fetch(
+        `http://127.0.0.1:${PORT}/json/new?${encodeURIComponent(`chrome-extension://${checks.extensionId}/pages/popup.html`)}`,
+        { method: 'PUT' }
+    ).then((r) => r.json()).catch(() => null);
+    if (created && created.webSocketDebuggerUrl) {
+        await sleep(1000);
+        const pop = connect(created.webSocketDebuggerUrl);
+        await pop.ready;
+        // The static HTML ships '…' placeholders; wait for popup.js
+        // render() to replace them, then require the real labels —
+        // a non-rendered popup must not pass as a string.
+        const rendered = await waitForEval(
+            pop,
+            `document.getElementById('cookie-state')?.textContent !== '…' && document.getElementById('module-state')?.textContent !== '…'`
+        );
+        checks.popupRendered = rendered;
+        checks.popupCookieState = await evaluate(pop, `document.getElementById('cookie-state')?.textContent || null`);
+        checks.popupModuleState = await evaluate(pop, `document.getElementById('module-state')?.textContent || null`);
+        // The run-state section must also finish rendering: '…' is
+        // the static placeholder, never an acceptable final value.
+        const runRendered = await waitForEval(
+            pop,
+            `document.getElementById('runstate-conn')?.textContent !== '…'`
+        );
+        checks.popupRunStateRendered = runRendered;
+        checks.popupRunStateConn = await evaluate(pop, `document.getElementById('runstate-conn')?.textContent || null`);
+        pop.ws.close();
+        await fetch(`http://127.0.0.1:${PORT}/json/close/${created.id}`).catch(() => {});
+    } else {
+        checks.popupError = 'could not open popup page';
+    }
+}
+
 // Negative scope check: a non-AtCoder page must not see the content
-// script globals or the status pill.
+// script globals or any status element.
 {
     const other = await client.send('Target.createTarget', { url: 'https://example.com/' });
     await sleep(3000);
@@ -157,7 +206,10 @@ checks.serviceWorker = sw ? sw.url : null;
     if (otherPage) {
         const oc = connect(otherPage.webSocketDebuggerUrl);
         await oc.ready;
-        checks.offSitePill = await evaluate(oc, '!!document.getElementById("atc-status-pill")');
+        checks.offSiteStatusEl = await evaluate(
+            oc,
+            '!!document.getElementById("atc-status-pill") || !!document.getElementById("atc-status-toast")'
+        );
         checks.offSiteAtc = await evaluate(oc, 'typeof globalThis.atcModules');
         oc.ws.close();
         await client.send('Target.closeTarget', { targetId: other.targetId });
@@ -170,10 +222,20 @@ const ok =
     checks.atcSettings === 'object' &&
     checks.atcCatalogIsArray === true &&
     typeof checks.extensionId === 'string' &&
-    checks.pillInDom === true &&
+    checks.permanentPillAbsent === true &&
     checks.serviceWorker &&
     typeof checks.optionsVersion === 'string' &&
-    checks.offSitePill === false &&
+    checks.popupRendered === true &&
+    ['連携済み', '未ログイン', '不明'].includes(checks.popupCookieState) &&
+    (checks.popupModuleState === 'なし' ||
+        /^\d+\/\d+ 件が有効$/.test(checks.popupModuleState || '')) &&
+    checks.popupRunStateRendered === true &&
+    // `project を選択` is a valid rendered state: with several paired
+    // projects the popup requires an explicit pick before showing
+    // per-problem state — the initial '…' placeholder is still
+    // rejected because the runstate block only renders post-query.
+    /^(未接続|接続中|最終既知|project を選択)/.test(checks.popupRunStateConn || '') &&
+    checks.offSiteStatusEl === false &&
     checks.offSiteAtc === 'undefined';
 console.log(ok ? 'PASS' : 'FAIL');
 client.ws.close();

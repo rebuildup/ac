@@ -59,6 +59,13 @@ function fakeElement(tag) {
             child.parentNode = this;
             return child;
         },
+        insertAdjacentElement(_where, child) {
+            if (this.parentNode) {
+                this.parentNode.children.push(child);
+                child.parentNode = this.parentNode;
+            }
+            return child;
+        },
         remove() {
             if (this.parentNode) {
                 const i = this.parentNode.children.indexOf(this);
@@ -70,14 +77,6 @@ function fakeElement(tag) {
             this.listeners[type] = fn;
         },
     };
-}
-
-function makeNav() {
-    const nav = fakeElement('ul');
-    nav.className = 'nav nav-tabs';
-    // children[2] is the reference slot the module inserts before.
-    nav.children = [fakeElement('li'), fakeElement('li'), fakeElement('li')];
-    return nav;
 }
 
 function loadModule(file, sandbox) {
@@ -108,135 +107,241 @@ function tasksResponse() {
     };
 }
 
-// --- all-open -------------------------------------------------------
+// --- problem-nav -----------------------------------------------------
+//
+// The merged module fetches the tasks document once at init (dropdown
+// items + the list-open action share it). The stale-generation
+// contract: a fetch started under a destroyed generation must not
+// populate the new generation's menu.
 
-test('all-open: stale in-flight open sends no tabs and touches no DOM', async () => {
-    const nav = makeNav();
-    const sends = [];
-    const held = deferred();
+const TASK_ROWS = [
+    { num: 'A', name: 'Problem A', label: 'abc350_a' },
+    { num: 'B', name: 'Problem B', label: 'abc350_b' },
+    { num: 'C', name: 'Problem C', label: 'abc350_c' },
+];
+
+let CONNECTED_ROOT = null;
+
+function navElement(tag) {
+    const el = fakeElement(tag);
+    Object.defineProperty(el, 'isConnected', {
+        get() {
+            let n = this;
+            while (n.parentNode) n = n.parentNode;
+            return CONNECTED_ROOT !== null && n === CONNECTED_ROOT;
+        },
+    });
+    el.getBoundingClientRect = () => ({ top: 0, height: 40 });
+    el.scrollIntoView = () => {};
+    el._qs = {};
+    el.querySelector = (sel) => el._qs[sel] || null;
+    el.querySelectorAll = () => [];
+    return el;
+}
+
+function makeProblemNavDom() {
+    CONNECTED_ROOT = {};
+    const root = navElement('html');
+    root.parentNode = CONNECTED_ROOT;
+
+    const tabLink = navElement('a');
+    tabLink.href = 'https://atcoder.jp/contests/abc350/tasks';
+    const tasksTab = navElement('li');
+    tasksTab._qs = { a: tabLink };
+    tasksTab.appendChild(tabLink);
+    const otherLi = navElement('li');
+    const list = navElement('ul');
+    list.appendChild(otherLi);
+    list.appendChild(tasksTab);
+    list.appendChild(navElement('li'));
+    const navTabs = navElement('div');
+    navTabs.id = 'contest-nav-tabs';
+    navTabs._qs = { 'ul > li:nth-child(2)': tasksTab };
+    navTabs.appendChild(list);
+    root.appendChild(navTabs);
+
+    // Parsed tasks document: rows drive the dropdown items; the
+    // a[href] set drives the list-open URL validation.
+    const rows = TASK_ROWS.map((t) => {
+        const anchor = {
+            href: `https://atcoder.jp/contests/abc350/tasks/${t.label}`,
+        };
+        return {
+            cells: [
+                {
+                    textContent: t.num,
+                    querySelector: () => anchor,
+                },
+                { textContent: t.name },
+            ],
+        };
+    });
+    const linkAnchors = TASK_ROWS.map((t) => ({
+        getAttribute: () => `/contests/abc350/tasks/${t.label}`,
+    }));
+    const doc = {
+        querySelectorAll: (sel) =>
+            sel === 'a[href]' ? linkAnchors : rows,
+    };
+    return { root, navTabs, tasksTab, tabLink, doc };
+}
+
+function problemNavSandbox(dom, fetchImpl, sends) {
+    const adopted = [];
     const sandbox = {
         console,
         URL,
         setTimeout,
         clearTimeout,
+        CSSStyleSheet: class {
+            replaceSync() {}
+        },
+        DOMParser: class {
+            parseFromString() {
+                return dom.doc;
+            }
+        },
         window: {},
         document: {
-            querySelector: (sel) => (sel === '.nav.nav-tabs' ? nav : null),
-            createElement: (tag) => fakeElement(tag),
+            adoptedStyleSheets: adopted,
+            getElementById: (id) =>
+                id === 'contest-nav-tabs' ? dom.navTabs : null,
+            createElement: (tag) => navElement(tag),
         },
-        fetch: () => held.promise,
+        fetch: fetchImpl,
         chrome: {
             runtime: {
                 sendMessage: async (msg) => {
                     sends.push(msg);
-                    return { ok: true, opened: msg.urls.length };
+                    return { opened: msg.urls.length };
                 },
             },
-        },
-        DOMParser: class {
-            parseFromString(html) {
-                const links = [];
-                for (const m of html.matchAll(/href="([^"]+)"/g)) {
-                    links.push({ getAttribute: () => m[1] });
-                }
-                return { querySelectorAll: () => links };
-            }
         },
     };
     sandbox.window = sandbox;
     sandbox.window.location = {
-        pathname: '/contests/abc350/tasks',
+        pathname: '/contests/abc350',
         origin: 'https://atcoder.jp',
-        href: 'https://atcoder.jp/contests/abc350/tasks',
+        href: 'https://atcoder.jp/contests/abc350',
     };
-    const mod = loadModule('modules/all-open.js', sandbox);
+    return sandbox;
+}
 
-    mod.init();
-    const firstLink = nav.children.find((c) => c.tag === 'li')?.children?.[0]
-        || nav.children[nav.children.length - 1].children[0];
-    assert.ok(firstLink, 'all-open must insert its tab link');
+test('problem-nav: stale init fetch cannot populate the new menu', async () => {
+    const dom = makeProblemNavDom();
+    const sends = [];
+    const held = deferred();
+    let fetchCount = 0;
+    const sandbox = problemNavSandbox(dom, () => {
+        fetchCount += 1;
+        return fetchCount === 1 ? held.promise : Promise.resolve(tasksResponse());
+    }, sends);
+    const mod = loadModule('modules/problem-nav.js', sandbox);
 
-    // Click -> fetch goes in flight (held).
-    firstLink.listeners.click({ preventDefault() {} });
-    await new Promise((r) => setImmediate(r));
+    mod.init({ settings: { mode: 'list-open' } });
+    const staleMenu = dom.tasksTab.children.find(
+        (c) => c.className === 'dropdown-menu'
+    );
+    assert.ok(staleMenu, 'init must append the dropdown menu');
 
-    // OFF then ON while the fetch is still pending.
+    // OFF then ON while the first fetch is still pending.
     mod.destroy();
-    mod.init();
-    const secondLink = nav.children[nav.children.length - 1].children[0];
-    assert.notEqual(secondLink, firstLink, 're-init must build a new element');
+    mod.init({ settings: { mode: 'list-open' } });
+    const liveMenu = dom.tasksTab.children.find(
+        (c) => c.className === 'dropdown-menu' && c !== staleMenu
+    );
+    assert.ok(liveMenu, 're-init must build a new menu element');
+    assert.equal(staleMenu.isConnected, false, 'destroy must disconnect the old menu');
 
-    // Release the stale fetch; the old continuation must not open
-    // tabs or repaint the new element.
+    // Release the stale fetch; its continuation must bail on
+    // !menu.isConnected and leave the live menu alone.
     held.resolve(tasksResponse());
     await new Promise((r) => setTimeout(r, 20));
+    assert.equal(staleMenu.children.length, 0, 'stale fetch must not fill the old menu');
+    assert.equal(
+        liveMenu.children.filter((li) => li.className !== 'atc-pn-openall').length,
+        TASK_ROWS.length,
+        'live menu lists every task'
+    );
 
-    assert.equal(sends.length, 0, 'stale generation must not send atc-open-tabs');
-    assert.equal(secondLink.textContent, '全ての問題');
-
-    // Positive path: the live generation still opens and labels.
-    sandbox.fetch = async () => tasksResponse();
-    secondLink.listeners.click({ preventDefault() {} });
+    // The list-open item performs the explicit multi-tab open.
+    const openLi = liveMenu.children.find(
+        (li) => li.className === 'atc-pn-openall'
+    );
+    assert.ok(openLi, 'list-open mode adds the open-all item');
+    const openLink = openLi.children[0];
+    openLink.listeners.click({ preventDefault() {} });
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(sends.length, 1);
     assert.equal(sends[0].type, 'atc-open-tabs');
-    assert.equal(sends[0].urls.length, 3);
-    assert.match(secondLink.textContent, /3件オープン/);
+    assert.equal(sends[0].urls.length, TASK_ROWS.length);
+    assert.match(openLink.textContent, /3件オープン済み/);
+});
+
+test('problem-nav: list mode omits the open-all item', async () => {
+    const dom = makeProblemNavDom();
+    const sends = [];
+    const sandbox = problemNavSandbox(dom, async () => tasksResponse(), sends);
+    const mod = loadModule('modules/problem-nav.js', sandbox);
+
+    mod.init({ settings: { mode: 'list' } });
+    await new Promise((r) => setTimeout(r, 20));
+    const menu = dom.tasksTab.children.find(
+        (c) => c.className === 'dropdown-menu'
+    );
+    assert.ok(menu);
+    assert.equal(menu.children.length, TASK_ROWS.length);
+    assert.ok(
+        !menu.children.some((li) => li.className === 'atc-pn-openall'),
+        'list mode must not offer bulk open'
+    );
 });
 
 // --- all-editorials ---------------------------------------------------
-
-class FakeObserver {
-    static instances = [];
-    constructor(callback) {
-        this.callback = callback;
-        this.observed = [];
-        this.unobserved = [];
-        this.disconnected = false;
-        FakeObserver.instances.push(this);
-    }
-    observe(el) {
-        this.observed.push(el);
-    }
-    unobserve(el) {
-        this.unobserved.push(el);
-    }
-    disconnect() {
-        this.disconnected = true;
-    }
-    fire(entries) {
-        this.callback(entries);
-    }
-}
+//
+// Explicit-operation contract (#859): no fetch may happen on init,
+// scroll, or hover — only a per-link「解説を表示」click enqueues one.
+// A fetch started under a destroyed generation must not render into
+// the new generation's DOM.
 
 function editorialLink() {
     const a = fakeElement('a');
     a.href = 'https://atcoder.jp/contests/abc350/editorial/1';
     a.classList = fakeClassList();
     a.classList.contains = () => false;
-    return a;
+    const li = fakeElement('li');
+    li.appendChild(a);
+    return { link: a, li };
 }
 
-test('all-editorials: stale pump unobserves only its own observer', async () => {
-    FakeObserver.instances = [];
-    const link = editorialLink();
-    const held = deferred();
+function editorialSandbox(link, fetchImpl) {
+    const head = fakeElement('head');
+    const document = {
+        head,
+        getElementById: () => null,
+        getElementsByTagName: (tag) => (tag === 'a' ? [link] : []),
+        createElement: (tag) => fakeElement(tag),
+        importNode: (node) => node,
+        querySelector: () => null,
+    };
     const sandbox = {
         console,
         URL,
         setTimeout,
         clearTimeout,
-        window: {},
-        document: {
-            head: fakeElement('head'),
-            getElementById: () => null,
-            getElementsByTagName: (tag) => (tag === 'a' ? [link] : []),
-            createElement: (tag) => fakeElement(tag),
-            querySelector: () => null,
+        DOMParser: class {
+            parseFromString() {
+                return {
+                    querySelector: () => fakeElement('div'),
+                };
+            }
         },
-        IntersectionObserver: FakeObserver,
+        window: {},
+        document,
         chrome: { runtime: { getURL: (p) => `chrome-extension://x/${p}` } },
-        fetch: () => held.promise,
+        renderMathInElement: () => {},
+        katex: {},
+        fetch: fetchImpl,
     };
     sandbox.window = sandbox;
     sandbox.window.location = {
@@ -244,27 +349,241 @@ test('all-editorials: stale pump unobserves only its own observer', async () => 
         origin: 'https://atcoder.jp',
         href: 'https://atcoder.jp/contests/abc350/editorial',
     };
+    return sandbox;
+}
+
+function editorialResponse() {
+    return {
+        ok: true,
+        url: 'https://atcoder.jp/contests/abc350/editorial/1',
+        text: async () => '<html></html>',
+    };
+}
+
+const sleep20 = () => new Promise((r) => setTimeout(r, 20));
+const sleep300 = () => new Promise((r) => setTimeout(r, 300));
+
+test('all-editorials: init performs no fetch; click drives the queue', async () => {
+    const { link, li } = editorialLink();
+    let fetches = 0;
+    const sandbox = editorialSandbox(link, async () => {
+        fetches += 1;
+        return editorialResponse();
+    });
     const mod = loadModule('modules/all-editorials.js', sandbox);
 
     mod.init();
-    const obs1 = FakeObserver.instances[0];
-    assert.ok(obs1, 'init must create an observer');
-    assert.deepEqual(obs1.observed, [link]);
+    await sleep20();
+    assert.equal(fetches, 0, 'init must not fetch any editorial');
 
-    // Drive the link into the queue; the pump starts a held fetch.
-    obs1.fire([{ isIntersecting: true, target: link }]);
-    await new Promise((r) => setTimeout(r, 400)); // QUEUE_INTERVAL_MS = 200
+    const button = li.children.find(
+        (c) => c.className === 'atc-editorial-expand'
+    );
+    assert.ok(button, 'init attaches an explicit expand control');
+    assert.equal(button.textContent, '解説を表示');
 
-    // OFF then ON: observer2 replaces observer1.
+    button.listeners.click();
+    await sleep300(); // QUEUE_INTERVAL_MS = 200 pacing
+    assert.equal(fetches, 1, 'click enqueues exactly one fetch');
+    await sleep20();
+    assert.equal(button.textContent, '展開済み');
+    assert.ok(
+        li.children.some((c) => c.className === 'atc-editorial-content'),
+        'successful fetch renders the editorial inline'
+    );
+});
+
+test('all-editorials: fetch failure restores the retry control', async () => {
+    const { link, li } = editorialLink();
+    const sandbox = editorialSandbox(link, async () => {
+        throw new Error('network down');
+    });
+    const mod = loadModule('modules/all-editorials.js', sandbox);
+
+    mod.init();
+    const button = li.children.find(
+        (c) => c.className === 'atc-editorial-expand'
+    );
+    button.listeners.click();
+    await sleep300();
+    await sleep20();
+    assert.equal(button.disabled, false, 'failure re-enables the control');
+    assert.equal(button.textContent, '解説を表示（失敗・再試行）');
+    assert.ok(
+        !li.children.some((c) => c.className === 'atc-editorial-content'),
+        'failed fetch renders nothing'
+    );
+});
+
+test('all-editorials: stale generation cannot render after re-init', async () => {
+    const { link, li } = editorialLink();
+    const held = deferred();
+    const sandbox = editorialSandbox(link, () => held.promise);
+    const mod = loadModule('modules/all-editorials.js', sandbox);
+
+    mod.init();
+    const staleButton = li.children.find(
+        (c) => c.className === 'atc-editorial-expand'
+    );
+    staleButton.listeners.click();
+    await sleep300(); // pump starts the held fetch
+
     mod.destroy();
     mod.init();
-    const obs2 = FakeObserver.instances[1];
-    assert.ok(obs2 && obs2 !== obs1);
+    const liveButton = li.children.find(
+        (c) => c.className === 'atc-editorial-expand' && c !== staleButton
+    );
+    assert.ok(liveButton, 're-init attaches a fresh control');
 
-    // Reject the stale fetch; its finally must unobserve on obs1 only.
-    held.reject(new Error('stale fetch failed'));
-    await new Promise((r) => setTimeout(r, 20));
+    held.resolve(editorialResponse());
+    await sleep20();
+    assert.ok(
+        !li.children.some((c) => c.className === 'atc-editorial-content'),
+        'stale fetch must not render into the live generation'
+    );
+    assert.notEqual(staleButton.textContent, '展開済み');
+});
 
-    assert.deepEqual(obs1.unobserved, [link], 'old observer unobserves its link');
-    assert.deepEqual(obs2.unobserved, [], 'new observer must not be touched by stale completion');
+// --- result-notifier cross-tab verdict dedupe (#859) -----------------
+//
+// The shared localStorage ledger keyed by (contest, submission id,
+// verdict) — the same identity `.atc/results/` records — must let
+// exactly one of several same-origin tabs toast a WJ->final
+// transition. Two module instances in separate vm contexts share one
+// localStorage object, standing in for two browser tabs.
+
+function fakeStorage() {
+    const map = new Map();
+    return {
+        getItem: (k) => (map.has(k) ? map.get(k) : null),
+        setItem: (k, v) => map.set(k, String(v)),
+        removeItem: (k) => map.delete(k),
+        _map: map,
+    };
+}
+
+function resultNotifierSandbox(storage) {
+    const timers = [];
+    const body = fakeElement('body');
+    const head = fakeElement('head');
+    const row = {
+        querySelector: (sel) =>
+            sel === '.label' ? { textContent: 'WJ' } : null,
+        querySelectorAll: (sel) =>
+            sel.includes('/submissions/')
+                ? [{ getAttribute: () => '/contests/abc350/submissions/123' }]
+                : [],
+    };
+    const document = {
+        readyState: 'complete',
+        hasFocus: () => true,
+        head,
+        body,
+        documentElement: fakeElement('html'),
+        createElement: (tag) => fakeElement(tag),
+        querySelectorAll: (sel) =>
+            sel.includes('table-responsive') ? [row] : [],
+    };
+    const sandbox = {
+        console,
+        document,
+        localStorage: storage,
+        DOMParser: class {
+            parseFromString(html) {
+                if (html.includes('<span>')) {
+                    return {
+                        querySelector: (sel) =>
+                            sel === 'span' ? { textContent: 'AC' } : null,
+                        body: {
+                            children: [
+                                {},
+                                { textContent: '12 ms' },
+                                { textContent: '3.1 MB' },
+                            ],
+                        },
+                    };
+                }
+                return {
+                    querySelector: (sel) =>
+                        sel === 'table td:nth-child(2)'
+                            ? { querySelector: () => fakeElement('a') }
+                            : null,
+                };
+            }
+        },
+        fetch: async (url) => {
+            if (url.includes('status/json')) {
+                return {
+                    ok: true,
+                    json: async () => ({
+                        Result: { 123: { Html: '<span>AC</span>' } },
+                    }),
+                };
+            }
+            return { ok: true, text: async () => '<html>problem</html>' };
+        },
+        setTimeout: (fn) => {
+            timers.push(fn);
+            return timers.length;
+        },
+        clearTimeout: () => {},
+        setInterval: () => 0,
+        clearInterval: () => {},
+        Promise,
+        JSON,
+        Date,
+        Number,
+        RegExp,
+        Set,
+        Map,
+        Object,
+        Array,
+        String,
+        Error,
+        isNaN,
+        parseInt,
+        parseFloat,
+    };
+    sandbox.window = sandbox;
+    sandbox.window.location = {
+        href: 'https://atcoder.jp/contests/abc350/submissions/me',
+    };
+    sandbox.addEventListener = () => {};
+    sandbox.removeEventListener = () => {};
+    return { sandbox, timers, body };
+}
+
+function notificationCount(body) {
+    const container = body.children.find(
+        (c) => c.id === 'atc-result-notifier-container'
+    );
+    if (!container) return 0;
+    return container.children.filter(
+        (c) => c.className === 'atc-result-notification'
+    ).length;
+}
+
+test('result-notifier: shared verdict ledger dedupes across tabs', async () => {
+    const storage = fakeStorage();
+    const tab1 = resultNotifierSandbox(storage);
+    const mod1 = loadModule('modules/result-notifier.js', tab1.sandbox);
+    mod1.init();
+    await tab1.timers.shift()(); // first poll: WJ -> AC
+
+    assert.equal(notificationCount(tab1.body), 1, 'first tab toasts once');
+    const ledger = JSON.parse(storage.getItem('atc.result-notifier-notified'));
+    assert.ok(ledger['abc350:123:AC'], 'ledger claims the verdict identity');
+
+    // Second tab on the same origin re-collects the same WJ row and
+    // polls the same finalized verdict.
+    const tab2 = resultNotifierSandbox(storage);
+    const mod2 = loadModule('modules/result-notifier.js', tab2.sandbox);
+    mod2.init();
+    await tab2.timers.shift()();
+
+    assert.equal(
+        notificationCount(tab2.body),
+        0,
+        'second tab must not re-toast a claimed verdict'
+    );
 });

@@ -7,7 +7,11 @@
 set -euo pipefail
 
 dir="${1:?usage: check-js.sh <dir>}"
-if [ -z "$(find "$dir" -name '*.js' -print -quit)" ]; then
+if ! first_js="$(find "$dir" -name '*.js' -print -quit)"; then
+    echo "check-js: cannot scan $dir" >&2
+    exit 1
+fi
+if [ -z "$first_js" ]; then
     exit 0
 fi
-find "$dir" -name '*.js' -print0 | xargs -0 -n 1 node --check
+find "$dir" -name '*.js' -print0 | sort -z | xargs -0 -n 1 node --check

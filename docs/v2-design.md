@@ -461,10 +461,17 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
   stderr・ログ・TUI・リポジトリのいずれにも出さない。
   bridge は loopback bind・body size 上限・Host 検査・CORS origin
   制限を行う。
-- **拡張機能側の視覚的ステータス**: 拡張は badge / popup /
-  AtCoder ページ上の最小ステータス表示で「待機・接続済み・完了・
-  エラー」を常時確認できるようにする。atc 側の CLI/TUI 出力だけに
-  状態を依存させない。
+- **拡張機能側の視覚的ステータス**: 常時の状態面は toolbar
+  badge と action popup(セッション連携・submit pairing・
+  module 有効数・設定への導線)に置く。bridge の認証操作
+  (Turnstile mint・session import)の進行は操作を始めた
+  counterpart タブの toolbar badge で示し、ページへ常設の
+  待機表示は置かない。AtCoder ページ上の atc 実行状態は
+  `run-status` module のコンパクト chip(タスクページは題名
+  セル内、タスク一覧は問題行)として、bridge に live な
+  project が存在する間だけ描画する。「待機」「未連携」を
+  ページへ常設しない。atc 側の CLI/TUI 出力だけに状態を
+  依存させない。
 - **MV3 Service Worker スリープ対策**: `http://127.0.0.1:<port>` への
   `fetch` は `host_permissions` が効く **Service Worker
   (`background.js`)** が担う(content script からのクロスオリジン
@@ -476,6 +483,79 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
   `atc submit` は Turnstile 要求時にまず数秒だけ拡張からの応答を
   待ち、応答がなければ `#atc-turnstile=` 付き URL を端末に表示して
   待機する。一定時間応答がない場合はハングせず明確なエラーを返す。
+
+### ブラウザ向け状態 projection(#860)
+
+拡張が CLI/TUI の実行状態を表示するための読み取り専用契約。
+`.atc/activities/`・`.atc/results/` が唯一の SSOT であり、
+ブラウザ側に独自の状態を書き込む経路は作らない。
+
+- **提供経路**: 既存の loopback bridge に `GET /state` を追加する。
+  認証は service token とは別の read-only `state_token`
+  (`bridge.json` に併記、同じく bridge 再起動を跨いで再利用)
+  で、`GET /state` は state token または service token を
+  受け、`/auth/*` は service token のみを要求する
+  (state-view credential 単独では auth route に届かない)。
+  応答は whitelist 投影
+  (`activity::projection`)で、`project.id`(workspace root の
+  canonical path への FNV-1a/64、不透明・安定)、
+  `generated_at_ms`、`activities[]`(kind/problem/phase/active/
+  live/source/route/notice/error + 各 timestamp)、`results[]`
+  (contest/task/test 集計/submits)のみを含む。自由記述フィールドは
+  workspace root・home directory を `~` に redact する。
+  `CaseResult` の `cmd`/`expected`/`actual`/`stderr`・cookie・
+  credential・token・ローカル絶対パスは投影に含めない。
+- **lifecycle/ownership**: `bridge::ensure` がプロセスごとに
+  1 回だけ bridge slot を解決する。`bridge.json` が指す bridge が
+  生きていれば `Remote` としてその座標を再利用し(他プロセスの
+  bridge を奪わない)、無ければ自プロセスが `Owned` で起動して
+  プロセス終了まで serve する。`test`/`get`/`join`/`submit`/
+  TUI worker のコマンドコアは `ensure_state` を best-effort で
+  呼び、bridge 起動失敗でコマンド自体を失敗させない。
+  `submit`/`login` は `ensure` の slot を使い、`Owned` なら
+  従来の in-process job map、`Remote` なら認証付き HTTP relay
+  (`POST /auth/turnstile/request`・`GET /auth/turnstile/await`・
+  `GET /auth/session`)で Turnstile/session をやり取りする。
+  これにより TUI 常駐中の CLI submit/login や CLI↔CLI 並行でも
+  `bridge.json`・Turnstile job・auth 経路を奪い合わない。
+- **鮮度と帰属**: `live` は `activity_live`(active かつ heartbeat
+  10s 以内)で計算する。bridge が落ちた後は拡張は最後に取得した
+  projection を `generated_at_ms` 付きの最終既知として扱い、live
+  と偽らない。`problem` は衝突しない `contest/task` キーで、
+  ページの contest/task と確実に対応付けられる場合のみ表示し、
+  対応不能時は unknown/選択提示に留める(推測で結合しない)。
+  ローカル sample PASS は公式判定ではなく、公式 verdict は
+  `submits[].submission_id` を持つ記録にのみ対応する。
+- **consumer 側の scope**: content script は URL fragment の
+  `#atc-state=<port>.<state_token>` で read-only pairing を
+  登録する(SW が `/state` を poll して snapshot を保持)。
+  `atc-state-query` への応答は sender の URL から導出した
+  scope に限定する: `https://atcoder.jp/contests/<id>` 以降の
+  ページのみ contest(+task)を指定でき、popup/options などの
+  extension page は全 project の選択面として全件を受け取る。
+  content script には `{projectId, account, reachable, dataAt,
+  problems, activities}` の per-problem entries のみを返し、
+  他 project の無関係な作業は SW の外に出さない。同一 problem
+  を複数 reachable project が claim する場合は ambiguous とし
+  chip を出さない(推測で結合しない)。`generated_at_ms` が
+  許容鮮度(5 分)を外れる projection は live state として
+  使わない。`run-status` module は live job・サンプル・
+  公式判定を別セクションで表示し、`submission_id` を判定と
+  混同しない。popup は開いている間 4 秒間隔で再 query し、
+  明示的な project 選択を必須とする(自動推測しない)。
+- **通知 identity**: `result-notifier` の確定通知は
+  `(contest, submission_id, verdict)` を共通 event identity とし、
+  `chrome.storage.local` ではなくページ `localStorage` の共有
+  ledger(`atc.result-notifier-notified`)で claim する。claim の
+  read-check-write は `navigator.locks` の critical section で
+  serialize し(unavailable 環境では同期 fallback)、同一 origin
+  の複数タブが同じ WJ→確定遷移を poll しても toast は 1 回だけ。
+  ledger key は `results[].submits[]` が持つ公式判定 identity と
+  同じ tuple であり、CLI/TUI 側の記録と拡張通知が同一イベントを
+  指す。TTL 30 日・上限 500 件で prune する。
+- **禁止事項**: 状態表示のための全タブ broadcast・任意パス読み・
+  URL proxy・コマンド実行・自動 test/submit・自動 atc 起動は
+  行わない。拡張側 consumer は #859 の UI 契約に従う。
 
 ### ページ補助モジュール(#37 / release-3.1.0)
 
@@ -491,7 +571,7 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
   `settings.js`(`chrome.storage.local` の `atc.settings` への
   読み書きと既定値 merge)、`modules.js`(content script 内の
   registry/lifecycle)、`modules/<id>.js`(機能本体)、
-  `options.html`/`options.js`(拡張の options ページ)。
+  `pages/options.html`/`pages/options.js`(拡張の options ページ)、`pages/popup.html`/`pages/popup.js`(action popup の状態表示)。
 - 各モジュールは catalog entry(id/title/description/
   defaultEnabled/requiresPermission/urlPrefixes/排他 modes)
   と behavior 登録の組で定義し、URL scope・初期化/解除・設定を
@@ -511,17 +591,22 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
   `EXTENSION_FILES` に含め、manifest/html からの参照と
   ファイル集合の一致をテストで強制する。manifest version は
   crate version と一致させる。
-- release-3.1.0 時点の搭載モジュール(#826): `dropdown-tasks`、
-  `all-open`、`language-buttons`、`user-colorizer`、
+- release-3.1.0 時点の搭載モジュール(#826): `problem-nav`
+  (#859 で `dropdown-tasks` + `all-open` を統合)、
+  `language-buttons`、`user-colorizer`、
   `performance-colorizer`、`difficulty-display`、
   `all-editorials`(#826)。#827 で `ac-predictor`(full/minimal を
   1 モジュールの排他 mode として統合)、`result-notifier`、
   `standings-analysis`、`perf-graph` を追加。各モジュール冒頭
   コメントに upstream の出典(Greasy Fork ID・作者・版・
   ライセンス)と移植時の相違を記録し、機能対応表は Issue #37 の
-  移行表が正本。`all-open` は公式 `/contests/<id>/tasks` 文書から
-  タスク一覧を取得し、タブ生成は service worker の
-  `chrome.tabs.create`(最大20件・strict URL 検証)に委譲する。
+  移行表が正本。`problem-nav` は公式 `/contests/<id>/tasks`
+  文書からタスク一覧を init 時に1回取得し、dropdown 項目と
+  `list-open` mode の一括オープン(最大20件・strict URL 検証・
+  タブ生成は service worker の `chrome.tabs.create`、部分失敗は
+  N/M 表示)を同一 UI に収める。旧 `dropdown-tasks`/`all-open`
+  の保存済み設定は `settings.js` の normalize で `problem-nav`
+  へ1回だけ移行する。
   `ac-predictor` の Estimator は閲覧中プロフィール
   `/users/<name>` の公開履歴のみを使い、それ以外のページや
   履歴取得失敗時は通知を出して入力を無効化する。
@@ -555,6 +640,33 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
   MAIN world では chrome.* API と atcSettings が使えないため、
   永続化が必要な表示設定はページ origin の localStorage に
   閉じる(`perf-graph` の showPerformance)。
+
+#### release-3.2.0 UX 再設計(#856–#860 / #858 監査)
+
+現行 AtCoder への適合性を実測した採否表は
+[extension-audit-3-2-0.md](extension-audit-3-2-0.md) が正本。
+release-3.2.0 での契約変更:
+
+- `#atc-status-pill` の全ページ常駐「待機」表示は廃止し、状態と
+  設定は拡張アイコン(popup/options)とページ内の最小コンテキスト
+  表示へ集約する(#857)。公式 nav・時計・フォームを隠す/覆う
+  CSS/DOM 操作は行わない。
+- `ac-predictor` と `result-notifier` は全 atcoder.jp ページへの
+  広域注入を #859 で関連パス prefix へスコープ限定した
+  (`urlPrefixes` 必須化は catalog contract test で強制)。
+  無関係ページでは module DOM を一切注入しない。
+- `dropdown-tasks` と `all-open` は「問題ナビゲーション」1 UI
+  (`problem-nav`、#859 で実装済み)に統合した。native nav と
+  公式リンクは維持し、複数タブを開くのは dropdown 内の明示
+  クリックのみ、20 件上限と部分失敗の N/M 表示、取得失敗時の
+  再試行項目の契約は継続する。
+- `/contests/<id>/submissions`・`/standings`・`/standings/virtual`
+  は過去コンテストでも `/login` へリダイレクトされる(2026-12-25
+  実測)。これらに依存する機能の実サイト検証は #597 の実
+  アカウント受入まで NOT_RUN とし、fixture 合格と区別する。
+- ブラウザ表示状態は `.atc/activities/`・`.atc/results/` の
+  読み取り専用 projection に限定し、ブラウザ独自の状態 SSOT・
+  書き込み経路は作らない(#860)。
 
 ### プラットフォーム差分
 

@@ -26,9 +26,11 @@
 //    /login, /register, external hosts) is never fetched. A response
 //    that lands on a login/redirect page is discarded, so
 //    unpublished or auth-walled editorials never expand.
-//  - IntersectionObserver + 200 ms queue pacing preserved.
-//  - destroy() removes every injected node, disconnects the
-//    observer, and clears in-flight work via the generation guard.
+//  - Fetch/expand happens ONLY on an explicit per-link「解説を表示」
+//    click — never on viewport entry, scroll, or page load. The
+//    200 ms queue pacing is preserved for rapid successive clicks.
+//  - destroy() removes every injected node, clears timers, and
+//    invalidates in-flight work via the generation guard.
 
 'use strict';
 
@@ -49,14 +51,13 @@
         throwOnError: false,
     };
 
-    let observer = null;
     let queueTimer = null;
     let active = false;
     // Bumped on init/destroy; async continuations capture the
     // generation they started in and must not write to the DOM once
     // it changes (OFF -> ON cannot be polluted by stale work).
     let generation = 0;
-    const pending = new Set();
+    const pending = new Map(); // link -> expand button
     const injected = [];
     let styleEl = null;
 
@@ -72,7 +73,13 @@
             'pre.prettyprint { background: #f6f8fa; padding: 0.8em;' +
             ' overflow-x: auto; border-radius: 4px; }' +
             '#main-container > div.row > div:nth-child(2) > ul > li { font-size: larger; }' +
-            '.atc-editorial-content { margin-top: 0.3em; font-size: smaller; }';
+            '.atc-editorial-content { margin-top: 0.3em; font-size: smaller; }' +
+            '.atc-editorial-expand { margin-left: 6px; padding: 0 8px;' +
+            ' font: 11px/1.6 system-ui, sans-serif; border: 1px solid #d0d7de;' +
+            ' border-radius: 10px; background: #f6f8fa; color: #0550ae;' +
+            ' cursor: pointer; vertical-align: middle; }' +
+            '.atc-editorial-expand:hover { background: #eaeef2; }' +
+            '.atc-editorial-expand:disabled { color: #8c959f; cursor: default; }';
         document.head.appendChild(styleEl);
         ensureKatexCss();
     }
@@ -175,21 +182,27 @@
 
     function pumpQueue() {
         queueTimer = null;
-        const next = pending.values().next();
+        const next = pending.entries().next();
         if (next.done) return;
-        const link = next.value;
+        const [link, button] = next.value;
         pending.delete(link);
         const gen = generation;
-        // Capture the observer that owns this pump: a later generation
-        // installs a new observer, and this completion must not
-        // unobserve links under it.
-        const obs = observer;
         loadEditorial(link, gen)
-            .catch((ex) =>
-                console.warn(`[atc-module:${ID}] editorial load failed`, link.href, ex)
-            )
+            .then(() => {
+                if (!active || gen !== generation) return;
+                button.disabled = true;
+                button.textContent = '展開済み';
+            })
+            .catch((ex) => {
+                console.warn(`[atc-module:${ID}] editorial load failed`, link.href, ex);
+                // Explicit-operation contract: a failure restores the
+                // control so the user can retry deliberately.
+                if (active && gen === generation) {
+                    button.disabled = false;
+                    button.textContent = '解説を表示（失敗・再試行）';
+                }
+            })
             .finally(() => {
-                if (obs) obs.unobserve(link);
                 if (pending.size > 0 && gen === generation) schedulePump();
             });
     }
@@ -200,18 +213,23 @@
         }
     }
 
-    function onIntersect(entries, gen) {
-        // A callback queued before destroy/re-init belongs to the old
-        // generation; it must not enqueue work for the new one.
-        if (!active || gen !== generation) return;
-        for (const entry of entries) {
-            if (entry.isIntersecting) {
-                pending.add(entry.target);
-                schedulePump();
-            } else {
-                pending.delete(entry.target);
-            }
-        }
+    // Explicit per-link expand control: the ONLY path that enqueues
+    // a fetch. Nothing is requested on load, scroll, or hover.
+    function attachExpandControl(link, gen) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'atc-editorial-expand';
+        button.textContent = '解説を表示';
+        button.addEventListener('click', () => {
+            if (!active || gen !== generation || pending.has(link)) return;
+            button.disabled = true;
+            button.textContent = '読み込み中…';
+            pending.set(link, button);
+            injected.push(button);
+            schedulePump();
+        });
+        link.insertAdjacentElement('afterend', button);
+        injected.push(button);
     }
 
     atcModules.register(ID, {
@@ -244,18 +262,11 @@
             );
             if (links.length === 0) return;
             const gen = generation;
-            observer = new IntersectionObserver((entries) =>
-                onIntersect(entries, gen)
-            );
-            for (const link of links) observer.observe(link);
+            for (const link of links) attachExpandControl(link, gen);
         },
         destroy() {
             active = false;
             generation += 1;
-            if (observer) {
-                observer.disconnect();
-                observer = null;
-            }
             if (queueTimer !== null) {
                 clearTimeout(queueTimer);
                 queueTimer = null;

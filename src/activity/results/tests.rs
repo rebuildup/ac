@@ -1,7 +1,8 @@
 use super::*;
+use crate::activity::sweep::sweep_tmp_orphans;
 use crate::activity::{
     ACTIVITY_STALE_MS, Activity, ActivityWriter, activity_live, now_ms, read_activities,
-    sweep_activities, sweep_tmp_orphans,
+    sweep_activities,
 };
 use crate::commands::submit::SubmitReport;
 use crate::commands::test::engine::{CaseReport, Verdict};
@@ -82,6 +83,7 @@ fn parallel_activity_files_are_all_read() {
             notice: None,
             error: None,
             updated_at_ms: now_ms(),
+            submission_id: None,
         };
         let bytes = serde_json::to_vec(&activity).expect("json");
         atomic_write(&project.activity_file(pid, 0), &bytes, false).expect("write");

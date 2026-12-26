@@ -2,8 +2,9 @@
 // *.js file under the scanned directory must be syntax-checked.
 // `node --check` inspects only its first file argument, so the old
 // `xargs -0 node --check` pipeline silently skipped later files.
-// Fixtures are created in tmp dirs; creation order puts valid files
-// before the invalid one so a first-argument-only check would pass.
+// Fixtures are created in tmp dirs; the script sorts matches so the
+// valid files always precede the invalid one and a first-argument-only
+// check would pass.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -53,9 +54,8 @@ test('all valid files (including names with spaces) exit 0', () => {
 
 test('invalid file after valid files exits non-zero', () => {
     const files = {};
-    for (let i = 0; i < 8; i += 1) files[`v${i}.js`] = VALID;
-    files['z-last-broken.js'] = INVALID;
-    files['m-middle-broken.js'] = INVALID;
+    for (let i = 0; i < 8; i += 1) files[`a-valid-${i}.js`] = VALID;
+    files['z-broken.js'] = INVALID;
     const dir = fixture(files);
     try {
         assert.notEqual(run(dir), 0);
@@ -80,6 +80,15 @@ test('directory with no js files exits 0', () => {
     const dir = fixture({ 'readme.txt': 'not js\n' });
     try {
         assert.equal(run(dir), 0);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('missing directory exits non-zero', () => {
+    const dir = fixture({ 'a.js': VALID });
+    try {
+        assert.notEqual(run(path.join(dir, 'missing')), 0);
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }

@@ -123,6 +123,11 @@ pub(crate) fn submit_solution(
     note: &(dyn Fn(&str) + Sync),
 ) -> Result<SubmitReport> {
     let problem_key = select_problem(scope, problem).ok().map(|p| p.key());
+    // Best-effort: make `.atc/` run state reachable to the paired
+    // extension while this command runs — in the shared core so CLI
+    // and TUI submits (including Turnstile-free ones) hold the same
+    // contract. Never fatal.
+    crate::bridge::ensure_state(root);
     let writer = crate::activity::ActivityWriter::begin(root, "submit", problem_key.as_deref());
     let result = submit_solution_inner(
         root,
@@ -252,6 +257,9 @@ fn submit_solution_inner(
     phase("locating submission");
     let submission_id =
         judge::discover_submission(&client, &problem, &before, &lang.name, source_len)?;
+    // The id is proven; publish it so the activity record (and the
+    // `/state` projection) can bind the official verdict exactly.
+    crate::activity::publish_submission_id(&submission_id);
     // The id is proven; verdict polling is unambiguous and may take
     // minutes, so the per-task lock is released first.
     drop(submit_lock);
@@ -276,6 +284,12 @@ fn submit_solution_inner(
 }
 
 /// Runs the bridge + extension Turnstile exchange for `sitekey`.
+///
+/// The bridge slot comes from [`crate::bridge::ensure`]: an
+/// in-process bridge uses the shared-memory job maps; a bridge owned
+/// by another `atc` process (e.g. a resident TUI) is driven through
+/// the authenticated `/auth/turnstile/*` relay endpoints, so neither
+/// process steals `bridge.json` or the other's auth path.
 fn acquire_turnstile(
     root: &WorkspaceRoot,
     problem: &ProblemRef,
@@ -283,16 +297,31 @@ fn acquire_turnstile(
     phase: &(dyn Fn(&str) + Sync),
     note: &(dyn Fn(&str) + Sync),
 ) -> Result<String> {
-    let bridge = Bridge::start(root)?;
-    let request_id = bridge.request_turnstile(sitekey)?;
+    let slot = crate::bridge::ensure(root)?;
     let problem_url = problem.url().to_owned();
-    let wake_url = format!(
-        "{problem_url}#{}",
-        crate::browser::turnstile_fragment(bridge.info().port, &bridge.info().service_token)
-    );
-    phase("waiting for Turnstile token (browser)");
     let extension_dir = root.atc_dir().join("browser-extension");
-    await_turnstile(&bridge, &request_id, &wake_url, &extension_dir, note)
+    if let Some(bridge) = slot.owned() {
+        let request_id = bridge.request_turnstile(sitekey)?;
+        let wake_url = format!(
+            "{problem_url}#{}",
+            crate::browser::turnstile_fragment(
+                bridge.info().port,
+                &bridge.info().service_token,
+                &bridge.info().state_token,
+            )
+        );
+        phase("waiting for Turnstile token (browser)");
+        await_turnstile(bridge, &request_id, &wake_url, &extension_dir, note)
+    } else {
+        let info = slot.info().clone();
+        let request_id = info.turnstile_request_remote(sitekey)?;
+        let wake_url = format!(
+            "{problem_url}#{}",
+            crate::browser::turnstile_fragment(info.port, &info.service_token, &info.state_token,)
+        );
+        phase("waiting for Turnstile token (browser)");
+        await_turnstile_remote(&info, &request_id, &wake_url, &extension_dir, note)
+    }
 }
 
 /// Waits for the extension's Turnstile answer. Gives an already-open
@@ -326,6 +355,52 @@ fn await_turnstile(
             }
         }
         if Instant::now() >= deadline {
+            // Do not leave a mint request for a dead waiter: the
+            // extension would otherwise service it and open an
+            // AtCoder tab nobody consumes.
+            bridge.cancel_turnstile(request_id);
+            return Err(AppError::env(format!(
+                "timed out waiting for the browser Turnstile token; the atc extension must be loaded (chrome://extensions → Load unpacked → {}) and an atcoder.jp tab open\nif the extension is installed, open this URL in that browser and retry:\n{wake_url}",
+                extension_dir.display()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Remote variant of [`await_turnstile`]: identical wake/timeout
+/// semantics, but polls the owning process's bridge over the
+/// authenticated `/auth/turnstile/await` long-poll instead of the
+/// in-process job map.
+fn await_turnstile_remote(
+    info: &crate::state::BridgeInfo,
+    request_id: &str,
+    wake_url: &str,
+    extension_dir: &std::path::Path,
+    note: &(dyn Fn(&str) + Sync),
+) -> Result<String> {
+    let started = Instant::now();
+    let deadline = started + TURNSTILE_TIMEOUT;
+    let mut woken = false;
+    loop {
+        match info.turnstile_await_remote(request_id, Duration::from_secs(2))? {
+            Some(Ok(token)) => return Ok(token),
+            Some(Err(error)) => return Err(AppError::env(error)),
+            None => {}
+        }
+        if !woken && started.elapsed() >= WAKE_GRACE {
+            woken = true;
+            note(&format!(
+                "opening the problem page to wake the MV3 extension for Turnstile — the submission itself is posted directly by atc; you can close that tab once authentication completes\n{wake_url}"
+            ));
+            if let Err(err) = crate::browser::open_url(wake_url) {
+                note(&format!(
+                    "could not open a browser automatically ({err}); open the URL above manually"
+                ));
+            }
+        }
+        if Instant::now() >= deadline {
+            info.turnstile_cancel_remote(request_id);
             return Err(AppError::env(format!(
                 "timed out waiting for the browser Turnstile token; the atc extension must be loaded (chrome://extensions → Load unpacked → {}) and an atcoder.jp tab open\nif the extension is installed, open this URL in that browser and retry:\n{wake_url}",
                 extension_dir.display()

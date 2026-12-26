@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "atc",
-  "version": "3.1.1",
+  "version": "3.2.0",
   "description": "AtCoder companion for the atc CLI: session bridge and page-assist modules",
   "permissions": ["alarms", "cookies", "scripting", "storage"],
   "host_permissions": [
@@ -13,9 +13,11 @@
   "background": {
     "service_worker": "background.js"
   },
-  "action": {},
+  "action": {
+    "default_popup": "pages/popup.html"
+  },
   "options_ui": {
-    "page": "options.html",
+    "page": "pages/options.html",
     "open_in_tab": true
   },
   "web_accessible_resources": [
@@ -36,8 +38,7 @@
         "modules.js",
         "vendor/katex/katex.min.js",
         "vendor/katex/auto-render.min.js",
-        "modules/dropdown-tasks.js",
-        "modules/all-open.js",
+        "modules/problem-nav.js",
         "modules/language-buttons.js",
         "modules/user-colorizer.js",
         "modules/performance-colorizer.js",
@@ -45,6 +46,7 @@
         "modules/all-editorials.js",
         "modules/ac-predictor.js",
         "modules/result-notifier.js",
+        "modules/run-status.js",
         "content.js"
       ],
       "run_at": "document_start",

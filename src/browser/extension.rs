@@ -21,12 +21,8 @@ pub(super) const EXTENSION_FILES: &[(&str, &str)] = &[
     ("settings.js", include_str!("../resources/settings.js")),
     ("modules.js", include_str!("../resources/modules.js")),
     (
-        "modules/dropdown-tasks.js",
-        include_str!("../resources/modules/dropdown-tasks.js"),
-    ),
-    (
-        "modules/all-open.js",
-        include_str!("../resources/modules/all-open.js"),
+        "modules/problem-nav.js",
+        include_str!("../resources/modules/problem-nav.js"),
     ),
     (
         "modules/language-buttons.js",
@@ -57,6 +53,10 @@ pub(super) const EXTENSION_FILES: &[(&str, &str)] = &[
         include_str!("../resources/modules/result-notifier.js"),
     ),
     (
+        "modules/run-status.js",
+        include_str!("../resources/modules/run-status.js"),
+    ),
+    (
         "main/perf-graph.js",
         include_str!("../resources/main/perf-graph.js"),
     ),
@@ -80,8 +80,22 @@ pub(super) const EXTENSION_FILES: &[(&str, &str)] = &[
         "THIRD_PARTY_LICENSES.txt",
         include_str!("../resources/THIRD_PARTY_LICENSES.txt"),
     ),
-    ("options.html", include_str!("../resources/options.html")),
-    ("options.js", include_str!("../resources/options.js")),
+    (
+        "pages/options.html",
+        include_str!("../resources/pages/options.html"),
+    ),
+    (
+        "pages/options.js",
+        include_str!("../resources/pages/options.js"),
+    ),
+    (
+        "pages/popup.html",
+        include_str!("../resources/pages/popup.html"),
+    ),
+    (
+        "pages/popup.js",
+        include_str!("../resources/pages/popup.js"),
+    ),
 ];
 
 /// Binary extension files (`KaTeX` woff2 fonts). `include_str!` cannot
