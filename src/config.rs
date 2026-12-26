@@ -32,7 +32,7 @@ pub struct Config {
     pub timeout_scale: f64,
     /// Dashboard auto-follows the newest save/activity slug.
     pub auto_follow: bool,
-    /// Saving `src/bin/<slug>.rs` debounces into an automatic `test`.
+    /// In an opted-in TUI session, test on save instead of only building.
     pub auto_test_on_save: bool,
     /// `submit` warns when the latest local test run did not pass.
     pub submit_require_pass: bool,

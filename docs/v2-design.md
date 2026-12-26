@@ -106,6 +106,7 @@ help を表示する。
 | `atc join <target>` | 問題準備 | target はコンテスト ID(`abc350`)・問題参照(`abc350_a`)・task URL・問題 URL。collection cwd で実行し `<root>/<contest>/` の独立パッケージを生成/更新(§5)。コンテスト指定で配下全問題を一括準備。終了済みコンテストは `/register` POST を投げず practice として扱う(§5)。次は `atc test` と案内 |
 | `atc get [problem]` | 再取得 | `cases/` サンプルと `problem.json` 制約の更新。`src/<label>.rs`・ユーザーケースは保持。差分があれば変更ファイル一覧 |
 | `atc test [problem] [--case N] [--timeout SEC] [--verbose\|--list]` | ローカルテスト | ファイル名つきの判定一覧と全失敗の入力・期待出力・stdout・stderr・再実行コマンド。単独ケースまたは `--verbose` は成功分も表示し、`--list` は実行・結果更新なしで入出力を表示。contest project 内で `cargo build --bin <label>`。既定 timeout 30 秒 |
+| `atc test [problem] --prepare [--dependencies-only]` | 競技前のビルド準備 | 選択した 1 問題をテストと同じ Cargo 設定でビルド。依存のみの準備は `.atc/prepare/` の `atc-prepare` ターゲットをビルドするか、指定コンテスト内で `cargo fetch` を実行 |
 | `atc submit [problem] [--language PATTERN]` | 提出と結果確認 | `src/<label>.rs` を提出 → Turnstile が必要なら未送信で停止し公式フォームを案内 → 判定結果(AC/WA/…と実行時間)と結果ページ URL を表示。`--language` 省略時は `.atc/config.json` の `language`、既定 `rust` |
 
 - `atc submit` の提出 ID 特定契約(#768): baseline 取得 → POST →
@@ -741,8 +742,13 @@ release-3.2.0 での契約変更:
   contest project / 問題ディレクトリの mtime、選択問題の
   `cases/` を再読し、`nvim` 保存・別プロセスの CLI/TUI 実行・
   judge 進行をキー入力なしで反映する。
-- `auto_follow`(既定 on)で最新 save/activity の問題に追従、
-  `auto_test_on_save` で保存を debounce(400ms)して自動 test。
+- `auto_follow`(既定 on)で最新 save/activity の問題に追従する。
+  パレットで今の TUI セッションの自動ビルドを許可すると、選択問題の
+  保存を 400 ms まとめて先行ビルドする。`auto_test_on_save` が有効なら
+  自動テストを実行する。セッション開始時は毎回未許可とする。
+- 複数問題のテストでは問題単位で判定を表示・保存してから次の問題を
+  ビルドする。ビルド・実行・全体の経過時間を表示し、JSON には
+  ケースごとの入力読込・起動・終了待ち・出力回収時間も含める。
 - 複数ジョブ(例: `submit a` 判定待ち + `test b` 実行中)を問題
   行・Active Jobs strip に並列表示する。
 

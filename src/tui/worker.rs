@@ -29,6 +29,8 @@ pub enum UiMsg {
     SubmitFailed(crate::error::AppError),
     /// `atc doctor` rows for the diagnostics modal.
     DoctorDone(Vec<commands::doctor::Check>),
+    /// A test or prepare job released its slot in the save scheduler.
+    CargoDone,
 }
 
 /// A unit of work the UI thread hands to a worker.
@@ -40,6 +42,15 @@ pub enum Job {
     Test {
         /// Problem selector.
         problem: Option<String>,
+    },
+    /// Explicit preparation or a silent save-triggered prebuild.
+    Prepare {
+        /// Problem selector, if scoped to a joined contest or solution.
+        problem: Option<String>,
+        /// Prepare dependencies without running a solution build.
+        dependencies_only: bool,
+        /// Background prebuilds do not interrupt the editor workflow.
+        quiet: bool,
     },
     /// `atc submit <problem>` (language from config when `None`).
     Submit {
@@ -91,6 +102,13 @@ impl Job {
             Self::Test { problem } => {
                 format!("test {}", problem.as_deref().unwrap_or("all"))
             }
+            Self::Prepare {
+                dependencies_only: true,
+                ..
+            } => "prepare dependencies".to_owned(),
+            Self::Prepare { problem, .. } => {
+                format!("prepare {}", problem.as_deref().unwrap_or("solution"))
+            }
             Self::Submit { problem, .. } => format!("submit {problem}"),
             Self::Join { target } => format!("join {target}"),
             Self::Get { problem } => {
@@ -112,12 +130,17 @@ impl Job {
     pub fn silent(&self) -> bool {
         matches!(
             self,
-            Self::FetchContests
+            Self::Prepare { quiet: true, .. }
+                | Self::FetchContests
                 | Self::FetchDiffs
                 | Self::FetchHistory { .. }
                 | Self::FetchSubmissions { .. }
                 | Self::ResolveHandle
         )
+    }
+
+    pub(crate) fn builds(&self) -> bool {
+        matches!(self, Self::Test { .. } | Self::Prepare { .. })
     }
 }
 
@@ -134,9 +157,13 @@ pub fn spawn(project: WorkspaceRoot, job: Job, tx: Sender<UiMsg>) {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 run_job(&project, &job, &tx)
             }));
+            if job.builds() {
+                send(&tx, UiMsg::CargoDone);
+            }
             match outcome {
                 // Silent jobs (cache fetches) report nothing at all.
                 _ if silent => {}
+                Ok(Ok(())) if job.builds() => {}
                 Ok(Ok(())) => send(
                     &tx,
                     UiMsg::Toast {
@@ -187,6 +214,38 @@ fn forward_note(tx: &Sender<UiMsg>, note: &str) {
     }
 }
 
+fn run_test(
+    scope: &crate::workspace::Scope,
+    problem: Option<&str>,
+    tx: &Sender<UiMsg>,
+) -> crate::error::Result<()> {
+    let report = commands::test::run_tests(
+        &scope.root,
+        scope,
+        problem,
+        None,
+        Duration::from_secs(30),
+        &commands::test::TestEvents {
+            phase: &|_| {},
+            note: &|note| forward_note(tx, note),
+            finished_target: &|_| {},
+        },
+    )?;
+    let (kind, outcome) = if report.all_pass {
+        (ToastKind::Success, "all cases passed")
+    } else {
+        (ToastKind::Error, "some cases failed")
+    };
+    send(
+        tx,
+        UiMsg::Toast {
+            kind,
+            text: format!("{outcome} · {}", report.timing),
+        },
+    );
+    Ok(())
+}
+
 /// Executes one job through the shared command core. Jobs always
 /// resolve against the whole workspace (collection scope): the
 /// dashboard shows every joined problem regardless of the directory
@@ -198,16 +257,23 @@ fn run_job(project: &WorkspaceRoot, job: &Job, tx: &Sender<UiMsg>) -> crate::err
         kind: crate::workspace::ScopeKind::Collection,
     };
     match job {
-        Job::Test { problem } => {
-            commands::test::run_tests(
-                project,
-                &scope,
-                problem.as_deref(),
-                None,
-                Duration::from_secs(30),
-                noop,
-                &|note| forward_note(tx, note),
-            )?;
+        Job::Test { problem } => run_test(&scope, problem.as_deref(), tx)?,
+        Job::Prepare {
+            problem,
+            dependencies_only,
+            quiet,
+        } => {
+            let result =
+                commands::test::prepare::prepare(&scope, problem.as_deref(), *dependencies_only)?;
+            if !quiet {
+                send(
+                    tx,
+                    UiMsg::Toast {
+                        kind: ToastKind::Success,
+                        text: result.to_string(),
+                    },
+                );
+            }
         }
         Job::Submit { problem, language } => {
             commands::submit::submit_solution(

@@ -31,6 +31,12 @@ pub enum Action {
     Goto(usize),
     /// Run `test` on the selected problem.
     Test,
+    /// Prebuild the selected solution.
+    Prepare,
+    /// Prepare dependencies before running a solution.
+    PrepareDependencies,
+    /// Change whether saves can start Cargo work in this session.
+    ToggleSaveBuilds,
     /// Open the submit-confirmation modal.
     Submit,
     /// Refresh cases (`get`) for the selected problem.
@@ -78,6 +84,28 @@ pub fn items(state: &AppState) -> Vec<Item> {
     let has_problem = !state.problems.is_empty();
     for (label, category, hint, action) in [
         ("test selected problem", "Workspace", "t", Action::Test),
+        (
+            "prepare selected solution",
+            "Workspace",
+            "-",
+            Action::Prepare,
+        ),
+        (
+            "prepare dependencies",
+            "Workspace",
+            "-",
+            Action::PrepareDependencies,
+        ),
+        (
+            if state.save_jobs.allowed() {
+                "disable automatic builds and tests this session"
+            } else {
+                "allow automatic builds and tests this session"
+            },
+            "Workspace",
+            "-",
+            Action::ToggleSaveBuilds,
+        ),
         ("submit selected problem", "Workspace", "s", Action::Submit),
         ("refresh cases (get)", "Workspace", "r", Action::Get),
         ("open problem in browser", "Workspace", "o", Action::Open),
@@ -102,7 +130,7 @@ pub fn items(state: &AppState) -> Vec<Item> {
         if has_problem
             || !matches!(
                 action,
-                Action::Test | Action::Submit | Action::Get | Action::Open
+                Action::Test | Action::Prepare | Action::Submit | Action::Get | Action::Open
             )
         {
             out.push(Item {

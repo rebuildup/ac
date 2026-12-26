@@ -1,13 +1,15 @@
 //! `atc test`: build each selected solution and run its sample cases.
 
+pub(crate) mod build;
 pub(crate) mod cases;
 pub(crate) mod diff;
 pub(crate) mod engine;
+pub(crate) mod prepare;
 pub(crate) mod report;
 mod run;
 
 use std::fs;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::error::{AppError, Result};
 use crate::state::WorkspaceRoot;
@@ -15,7 +17,7 @@ use crate::ui::Ui;
 use crate::workspace::ProblemRef;
 use crate::workspace::scope::{require_root, scope_here, select_problems};
 
-use engine::{CaseReport, execute};
+use engine::{CaseReport, Progress, TestTiming, execute};
 
 /// Aggregated result of [`run_tests`].
 #[derive(Debug)]
@@ -30,6 +32,8 @@ pub(crate) struct TestReport {
     /// scaffold, case-collection failure); empty for single-target
     /// runs, which error instead.
     pub skipped: Vec<SkippedTarget>,
+    /// Wall-clock build, execution and total times.
+    pub timing: TestTiming,
 }
 
 /// `(targets, skipped)` pair returned by [`select_targets`].
@@ -42,6 +46,12 @@ pub(crate) struct SkippedTarget {
     pub problem: ProblemRef,
     /// Why it was skipped.
     pub reason: String,
+}
+
+pub(crate) struct TestEvents<'a> {
+    pub phase: &'a (dyn Fn(&str) + Sync),
+    pub note: &'a dyn Fn(&str),
+    pub finished_target: &'a dyn Fn(&[CaseReport]),
 }
 
 /// Runs `atc test [problem] [--case N] [--timeout SECS]`.
@@ -66,8 +76,15 @@ pub fn run(
         problem,
         case,
         Duration::from_secs(timeout),
-        &|phase| spinner.set_phase(phase),
-        &|note| eprintln!("{note}"),
+        &TestEvents {
+            phase: &|phase| spinner.set_phase(phase),
+            note: &|note| spinner.println(note),
+            finished_target: &|cases| {
+                if !json {
+                    report::print_rows(ui, cases, &spinner);
+                }
+            },
+        },
     )?;
     spinner.finish();
 
@@ -110,9 +127,9 @@ pub(crate) fn run_tests(
     problem: Option<&str>,
     case: Option<usize>,
     timeout: Duration,
-    phase: &(dyn Fn(&str) + Sync),
-    note: &(dyn Fn(&str) + Sync),
+    events: &TestEvents<'_>,
 ) -> Result<TestReport> {
+    let started = Instant::now();
     // Resolve the selector once for the activity record: single
     // target only, keyed by the collision-free `contest/task`.
     let problem_key = match select_problems(scope, problem) {
@@ -123,20 +140,22 @@ pub(crate) fn run_tests(
     // extension while this command runs; never fatal.
     crate::bridge::ensure_state(root);
     let writer = crate::activity::ActivityWriter::begin(root, "test", problem_key.as_deref());
-    let result = run_tests_inner(root, scope, problem, case, timeout, &|text| {
-        writer.phase(text);
-        phase(text);
-    });
-    match &result {
-        Ok(report) => {
-            if let Err(err) = crate::activity::record_test(root, &report.cases) {
-                // Route through `note`, never stderr: TUI workers
-                // share this core and a raw `eprintln!` would corrupt
-                // the alternate-screen display (design §8.6).
-                note(&format!("warning: could not record test results: {err}"));
+    let progress = Progress {
+        started,
+        phase: &|text| {
+            writer.phase(text);
+            (events.phase)(text);
+        },
+        finished_target: &|cases| {
+            (events.finished_target)(cases);
+            if let Err(err) = crate::activity::record_test(root, cases) {
+                (events.note)(&format!("warning: could not record test results: {err}"));
             }
-        }
-        Err(err) => writer.set_error(&err.to_string()),
+        },
+    };
+    let result = run_tests_inner(root, scope, problem, case, timeout, &progress);
+    if let Err(err) = &result {
+        writer.set_error(&err.to_string());
     }
     writer.finish();
     result
@@ -149,9 +168,9 @@ fn run_tests_inner(
     problem: Option<&str>,
     case: Option<usize>,
     timeout: Duration,
-    phase: &(dyn Fn(&str) + Sync),
+    progress: &Progress<'_>,
 ) -> Result<TestReport> {
-    let (targets, mut skipped) = select_targets(scope, problem, phase)?;
+    let (targets, mut skipped) = select_targets(scope, problem, progress.phase)?;
     if targets.is_empty() {
         return Err(AppError::usage(if select_problems(scope, None).is_err() {
             "no joined problems; run `atc join <contest-or-task>` first".to_owned()
@@ -161,13 +180,13 @@ fn run_tests_inner(
     }
     let config = crate::config::load_config(root);
     let scaled = timeout.mul_f64(config.timeout_scale.clamp(0.1, 100.0));
-    let (cases, exec_skipped) = execute(
+    let (cases, exec_skipped, timing) = execute(
         targets,
         case,
         scaled,
         config.test_parallelism,
         crate::config::cargo_profile(&config.build_profile),
-        phase,
+        progress,
     )?;
     skipped.extend(exec_skipped);
     if cases.is_empty() {
@@ -182,6 +201,7 @@ fn run_tests_inner(
         timeout: scaled,
         cases,
         skipped,
+        timing,
     })
 }
 
